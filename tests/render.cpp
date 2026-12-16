@@ -42,9 +42,9 @@ static bool run() {
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
-    float heights[]={80,2600,7150,120000,1400000,180,80,100,11000,400000,17000000,3450};
-    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f,.36f,-.52f,-1.5708f,-1.5708f,-.09f};
-    for(int i=0;i<12;i++) {
+    float heights[]={80,2600,7150,120000,1400000,180,80,100,11000,400000,17000000,3450,5400,5400};
+    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f,.36f,-.52f,-1.5708f,-1.5708f,-.09f,-.33f,-.33f};
+    for(int i=0;i<14;i++) {
         float c=cosf(pitch[i]),s=sinf(pitch[i]);
         float sy=(i==5 || i==11)?.05f:.65f;
         Params p={{0,600000+heights[i],0,600000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,750000},
@@ -56,6 +56,10 @@ static bool run() {
                           {0,s,c,i==10?1.f:0.f},{.6f,sy,sqrtf(.64f-sy*sy),.25f},
                           {1350,6900,.36f,.0017f},{1.65f,96,0,0},{i==10?1.f:2.f,0,0,0},{}};
             p=earth;
+        }
+        if (i>=12) {
+            p.sun[0]=i==12?.96f:-.96f; p.sun[1]=.28f; p.sun[2]=p.sun[3]=0;
+            p.layer[2]=.68f;
         }
         float blue[]={.25f,.56f,.86f,1},sea[]={.09f,.22f,.31f,1},dusk[]={.61f,.38f,.42f,1};
         ctx->ClearRenderTargetView(target.p,i==5?dusk:((i>=2 && i<5) || i>=8?sea:blue));

@@ -1,4 +1,4 @@
-# Al Sloppy Volumetric Clouds (asvc) 0.1.0 Â· Kerbin and RSS Earth preview
+# Al Sloppy Volumetric Clouds (asvc) 0.1.0 · Kerbin and RSS Earth preview
 
 Al Sloppy Volumetric Clouds (asvc) is an independent volumetric cloud renderer for Kerbal Space Program 1.12.5 on Windows x64 and Direct3D 11. The default profile targets stock-size Kerbin. A separate profile targets Real Solar System Earth. It has no EVE, Scatterer, ModuleManager, Kopernicus or RSS dependency.
 
@@ -35,7 +35,7 @@ Edit `GameData/AlSloppyVolumetricClouds/PluginData/home.cfg`. The game checks th
 | coverage | 0.45 | Regional humidity bias from 0 to 1. Try 0.32 for broken skies or 0.62 for overcast. |
 | extinction | 0.0026 | Attenuation per metre of dense cloud. |
 | scale | 1 | Horizontal feature size multiplier. Also affects detail sampling and cirrus height. |
-| shadows / haze | 0.38 / 0.85 | Shadow strength and lower-atmosphere haze from 0 to 1. |
+| shadows / haze | 0.38 / 0.85 | Ground shadow strength and lower-atmosphere haze from 0 to 1. |
 | divisor / mapDivisor | 2 / 1 | Divide image width and height separately. Increase these to reduce GPU cost. |
 | steps | 80 | Maximum samples on a viewing ray. Try 56 on slower hardware or 120 for stills. |
 | flipY | 0 | Automatic orientation. If clouds appear below the horizon, try -1 for deferred or 1 for direct rendering. Use an ASCII minus sign in the file. |
@@ -54,11 +54,11 @@ python build.py --ksp "C:\Kerbal Space Program" --install
 
 The default path is the one shown above. The build reads the KSP and Unity reference assemblies from `KSP_x64_Data/Managed`. It builds the native library with Zig's MinGW toolchain, compiles the managed bridge, bakes the volume and validates all shader entry points through D3DCompiler 47. Output goes into `dist`. Only `--install` writes into KSP. For hot reload after a build, use `python build.py --assets-only --install`. This also restores the source copy of the configuration.
 
-The optional `--test` runs the actual renderer on a hardware D3D11 device against synthetic depth and background buffers. It checks state restoration, image variation, preserved alpha and close foreground occlusion. Inspect `.build/view0.png` through `view6.png` for ground, mid-layer, above-layer, low orbit, distant planet, sunset and a foreground depth plane. Views 7 through 10 cover RSS Earth at the surface, at 11 km, in low orbit and in scaled space. View 11 places the camera among Kerbin clouds in low sunlight. These images use flat test backgrounds. In-game verification still matters.
+The optional `--test` runs the actual renderer on a hardware D3D11 device against synthetic depth and background buffers. It checks state restoration, image variation, preserved alpha and close foreground occlusion. Inspect `.build/view0.png` through `view6.png` for ground, mid-layer, above-layer, low orbit, distant planet, sunset and a foreground depth plane. Views 7 through 10 cover RSS Earth at the surface, at 11 km, in low orbit and in scaled space. View 11 places the camera among Kerbin clouds in low sunlight. Views 12 and 13 reverse the sun over the same dense bank with ground shadows disabled to test directional cloud shading. These images use flat test backgrounds. In-game verification still matters.
 
 ## Rendering and scope
 
-- `tools/bake.py` generates periodic smooth fields and cellular distances in a seeded 128Â³ RGBA volume. All weather is procedural.
+- `tools/bake.py` generates periodic smooth fields and cellular distances in a seeded 128³ RGBA volume. All weather is procedural.
 - `src/asvc.cs` finds the home body and sun, converts camera coordinates into the rotating body frame and applies wind from universal time. Radius, position and scaled-space conversion come from the running game.
 - `native/renderer.cpp` copies scene depth and draws on the render thread. A D3D11 deferred context isolates the passes from Unity's graphics state. The native library uses a `.d3d11` extension to avoid managed assembly and asset loaders.
 - `asvc.hlsl` intersects camera rays with a spherical cloud shell, integrates density, estimates optical depth toward the sun and reconstructs the result with depth-weighted filtering. The higher ice veil uses a thin sheet. At large distances, a filtered coverage estimate replaces individual puffs. Ground shadows darken visible pixels.

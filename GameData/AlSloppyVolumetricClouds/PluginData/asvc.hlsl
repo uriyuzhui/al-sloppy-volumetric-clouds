@@ -96,12 +96,17 @@ float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
 float optical(float3 p, float w) {
-    float total=0, dist=0, stride=112*style.x;
-    [unroll] for (int i=0; i<6; ++i) {
+    float total=0, dist=0, stride=84*style.x;
+    [loop] for (int i=0; i<10; ++i) {
         float3 q = p + sun.xyz*(dist + stride*.46);
-        total += density(q,altitude(q),w,false)*stride;
+        float h = altitude(q);
+        if (h>=1 && dot(q,sun.xyz)>0) break;
+        // A distant bank may have different coverage than the receiver.
+        if (i==5 || i==7 || i==9) w = weather(q);
+        total += density(q,h,w,i<2)*stride;
+        if (total*layer.w>5) break;
         dist += stride;
-        stride *= 1.82;
+        stride = min(stride*1.65,1700*style.x);
     }
     return total*layer.w;
 }
@@ -131,13 +136,13 @@ float3 lighting(float3 p, float h, float w, float rho, float mu, float distance)
     float edge = 1.0 / (1.04 - .98*mu);
     float phase = .73 + .18*mu*mu + .093*edge;
     // Local optical depth also attenuates skylight in dense cores.
-    float core = saturate(tau*.48 + .24*rho);
-    ambient *= lerp(.96,.48,core)*lerp(float3(1,1,1),float3(.87,.61,.37),warm);
-    float bounce = .22*exp(-.42*tau) + .08*exp(-.08*tau);
-    float scattering = phase*exp(-1.48*tau) + bounce + warm*(.21+.55*exp(-.66*tau));
+    float core = 1-exp(-2.6*tau);
+    ambient *= lerp(.96,.30,core)*lerp(float3(1,1,1),float3(.87,.61,.37),warm);
+    float bounce = .23*exp(-1.7*tau) + .045*exp(-.38*tau);
+    float scattering = 1.45*phase*exp(-3.1*tau) + bounce + warm*(.09*exp(-.22*tau)+.73*exp(-1.25*tau));
     float3 c = ambient*(.76+.18*rho) + sunlight*scattering*(.46+.34*saturate(2*elev));
     c = lerp(float3(.002,.004,.009),c,day);
-    float air = 1-exp(-distance/48000);
+    float air = 1-exp(-distance/68000);
     float3 horizon = lerp(float3(.43,.665,.93),float3(.97,.61,.32),warm*.75);
     return lerp(c, horizon*day + .004, air*.84);
 }
