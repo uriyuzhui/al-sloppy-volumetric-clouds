@@ -1,0 +1,23 @@
+.build/
+dist/
+__pycache__/
+.zig-cache/
+
+# Local settings and development outputs
+.env*
+*.user
+.vs/
+.vscode/
+.idea/
+.venv/
+*.log
+*.zip
+*.dll
+*.d3d11
+*.raw
+*.exe
+*.pdb
+*.key
+*.pem
+*.pfx
+*.png

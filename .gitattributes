@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.zip binary
+*.raw binary
+*.dll binary
+*.d3d11 binary

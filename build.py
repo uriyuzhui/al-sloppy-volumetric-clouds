@@ -1,0 +1,118 @@
+"""Build, validate and optionally install Al Sloppy Volumetric Clouds on Windows."""
+import argparse
+import ctypes
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+CACHE = ROOT / '.build'
+CACHE.mkdir(exist_ok=True)
+sys.path.insert(0, str(CACHE/'deps'))
+OUT = ROOT/'dist'/'GameData'/'asvc'
+DATA = OUT/'PluginData'
+SOURCE = ROOT/'GameData'/'asvc'/'PluginData'
+NATIVE = CACHE/'asvc-native.dll'
+NOISE = CACHE/'billow.raw'
+
+
+def compiler():
+    os.environ['ZIG_GLOBAL_CACHE_DIR'] = str(CACHE/'zig')
+    zig = Path(importlib.util.find_spec('ziglang').origin).parent/'zig.exe'
+    return [zig,'c++','-O2','-fno-exceptions','-fno-rtti','-nostdlib++']
+
+
+def compile_code(ksp):
+    subprocess.run([*compiler(),'-shared','-s',
+                    'native/renderer.cpp','-ld3dcompiler_47','-o',NATIVE], check=True)
+    libs = ksp/'KSP_x64_Data'/'Managed'
+    refs = ['Assembly-CSharp','UnityEngine','UnityEngine.CoreModule','UnityEngine.InputLegacyModule']
+    csc = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    subprocess.run([csc,'/nologo','/target:library','/optimize+',
+                    f'/out:{CACHE/"asvc.dll"}',
+                    *[f'/r:{libs}/{lib}.dll' for lib in refs], str(ROOT/'src/asvc.cs')],check=True)
+
+
+def validate():
+    dll = ctypes.CDLL(str(NATIVE))
+    if not dll.Validate((SOURCE/'asvc.hlsl').read_bytes()):
+        error = ctypes.create_string_buffer(4096)
+        dll.Status(error, len(error))
+        raise SystemExit(error.value.decode(errors='replace'))
+    print('D3D11 shaders validated')
+
+
+def build(args):
+    if not args.assets_only:
+        compile_code(args.ksp)
+    validate()
+    if not NOISE.exists() or NOISE.stat().st_mtime < Path('tools/bake.py').stat().st_mtime:
+        from tools.bake import bake
+        bake().tofile(NOISE)
+    if NOISE.stat().st_size != 128**3*4:
+        raise SystemExit('Unexpected volume size')
+    if args.test:
+        test = CACHE/'render.exe'
+        subprocess.run([*compiler(),'tests/render.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
+        subprocess.run([test],check=True)
+        subprocess.run([sys.executable,'tests/check.py'],check=True)
+    DATA.mkdir(parents=True,exist_ok=True)
+    (OUT/'Plugins').mkdir(exist_ok=True)
+    files = {SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',
+             NOISE:DATA/'billow.raw', NATIVE:DATA/'asvc64.d3d11',
+             CACHE/'asvc.dll':OUT/'Plugins'/'asvc.dll'}
+    for name in ['README.md','LICENSE','NOTICE.md']:
+        if Path(name).exists():
+            files[ROOT/name] = OUT/name
+    for name in ['Zig.txt','MinGW-w64.txt']:
+        files[ROOT/'notices'/name] = OUT/'notices'/name
+    for src,dst in files.items():
+        dst.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(src,dst)
+    with zipfile.ZipFile('dist/asvc-win64.zip','w',zipfile.ZIP_DEFLATED) as archive:
+        for item in files.values():
+            archive.write(item,item.relative_to(ROOT/'dist'))
+    sources = ['.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
+               'src/asvc.cs','native/renderer.cpp','tools/bake.py',
+               'tests/render.cpp','tests/check.py','notices/Zig.txt','notices/MinGW-w64.txt',
+               'GameData/asvc/PluginData/asvc.hlsl',
+               'GameData/asvc/PluginData/home.cfg']
+    with zipfile.ZipFile('dist/asvc-source.zip','w',zipfile.ZIP_DEFLATED) as archive:
+        for name in sources:
+            archive.write(name,'asvc/'+name)
+    with Path('dist/SHA256SUMS.txt').open('w', encoding='ascii', newline='\n') as sums:
+        for name in ('asvc-source.zip', 'asvc-win64.zip'):
+            digest = hashlib.sha256((ROOT/'dist'/name).read_bytes()).hexdigest()
+            print(digest, name, sep='  ', file=sums)
+    if args.install:
+        if not (args.ksp/'KSP_x64.exe').exists():
+            raise SystemExit('Invalid KSP path')
+        dest = args.ksp/'GameData'/'asvc'
+        for item in files.values():
+            path = dest/item.relative_to(OUT)
+            path.parent.mkdir(parents=True,exist_ok=True)
+            if not path.exists() or path.read_bytes()!=item.read_bytes():
+                shutil.copy2(item,path)
+                print('Installed',path)
+    with zipfile.ZipFile('dist/asvc-win64.zip') as package:
+        for item in files.values():
+            payload = package.read(item.relative_to(ROOT/'dist').as_posix())
+            if payload != item.read_bytes() or (args.install and
+                    payload != (dest/item.relative_to(OUT)).read_bytes()):
+                raise SystemExit(f'Package verification failed for {item.name}')
+    print('Verified',len(files),'release files')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ksp',type=Path,default=Path(r'C:\Kerbal Space Program'))
+    parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
+    parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
+    parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')
+    build(parser.parse_args())

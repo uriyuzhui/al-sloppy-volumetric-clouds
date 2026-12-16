@@ -1,0 +1,4 @@
+ziglang==0.13.0
+numpy>=2.0,<3
+scipy>=1.14,<2
+pillow>=10
