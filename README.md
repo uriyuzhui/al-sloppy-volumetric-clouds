@@ -54,7 +54,7 @@ python build.py --ksp "C:\Kerbal Space Program" --install
 
 The default path is the one shown above. The build reads the KSP and Unity reference assemblies from `KSP_x64_Data/Managed`. It builds the native library with Zig's MinGW toolchain, compiles the managed bridge, bakes the volume and validates all shader entry points through D3DCompiler 47. Output goes into `dist`. Only `--install` writes into KSP. For hot reload after a build, use `python build.py --assets-only --install`. This also restores the source copy of the configuration.
 
-The optional `--test` runs the actual renderer on a hardware D3D11 device against synthetic depth and background buffers. It checks state restoration, image variation, preserved alpha and close foreground occlusion. Inspect `.build/view0.png` through `view6.png` for ground, mid-layer, above-layer, low orbit, distant planet, sunset and a foreground depth plane. Views 7 through 10 cover RSS Earth at the surface, at 11 km, in low orbit and in scaled space. These images use flat test backgrounds. In-game verification still matters.
+The optional `--test` runs the actual renderer on a hardware D3D11 device against synthetic depth and background buffers. It checks state restoration, image variation, preserved alpha and close foreground occlusion. Inspect `.build/view0.png` through `view6.png` for ground, mid-layer, above-layer, low orbit, distant planet, sunset and a foreground depth plane. Views 7 through 10 cover RSS Earth at the surface, at 11 km, in low orbit and in scaled space. View 11 places the camera among Kerbin clouds in low sunlight. These images use flat test backgrounds. In-game verification still matters.
 
 ## Rendering and scope
 

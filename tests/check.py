@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, '.build/deps')
 from PIL import Image, ImageStat
 
-for i in range(11):
+for i in range(12):
     path = Path(f'.build/view{i}.rgba')
     image = Image.frombytes('RGBA',(960,540),path.read_bytes())
     image.save(path.with_suffix('.png'))

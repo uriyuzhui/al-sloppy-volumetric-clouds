@@ -79,17 +79,17 @@ float density(float3 p, float h, float w, bool fine) {
     float3 flow = float3(sin(style.z*41),cos(style.z*41),sin(style.z*19));
     q += flow*.031;
     float4 n = noise3(main);
-    float crown = .23 + .72*smoothstep(.28,.94,w);
+    float crown = .26 + .72*smoothstep(.26,.84,w);
     float taper = smoothstep(.0,.085,h) * (1-smoothstep(crown*.33,crown,h));
-    float mass = n.r + .66*(w-.5) - .506 - (1-taper)*.68;
+    float mass = n.r + .34*(n.g-.48) + .66*(w-.5) - .506 - (1-taper)*.68;
     if (mass < -.14) return 0;
     float4 folds = noise3(q*3.31 + (n.abr-.5)*.135);
-    mass += (folds.g-.49)*.39 + (folds.r-.5)*.165;
+    mass += (folds.g-.49)*.29 + (folds.r-.5)*.12;
     if (fine) {
         float4 edge = noise3(q*12.3 + folds.abr*.24);
-        mass += (edge.g-.485)*.18 + (edge.r-.5)*.07;
+        mass += (edge.g-.485)*.13 + (edge.r-.5)*.05;
     }
-    return smoothstep(0,.228,mass)*taper*saturate(w*3);
+    return smoothstep(.018,.168,mass)*taper*saturate(w*3);
 }
 
 float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
@@ -125,17 +125,20 @@ float3 lighting(float3 p, float h, float w, float rho, float mu, float distance)
     float elev = dot(normalize(p),sun.xyz);
     float day = smoothstep(-.105,.10,elev);
     float warm = 1-smoothstep(-.05,.29,elev);
-    float3 sunlight = lerp(float3(1,.962,.89),float3(1.26,.42,.14),warm);
+    float3 sunlight = lerp(float3(1,.962,.89),float3(1.45,.79,.23),warm);
     float3 ambient = lerp(float3(.115,.164,.255),float3(.39,.51,.69),saturate(h*1.6));
     float tau = optical(p,w);
     float edge = 1.0 / (1.04 - .98*mu);
     float phase = .73 + .18*mu*mu + .093*edge;
-    float bounce = .28*exp(-.31*tau) + .105*exp(-.056*tau);
-    float scattering = phase*exp(-1.16*tau) + bounce;
-    float3 c = ambient*(.76+.18*rho) + sunlight*scattering*(.49+.32*saturate(2*elev));
+    // Local optical depth also attenuates skylight in dense cores.
+    float core = saturate(tau*.48 + .24*rho);
+    ambient *= lerp(.96,.48,core)*lerp(float3(1,1,1),float3(.87,.61,.37),warm);
+    float bounce = .22*exp(-.42*tau) + .08*exp(-.08*tau);
+    float scattering = phase*exp(-1.48*tau) + bounce + warm*(.21+.55*exp(-.66*tau));
+    float3 c = ambient*(.76+.18*rho) + sunlight*scattering*(.46+.34*saturate(2*elev));
     c = lerp(float3(.002,.004,.009),c,day);
     float air = 1-exp(-distance/48000);
-    float3 horizon = lerp(float3(.43,.665,.93),float3(1,.47,.23),warm*.75);
+    float3 horizon = lerp(float3(.43,.665,.93),float3(.97,.61,.32),warm*.75);
     return lerp(c, horizon*day + .004, air*.84);
 }
 
@@ -170,22 +173,25 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     float3 a = normalize(cross(n,abs(n.y)<.9 ? float3(0,1,0) : float3(1,0,0)));
     float3 b = cross(n,a);
     float3 q = fronts(n)*(eye.w/(88000*weatherScale()));
+    // Break up stretched bands with detail in the unwarped body frame.
+    float4 broken = noise3(n*(eye.w/(72000*style.x)));
+    float gaps = (broken.r-.5)*.34 + (broken.g-.5)*.28;
     float w = weather(p);
     float sum = 0;
     [unroll] for(int i=0;i<9;i++) {
         float3 x = q + (a*(i%3-1) + b*(i/3-1))*min(.04,footprint/260000);
         float4 fold = noise3(x);
         float grain = noise3(x*3.75 + fold.bga*.19).r;
-        float fieldValue = w + .43*(fold.b-.5) + .23*(fold.r-.5) + .25*(grain-.5);
+        float fieldValue = w + gaps + .43*(fold.b-.5) + .23*(fold.r-.5) + .25*(grain-.5);
         sum += smoothstep(.235,.85,fieldValue);
     }
     float coverage = sum/9;
     float e = dot(n,sun.xyz);
     float path = 1/max(.16,abs(dot(n,d)));
     float tau = coverage*coverage*layer.w*(layer.y-layer.x)*.34;
-    float opacity = (1-exp(-tau*path)) * (.72+.28*coverage);
+    float opacity = (1-exp(-tau*path)) * (.60+.32*coverage);
     float3 tint = lerp(float3(1,.34,.14),float3(1,.97,.96),smoothstep(-.08,.26,e));
-    float3 c = tint*(.25+.73*saturate(1.55*e))*(.73+.33*coverage);
+    float3 c = tint*(.25+.73*saturate(1.55*e))*(.60+.42*coverage);
     c = lerp(c,float3(.31,.56,.89),.48*smoothstep(1,6,path));
     c = c*smoothstep(-.065,.085,e)+.00035;
     return float4(display(c)*opacity,opacity);
@@ -229,9 +235,9 @@ Result March(Raster r) {
         }
     }
     uint2 pixel = uint2(r.pos.xy);
-    uint hash = pixel.x*1597334677u ^ pixel.y*3812015801u;
-    hash = (hash ^ (hash >> 16))*2246822519u;
-    float jitter = ((hash >> 24) / 256.0 + ((pixel.x&1)*2 + ((pixel.x^pixel.y)&1)))*.25;
+    uint bits = pixel.x*1597334677u ^ pixel.y*3812015801u;
+    bits = (bits ^ (bits >> 16))*2246822519u;
+    float jitter = (bits >> 8)/16777216.0;
     float span = end-start;
     float stepCount = min(style.y,max(1,span/(42*style.x)));
     float bias = (1-above)*smoothstep(8000,60000,span)*.91;
@@ -251,6 +257,12 @@ Result March(Raster r) {
         if ((i&3)==0) w = weather(q);
         float h = altitude(q);
         float rho = density(q,h,w,t < 70000);
+        if (stride>190*style.x) {
+            float3 q2 = p+d*(t-stride*frac(.5-jitter));
+            float rho2 = density(q2,altitude(q2),w,false);
+            if (rho2>rho) { q=q2; h=altitude(q); }
+            rho = .5*(rho+rho2);
+        }
         if (rho>0) {
             float opacity = 1-exp(-rho*stride*layer.w);
             float airPath = lerp(t, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
@@ -282,7 +294,7 @@ float4 Resolve(Raster r) : SV_Target {
         float2 g = info.Load(int3(pix,0));
         float delta = abs(z-g.x)/max(1,min(z,g.x));
         float2 filter = float2(i,j)-uv;
-        float k = exp2(-1.48*dot(filter,filter));
+        float k = exp2(-lerp(2.95,1.55,smoothstep(.2,.86,cloud.Load(int3(pix,0)).a))*dot(filter,filter));
         k /= 1+min(delta,1000)*24;
         sum += k*cloud.Load(int3(pix,0));
         shade += k*g.y;
@@ -303,7 +315,11 @@ float4 Resolve(Raster r) : SV_Target {
     float ground = crossings(eye.xyz,d,eye.w).x;
     if (look.w>0 && ground<1e9 && t>ground-eye.w*.15) t=ground;
     if (ground>0) t=min(ground,t);
-    if (options.z>0 && t<1e8 && t>1700) {
+    // Continue haze above the limb along the tangent to avoid a hard cutoff.
+    float closest = max(0,-dot(eye.xyz,d));
+    float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
+    t = min(t, max(closest, 0));
+    if (options.z>0 && t>1700 && tangentHeight<7500) {
         float3 p = eye.xyz+d*t;
         float3 n = normalize(p);
         float airStart = max(0,crossings(eye.xyz,d,eye.w+7500).x);
@@ -311,7 +327,7 @@ float4 Resolve(Raster r) : SV_Target {
         float e = dot(n,sun.xyz);
         float3 sky = lerp(float3(.98,.48,.23),float3(.53,.73,.97),smoothstep(-.05,.26,e));
         float a = smoothstep(-.09,.12,e)*(1-exp(-distance/46000))*smoothstep(1700,8500,t);
-        a *= options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
+        a *= (1-smoothstep(0,7500,tangentHeight))*options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
         sum = sum*(1-a) + float4(display(sky),1)*a;
     }
     return sum;

@@ -42,11 +42,11 @@ static bool run() {
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
-    float heights[]={80,2600,7150,120000,1400000,180,80,100,11000,400000,17000000};
-    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f,.36f,-.52f,-1.5708f,-1.5708f};
-    for(int i=0;i<11;i++) {
+    float heights[]={80,2600,7150,120000,1400000,180,80,100,11000,400000,17000000,3450};
+    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f,.36f,-.52f,-1.5708f,-1.5708f,-.09f};
+    for(int i=0;i<12;i++) {
         float c=cosf(pitch[i]),s=sinf(pitch[i]);
-        float sy=i==5?.05f:.65f;
+        float sy=(i==5 || i==11)?.05f:.65f;
         Params p={{0,600000+heights[i],0,600000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,750000},
                   {0,s,c,i==4?1.f:0.f},{.6f,sy,sqrtf(.64f-sy*sy),.38f},{1550,5550,.45f,.0026f},
                   {1,80,0,0},{i==4?1.f:2.f,0,.85f,0},{}};
