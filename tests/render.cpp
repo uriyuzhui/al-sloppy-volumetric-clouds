@@ -38,7 +38,7 @@ static bool run() {
     CHECK(device->CreateTexture2D(&info,nullptr,&z.p));
     CHECK(device->CreateDepthStencilView(z.p,nullptr,&dsv.p));
     char* noise=readFile(".build/billow.raw");
-    char* src=readFile("GameData/asvc/PluginData/asvc.hlsl");
+    char* src=readFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl");
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);

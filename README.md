@@ -10,15 +10,15 @@ Compare the output of `Get-FileHash .\asvc-win64.zip` against the release's `SHA
 
 ## Play
 
-1. Close KSP. Extract the contents of `asvc-win64.zip` beside `KSP_x64.exe`. The managed plugin should be at `GameData/asvc/Plugins/asvc.dll`.
+1. Close KSP. Extract the contents of `asvc-win64.zip` beside `KSP_x64.exe`. The managed plugin should be at `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll`.
 2. Start a sandbox, visit the launchpad and look toward the horizon. Press **Alt+C** to toggle the effect. The main menu and editors do not show the clouds.
 3. Check map view with **M**. The sky at the space center can be hard to see at the default downward angle. Weather varies across the globe and with game time.
 
-To uninstall, close KSP and remove just `GameData/asvc`. The plugin has no save data. Keep a copy of any custom settings before installing a new build.
+To uninstall, close KSP and remove just `GameData/AlSloppyVolumetricClouds`. The plugin has no save data. Keep a copy of any custom settings before installing a new build.
 
 ## Tune the sky
 
-Edit `GameData/asvc/PluginData/home.cfg`. The game checks this file and the HLSL once per second. An invalid edit leaves the previous settings or shader in place. Consult the lines beginning with `[asvc]` in the game log. Save again after fixing the file. Restart for any binary or noise volume change.
+Edit `GameData/AlSloppyVolumetricClouds/PluginData/home.cfg`. The game checks this file and the HLSL once per second. An invalid edit leaves the previous settings or shader in place. Consult the lines beginning with `[asvc]` in the game log. Save again after fixing the file. Restart for any binary or noise volume change.
 
 | Parameter | Default | Effect |
 | --- | --- | --- |

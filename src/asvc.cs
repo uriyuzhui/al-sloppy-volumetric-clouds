@@ -115,7 +115,7 @@ namespace asvc
                     IntPtr.Size != 8 || !SystemInfo.usesReversedZBuffer ||
                     Application.platform != RuntimePlatform.WindowsPlayer)
                     throw new NotSupportedException("Requires Windows x64 D3D11 and reversed Z");
-                directory = Path.Combine(KSPUtil.ApplicationRootPath,"GameData/asvc/PluginData");
+                directory = Path.Combine(KSPUtil.ApplicationRootPath,"GameData/AlSloppyVolumetricClouds/PluginData");
                 shaderPath = Path.Combine(directory,"asvc.hlsl");
                 configPath = Path.Combine(directory,"home.cfg");
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);

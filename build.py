@@ -15,9 +15,9 @@ os.chdir(ROOT)
 CACHE = ROOT / '.build'
 CACHE.mkdir(exist_ok=True)
 sys.path.insert(0, str(CACHE/'deps'))
-OUT = ROOT/'dist'/'GameData'/'asvc'
+OUT = ROOT/'dist'/'GameData'/'AlSloppyVolumetricClouds'
 DATA = OUT/'PluginData'
-SOURCE = ROOT/'GameData'/'asvc'/'PluginData'
+SOURCE = ROOT/'GameData'/'AlSloppyVolumetricClouds'/'PluginData'
 NATIVE = CACHE/'asvc-native.dll'
 NOISE = CACHE/'billow.raw'
 
@@ -81,8 +81,8 @@ def build(args):
     sources = ['.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'src/asvc.cs','native/renderer.cpp','tools/bake.py',
                'tests/render.cpp','tests/check.py','notices/Zig.txt','notices/MinGW-w64.txt',
-               'GameData/asvc/PluginData/asvc.hlsl',
-               'GameData/asvc/PluginData/home.cfg']
+               'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
+               'GameData/AlSloppyVolumetricClouds/PluginData/home.cfg']
     with zipfile.ZipFile('dist/asvc-source.zip','w',zipfile.ZIP_DEFLATED) as archive:
         for name in sources:
             archive.write(name,'asvc/'+name)
@@ -93,7 +93,7 @@ def build(args):
     if args.install:
         if not (args.ksp/'KSP_x64.exe').exists():
             raise SystemExit('Invalid KSP path')
-        dest = args.ksp/'GameData'/'asvc'
+        dest = args.ksp/'GameData'/'AlSloppyVolumetricClouds'
         for item in files.values():
             path = dest/item.relative_to(OUT)
             path.parent.mkdir(parents=True,exist_ok=True)
