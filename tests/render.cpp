@@ -42,16 +42,23 @@ static bool run() {
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
-    float heights[]={80,2600,7150,120000,1400000,180,80};
-    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f};
-    for(int i=0;i<7;i++) {
+    float heights[]={80,2600,7150,120000,1400000,180,80,100,11000,400000,17000000};
+    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f,.36f,-.52f,-1.5708f,-1.5708f};
+    for(int i=0;i<11;i++) {
         float c=cosf(pitch[i]),s=sinf(pitch[i]);
         float sy=i==5?.05f:.65f;
         Params p={{0,600000+heights[i],0,600000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,750000},
                   {0,s,c,i==4?1.f:0.f},{.6f,sy,sqrtf(.64f-sy*sy),.38f},{1550,5550,.45f,.0026f},
                   {1,80,0,0},{i==4?1.f:2.f,0,.85f,0},{}};
+        if(i>=7 && i<=10) {
+            Params earth={{0,6371000+heights[i],0,6371000},{.96f,0,0,i==10?1200.f:.1f},
+                          {0,.54f*c,-.54f*s,i==10?6e12f:3000000.f},
+                          {0,s,c,i==10?1.f:0.f},{.6f,sy,sqrtf(.64f-sy*sy),.25f},
+                          {1350,6900,.36f,.0017f},{1.65f,96,0,0},{i==10?1.f:2.f,0,0,0},{}};
+            p=earth;
+        }
         float blue[]={.25f,.56f,.86f,1},sea[]={.09f,.22f,.31f,1},dusk[]={.61f,.38f,.42f,1};
-        ctx->ClearRenderTargetView(target.p,i==5?dusk:(i>=2 && i<5?sea:blue));
+        ctx->ClearRenderTargetView(target.p,i==5?dusk:((i>=2 && i<5) || i>=8?sea:blue));
         ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,i==6?.03f:0,0);
         Submit(i,(float*)&p); drawEvent(i);
         if(strncmp(message,"Rendering",9)) return false;

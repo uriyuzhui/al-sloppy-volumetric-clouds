@@ -1,6 +1,6 @@
-# Al Sloppy Volumetric Clouds (asvc) 0.1.0 · Kerbin preview
+# Al Sloppy Volumetric Clouds (asvc) 0.1.0 Â· Kerbin and RSS Earth preview
 
-Al Sloppy Volumetric Clouds (asvc) is an independent volumetric cloud renderer for Kerbal Space Program 1.12.5 on Windows x64 and Direct3D 11. It targets the stock-size home world. It has no EVE, Scatterer, ModuleManager, Kopernicus or RSS dependency.
+Al Sloppy Volumetric Clouds (asvc) is an independent volumetric cloud renderer for Kerbal Space Program 1.12.5 on Windows x64 and Direct3D 11. The default profile targets stock-size Kerbin. A separate profile targets Real Solar System Earth. It has no EVE, Scatterer, ModuleManager, Kopernicus or RSS dependency.
 
 ## Downloads
 
@@ -8,9 +8,17 @@ Get **asvc-win64.zip** from [GitHub Releases](https://github.com/uriyuzhui/al-sl
 
 Compare the output of `Get-FileHash .\asvc-win64.zip` against the release's `SHA256SUMS.txt`. For development, download **asvc-source.zip** or clone this repository.
 
+## RSS Earth
+
+Use **asvc-rss-win64.zip** for a full-size Real Solar System installation. Install one package per game instance. Both packages use the same plugin and shader. The RSS package installs `profiles/rss.cfg` as `GameData/AlSloppyVolumetricClouds/PluginData/home.cfg`. Back up local edits before switching profiles.
+
+The Earth preset places clouds between 1,350 and 6,900 metres with 16 m/s drift, 96 samples and full-resolution map rendering. It leaves atmospheric haze to Scatterer. The shader scales weather patterns with body radius independently of the small cloud details. Existing EVE or RSSVE cloud layers remain visible and can overlap ASVC. Use **Alt+C** to compare.
+
+Build both ZIPs with the normal build command. To install the Earth preset from source, add `--rss --install --ksp "D:\Games\KSP-RSS"`, substituting your game path. Include `--rss` on subsequent installs to keep the Earth preset. Use `dist/GameData` for Kerbin and `dist/rss/GameData` for Earth.
+
 ## Play
 
-1. Close KSP. Extract the contents of `asvc-win64.zip` beside `KSP_x64.exe`. The managed plugin should be at `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll`.
+1. Close KSP. Extract the contents of your chosen ZIP beside `KSP_x64.exe`. The managed plugin should be at `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll`.
 2. Start a sandbox, visit the launchpad and look toward the horizon. Press **Alt+C** to toggle the effect. The main menu and editors do not show the clouds.
 3. Check map view with **M**. The sky at the space center can be hard to see at the default downward angle. Weather varies across the globe and with game time.
 
@@ -46,17 +54,17 @@ python build.py --ksp "C:\Kerbal Space Program" --install
 
 The default path is the one shown above. The build reads the KSP and Unity reference assemblies from `KSP_x64_Data/Managed`. It builds the native library with Zig's MinGW toolchain, compiles the managed bridge, bakes the volume and validates all shader entry points through D3DCompiler 47. Output goes into `dist`. Only `--install` writes into KSP. For hot reload after a build, use `python build.py --assets-only --install`. This also restores the source copy of the configuration.
 
-The optional `--test` runs the actual renderer on a hardware D3D11 device against synthetic depth and background buffers. It checks state restoration, image variation, preserved alpha and close foreground occlusion. Inspect `.build/view0.png` through `view6.png` for ground, mid-layer, above-layer, low orbit, distant planet, sunset and a foreground depth plane. These images use flat test backgrounds. In-game verification still matters.
+The optional `--test` runs the actual renderer on a hardware D3D11 device against synthetic depth and background buffers. It checks state restoration, image variation, preserved alpha and close foreground occlusion. Inspect `.build/view0.png` through `view6.png` for ground, mid-layer, above-layer, low orbit, distant planet, sunset and a foreground depth plane. Views 7 through 10 cover RSS Earth at the surface, at 11 km, in low orbit and in scaled space. These images use flat test backgrounds. In-game verification still matters.
 
 ## Rendering and scope
 
-- `tools/bake.py` generates periodic smooth fields and cellular distances in a seeded 128³ RGBA volume. All weather is procedural.
+- `tools/bake.py` generates periodic smooth fields and cellular distances in a seeded 128Â³ RGBA volume. All weather is procedural.
 - `src/asvc.cs` finds the home body and sun, converts camera coordinates into the rotating body frame and applies wind from universal time. Radius, position and scaled-space conversion come from the running game.
 - `native/renderer.cpp` copies scene depth and draws on the render thread. A D3D11 deferred context isolates the passes from Unity's graphics state. The native library uses a `.d3d11` extension to avoid managed assembly and asset loaders.
 - `asvc.hlsl` intersects camera rays with a spherical cloud shell, integrates density, estimates optical depth toward the sun and reconstructs the result with depth-weighted filtering. The higher ice veil uses a thin sheet. At large distances, a filtered coverage estimate replaces individual puffs. Ground shadows darken visible pixels.
 
 Tested on stock-size Kerbin with Deferred and Parallax Continued. Other graphics stacks, transparent effects, alternate cameras and MSAA can change depth or target orientation. Some softness and shimmer remain around thin edges and grazing angles. The renderer has no precipitation, temporal reprojection, physical weather simulation or eclipse model. No compatibility claim is made for other cloud or atmosphere mods.
 
-For another body, start by separating the home profile from body selection and scheduling a visible shell per body. For RSS, retune the weather wavelength, layer heights, distance fading, optical sampling and precision at Earth scale. Only the home body is selected now and rendering stops beyond 60 body radii.
+For another body, start by separating the home profile from body selection and scheduling a visible shell per body. Only the home body is selected now and rendering stops beyond 60 body radii.
 
 See `NOTICE.md` for provenance and `LICENSE` for the project license.

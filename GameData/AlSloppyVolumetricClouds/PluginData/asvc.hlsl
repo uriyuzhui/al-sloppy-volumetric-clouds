@@ -46,6 +46,9 @@ float3 curlFront(float3 n,float3 axis,float strength) {
     return n*c + cross(axis,n)*s + axis*(dot(n,axis)*(1-c));
 }
 
+// Keep synoptic systems larger than individual clouds on Earth-sized bodies.
+float weatherScale() { return style.x * sqrt(max(1,eye.w/1000000)); }
+
 float3 fronts(float3 n) {
     float3 shear = noise3(n*1.85).abr-.5;
     n = normalize(n+shear*.052);
@@ -58,7 +61,7 @@ float3 fronts(float3 n) {
 
 float weather(float3 p) {
     float3 n = normalize(p);
-    float3 q = fronts(n) * (eye.w/(550000*style.x));
+    float3 q = fronts(n) * (eye.w/(550000*weatherScale()));
     float4 warp = noise3(q);
     float3 f = q + (warp.abr-.5)*.15;
     float frontal = noise3(f + .27).b;
@@ -148,7 +151,7 @@ float4 cirrus(float3 p,float3 d,float surface,float above) {
     float t = ice.x>0 ? ice.x : ice.y;
     if (t<=0 || t>=surface) return 0;
     float3 n = normalize(p+d*t);
-    float3 q = fronts(n)*(eye.w/(380000*style.x));
+    float3 q = fronts(n)*(eye.w/(380000*weatherScale()));
     float4 curl = noise3(q+.12);
     q += (curl.rba-.5)*.12;
     float mask = smoothstep(.49,.83,noise3(q).b);
@@ -166,7 +169,7 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     float3 n = normalize(p);
     float3 a = normalize(cross(n,abs(n.y)<.9 ? float3(0,1,0) : float3(1,0,0)));
     float3 b = cross(n,a);
-    float3 q = fronts(n)*(eye.w/(88000*style.x));
+    float3 q = fronts(n)*(eye.w/(88000*weatherScale()));
     float w = weather(p);
     float sum = 0;
     [unroll] for(int i=0;i<9;i++) {

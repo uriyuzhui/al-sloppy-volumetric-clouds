@@ -75,10 +75,21 @@ def build(args):
     for src,dst in files.items():
         dst.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(src,dst)
-    with zipfile.ZipFile('dist/asvc-win64.zip','w',zipfile.ZIP_DEFLATED) as archive:
-        for item in files.values():
-            archive.write(item,item.relative_to(ROOT/'dist'))
-    sources = ['.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
+    rss_root = ROOT/'dist'/'rss'
+    for item in files.values():
+        target = rss_root/item.relative_to(ROOT/'dist')
+        target.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(ROOT/'profiles/rss.cfg' if item == DATA/'home.cfg' else item, target)
+    paths = [item.relative_to(ROOT/'dist') for item in files.values()]
+    for folder, name in [(ROOT/'dist','asvc-win64.zip'), (rss_root,'asvc-rss-win64.zip')]:
+        with zipfile.ZipFile(ROOT/'dist'/name,'w',zipfile.ZIP_DEFLATED) as archive:
+            for path in paths:
+                archive.write(folder/path, path)
+        with zipfile.ZipFile(ROOT/'dist'/name) as package:
+            for path in paths:
+                if package.read(path.as_posix()) != (folder/path).read_bytes():
+                    raise SystemExit(f'Package verification failed for {path}')
+    sources = ['profiles/rss.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'src/asvc.cs','native/renderer.cpp','tools/bake.py',
                'tests/render.cpp','tests/check.py','notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
@@ -87,25 +98,22 @@ def build(args):
         for name in sources:
             archive.write(name,'asvc/'+name)
     with Path('dist/SHA256SUMS.txt').open('w', encoding='ascii', newline='\n') as sums:
-        for name in ('asvc-source.zip', 'asvc-win64.zip'):
+        for name in ('asvc-source.zip', 'asvc-win64.zip', 'asvc-rss-win64.zip'):
             digest = hashlib.sha256((ROOT/'dist'/name).read_bytes()).hexdigest()
             print(digest, name, sep='  ', file=sums)
     if args.install:
         if not (args.ksp/'KSP_x64.exe').exists():
             raise SystemExit('Invalid KSP path')
-        dest = args.ksp/'GameData'/'AlSloppyVolumetricClouds'
-        for item in files.values():
-            path = dest/item.relative_to(OUT)
+        folder = rss_root if args.rss else ROOT/'dist'
+        for relative in paths:
+            path = args.ksp/relative
+            item = folder/relative
             path.parent.mkdir(parents=True,exist_ok=True)
             if not path.exists() or path.read_bytes()!=item.read_bytes():
                 shutil.copy2(item,path)
                 print('Installed',path)
-    with zipfile.ZipFile('dist/asvc-win64.zip') as package:
-        for item in files.values():
-            payload = package.read(item.relative_to(ROOT/'dist').as_posix())
-            if payload != item.read_bytes() or (args.install and
-                    payload != (dest/item.relative_to(OUT)).read_bytes()):
-                raise SystemExit(f'Package verification failed for {item.name}')
+            if path.read_bytes()!=item.read_bytes():
+                raise SystemExit(f'Install verification failed for {path}')
     print('Verified',len(files),'release files')
 
 
@@ -113,6 +121,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--ksp',type=Path,default=Path(r'C:\Kerbal Space Program'))
     parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
+    parser.add_argument('--rss',action='store_true',help='select the RSS Earth profile for installation')
     parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
     parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')
     build(parser.parse_args())
