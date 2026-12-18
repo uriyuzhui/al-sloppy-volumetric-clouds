@@ -373,8 +373,8 @@ float density(float3 p, float h, float4 w, bool fine, inout Cell cell) {
 float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
-float2 optical(float3 p, float4 w, Cell cell) {
-    float total=0, remote=0, dist=0, stride=33*style.x;
+float2 optical(float3 p, float4 w, Cell cell, float lod) {
+    float total=0, remote=0, dist=0, stride=lerp(33,141,lod)*style.x;
     [loop] for (int i=0; i<15; ++i) {
         float3 q = p + sun.xyz*(dist + stride*.46);
         float h = altitude(q);
@@ -497,7 +497,7 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
     float warm = 1-smoothstep(.045,.30,elev);
     float3 sunlight = lerp(float3(1.14,.99,.81),float3(1.83,1.01,.124),warm);
     float3 ambient = lerp(float3(.085,.197,.37),float3(.20,.465,.83),smoothstep(-.1,1.20,h));
-    float2 path = optical(p,w,cell);
+    float2 path = optical(p,w,cell,smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x));
     float tau = path.x;
     float cast = 1-exp(-path.y);
     // A high storm shadows even opaque parts of the lower bank where
@@ -700,7 +700,10 @@ Result March(Raster r) {
     if (end <= start) return o;
 
     float footprint = start*2*length(dy.xyz)*options.x/target.y;
-    float farBlend = smoothstep(180,1200,footprint/style.x);
+    // Fade out unresolved ray detail before switching entirely to
+    // the filtered deck. Keep near and grazing flight views unchanged.
+    float lod = smoothstep(95,650,footprint/style.x);
+    float farBlend = smoothstep(180,1050,footprint/style.x);
     float4 distant = 0;
     if (farBlend>0) {
         distant = distantDeck(p+d*lerp(start,end,.66),d,footprint);
@@ -730,7 +733,8 @@ Result March(Raster r) {
     jitter = frac(jitter + temporal.y*.75487767);
     phase = frac(phase + temporal.y*.56984029);
     float span = end-start;
-    float stepCount = min(style.y,max(1,span/(42*style.x)));
+    float budget = lerp(style.y,max(12,style.y*.38),lod);
+    float stepCount = min(budget,max(1,span/(style.x*lerp(42,156,lod))));
     // For long paths starting in cloud, shorten the first steps even
     // further. Otherwise the near wall is lit in visible horizontal slices.
     float inside = smoothstep(layer.x-200,layer.x,height)*(1-smoothstep(layer.y,ceiling()+200,height));
@@ -769,7 +773,7 @@ Result March(Raster r) {
         float invSpan = rcp(max(.01,tb-ta));
         // Subdivide nearby long intervals before testing for a hit.
         // Native rendering needs more samples because it has no history.
-        int samples = stride>90*style.x ? 2 : 1;
+        int samples = stride>90*style.x && jitter>smoothstep(.58,.86,lod) ? 2 : 1;
         if (t<16000*style.x && inside>.1)
             samples = min(options.x==1 ? 8 : 4,1+(int)(stride/((options.x==1 ? 45 : 66)*style.x)));
         float ds = stride/samples;
