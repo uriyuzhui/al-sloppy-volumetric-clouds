@@ -51,6 +51,14 @@ Edit `home.cfg` for Kerbin or `rss.cfg` for Earth under `GameData/AlSloppyVolume
 | diagnostics | 0 | 1 shows opacity, 2 shows depth, 3 shows shadows, 4 shows ray direction and 5 shows cloud density by longitude and altitude at the camera latitude. |
 | stage | 0 | Camera event. 0 after forward alpha, 1 before image effects, 2 after everything, 3 after skybox. |
 
+## Orbital rendering
+
+In flight the renderer crossfades from a 3D volume to two curved cloud layers. In the default profiles the transition runs from 40 to 70 km on Kerbin and 66 to 115.5 km on Earth. The map and Tracking Station always use the orbital path. The log reports `mode volume`, `mode transition` or `mode orbit`. Update the shader and native plugin together and restart KSP.
+
+In low orbit the lower bank and high ice layer have separate heights and parallax. The lower bank uses local noise and estimates relief from a sunward sample. The terrain shadow follows the sun. Individual towers and their full self-shadowing are approximated. As the camera moves from 0.085 to 0.31 body radii above sea level, this detail fades into filtered 2D weather textures. Large pixel footprints can switch earlier. By about 1,975 km on Earth or 186 km on Kerbin the cloud pass uses only the textures and current illumination, even at high zoom.
+
+ASVC generates its own weather maps on the GPU. Two overlapping hemispheres keep the poles clear of longitude stretching. Two snapshots a game minute apart share the moving weather coordinates of the flight shader. Each 3072×1536 snapshot takes twelve rendered frames to build in strips. A 768×384 preview keeps up with time warp and covers the initial load. Texture detail can change as the full map becomes ready. The cache uses about 50 MiB including mipmaps. Native resolution draws directly to the camera. Lower resolutions add a reconstruction pass, so increasing `mapDivisor` can cost more on a distant globe.
+
 ## Sunlight and reflected light
 
 A 256×256 map stores sunlight reaching sea level and three levels above it. The renderer blends between the levels so a high anvil can soften the contrast on a lower bank while sunlit crowns retain their bright edges. The renderer traces 24 samples along each light ray, including clouds outside the camera view. Below the bank it integrates sunlit and shaded air along the viewing ray up to terrain or nearby objects. Look toward the low sun through broken cloud to see [crepuscular rays](https://www.weather.gov/owlie/weird-weather).
@@ -105,7 +113,7 @@ The test also renders eight scenes at 1920×1080. Compare `.build/detail27-defau
 
 Use `python build.py --uhd` for the optional supersampling checks. This runs the standard tests and renders views 26, 27, 53, 79, 88 and 89 at 3840×2160, 7680×4320 and 15360×8640 with 160 steps. The harness renders overlapping tiles, discards the filter borders and box-averages the higher resolutions to 4K. Compare `.build/uhd27-1x.png`, `uhd27-2x.png` and `uhd27-4x.png` at 100%. These are offline reference renders. The in-game maximum is native resolution.
 
-After a test build, run `.build/render.exe --benchmark` from the project root to time six views at 1920×1080. Each scene gets four warm-up frames and eight measurements including GPU readback. This measures the isolated renderer. KSP frame rates depend on other mods, hardware and the scene.
+After a test build, run `.build/render.exe --benchmark` from the project root to time seven views at 1920×1080. Views 90–103 exercise the orbital paths, including matched flight and map cameras, depth occlusion, weather changes, time warp, the handoff and distant textures. The benchmark includes the 400 km map view (91). Each scene gets a cache warm-up and eight measurements including GPU readback. This measures the isolated renderer. KSP frame rates depend on other mods, hardware and the scene.
 
 ## Rendering and scope
 

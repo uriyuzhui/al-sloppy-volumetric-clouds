@@ -18,6 +18,11 @@ def edge_strength(image):
     return np.quantile(np.hypot(*np.gradient(smooth)), .99)
 
 
+# Compare bank locations, allowing for unresolved subpixel cloud edges.
+def bank_average(values):
+    return values.reshape(54, 10, 96, 10).mean(axis=(1, 3))
+
+
 def deck_detail(scene):
     # Difference of Gaussians isolates small billows without measuring
     # pixel noise or counting broad changes in sunlight as fine texture.
@@ -150,6 +155,22 @@ for start in (59, 63):
     print('Tropical, subtropical and storm track opacity', tropical, dry, tracks)
     assert tropical > dry+.025 and tracks > dry+.08, 'Missing cloud belts'
 assert np.abs(frame(67)-frame(68)).mean() > 4, 'Static global weather'
+
+
+# Flight and map cameras use the same weather in orbit. Exercise both
+# render targets, a foreground object, hot config changes and time warp.
+orbit = frame(90)
+assert orbit.std() > 10, 'Missing low orbit deck'
+assert np.array_equal(orbit, frame(91)), 'Map and flight cloud fields differ'
+assert np.abs(bank_average(orbit)-bank_average(frame(92))).mean() < 6, 'Reduced map resolution changed the weather'
+assert frame(93).max() <= 90, 'Orbital clouds leaked through foreground depth'
+assert frame(94).mean() > orbit.mean()+10, 'Stale orbital cache after coverage change'
+assert np.abs(frame(95)-orbit).mean() < .1, 'Orbital cycle did not wrap'
+assert np.abs(frame(96)-frame(97)).mean() < .1, 'Weather jumped across a cache update'
+assert np.abs(frame(98)-orbit).mean() > 5, 'Stale weather after time warp'
+assert frame(99).std() > 10, 'Missing deck in orbital transition'
+assert np.abs(frame(100)-frame(101)).mean() < 2, 'Visible jump at orbital handoff'
+assert min(frame(102).std(),frame(103).std()) > 4, 'Missing texture-only clouds'
 
 
 # The anvil projects to the right onto a separate low cloud. Compare the

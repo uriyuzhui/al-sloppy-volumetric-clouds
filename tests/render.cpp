@@ -70,8 +70,8 @@ static bool run(bool detail, bool uhd, bool benchmark) {
     const int stills=int(sizeof views/sizeof views[0]);
     // Revisit the close-up at the shipped resolution. Settle, pitch up
     // twelve screen pixels, cover the camera, then skip one render event.
-    for(int frame=0;frame<stills+62;frame++) {
-        if (benchmark && frame!=2 && frame!=3 && frame!=4 && frame!=8 && frame!=9 && frame!=10) continue;
+    for(int frame=0;frame<stills+76;frame++) {
+        if (benchmark && frame!=2 && frame!=3 && frame!=4 && frame!=8 && frame!=9 && frame!=10 && frame!=91) continue;
         if (uhd && frame!=26 && frame!=27 && frame!=53 && frame!=79 && frame!=88 && frame!=89) continue;
         if (detail && frame!=19 && frame!=22 && frame!=26 && frame!=27 && frame!=53 && frame!=79 && frame!=88 && frame!=89) continue;
         const int j=frame-stills;
@@ -200,7 +200,7 @@ static bool run(bool detail, bool uhd, bool benchmark) {
             equator(bank,3.14159f);
             p=bank;
         }
-        if (frame>=80) {
+        if (frame>=80 && frame<90) {
             // Four latitude sections per body, then two views into a
             // humid Earth deck to test short camera rays for banding.
             bool earth=frame>=84;
@@ -223,6 +223,24 @@ static bool run(bool detail, bool uhd, bool benchmark) {
                 p.layer[2]=.85f;
                 equator(p,1);
             }
+        }
+        if (frame>=90) {
+            // Matched equatorial flight/map, weather key changes, depth
+            // occlusion, flight handoff and the texture-only altitude.
+            bool scaled=frame>=91 && frame<=98;
+            float height=frame==99 ? 90000 : frame==100 ? 115480 : frame==101 ? 115520 :
+                         frame==102 ? 2000000 : frame==103 ? 17000000 : 400000;
+            Params orbit={{0,6371000+height,0,6371000},{.96f,0,0,scaled?1200.f:.1f},
+                          {0,0,.54f,scaled?6e12f:3000000.f},{0,-1,0,scaled?1.f:0.f},
+                          {.6f,.65f,sqrtf(.64f-.65f*.65f),.25f},
+                          {1350,6900,.36f,.0017f},{1.65f,96,0,0},{1,0,0,12500},{.45f,.65f}};
+            p=orbit;
+            equator(p,1.15f);
+            if(frame==92) p.options[0]=2;
+            if(frame==94) p.layer[2]=.8f;
+            if(frame==95) p.style[2]=6.28318530718f;
+            if(frame==96 || frame==97) p.style[2]=(frame==96 ? .9999f : 1.0001f)*.017453293f;
+            if(frame==98) p.style[2]=2.4f;
         }
         float blue[]={.25f,.56f,.86f,1},sea[]={.09f,.22f,.31f,1},dusk[]={.61f,.38f,.42f,1};
         // Identical camera and weather for all three detail comparisons.
@@ -291,7 +309,11 @@ static bool run(bool detail, bool uhd, bool benchmark) {
         if(benchmark) QueryPerformanceFrequency(&freq);
         const int runs=benchmark ? 12 : detail ? 3 : 1;
         for(int mode=0; mode<runs; mode++) {
-            int count=1;
+            // Settle both weather textures before comparing individual
+            // frames. Leave the time warp frame cold to test the preview.
+            int count=(frame==3 || frame==4 || frame==9 || frame==10 ||
+                       (frame>=59 && frame<=68) || frame==90 || frame==94 ||
+                       frame==95 || frame==97 || frame==102) ? 24 : 1;
             int id=frame+(j>=22)+(probe>=0 ? probe+1 : 0);
             if(detail) {
                 p.options[0]=mode==0 ? 2 : 1;
@@ -300,14 +322,18 @@ static bool run(bool detail, bool uhd, bool benchmark) {
                 id=frame*100+mode*20;
             }
             if(benchmark) {
+                count=mode==0 ? 24 : 1;
                 id=frame*100+mode;
                 QueryPerformanceCounter(&begin);
             }
             for(int k=0;k<count;k++) {
                 ctx->ClearRenderTargetView(target.p,sky);
-                ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,i==6 || j==20?.03f:0,0);
+                ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,(i==6 || j==20 || frame==93) ? .03f : 0,0);
                 SubmitFrame(id+k,(float*)&p); drawEvent(id+k);
                 if(strncmp(message,"Rendering",9)) return false;
+            }
+            if(frame>=90 && !strstr(message,frame==99 || frame==100 ? "mode transition" : "mode orbit")) {
+                strcpy(message,"Incorrect orbital handoff"); return false;
             }
             if(detail && mode!=0 && !strstr(message,"1920x1080 -> 1920x1080")) return false;
             Ref<ID3D11RenderTargetView> check;
