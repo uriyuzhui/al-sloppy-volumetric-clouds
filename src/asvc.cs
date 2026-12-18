@@ -40,7 +40,7 @@ namespace asvc
             if (dll == IntPtr.Zero) throw new IOException("Could not load " + path);
             Setup = Bind<SetupProc>(dll,"Setup");
             Reload = Bind<ReloadProc>(dll,"Reload");
-            Submit = Bind<SubmitProc>(dll,"Submit");
+            Submit = Bind<SubmitProc>(dll,"SubmitFrame");
             Status = Bind<StatusProc>(dll,"Status");
         }
 
@@ -56,13 +56,14 @@ namespace asvc
     {
         public readonly float bottom, top, wind, cover, extinction, shadows, scale, divisor, steps, flip, diagnostics;
         public readonly int stage;
-        public readonly float haze, mapDivisor;
+        public readonly float haze, mapDivisor, stormTop, shafts, shine;
 
         public Profile(string path)
         {
             ConfigNode data = ConfigNode.Load(path).GetNode("ASVC");
             bottom = Read(data,"base",100,30000);
             top = Read(data,"top",bottom+200,50000);
+            stormTop = data.HasValue("stormTop") ? Read(data,"stormTop",top,50000) : top;
             wind = Read(data,"wind",-200,200);
             cover = Read(data,"coverage",0,1);
             extinction = Read(data,"extinction",0,.02f);
@@ -72,8 +73,10 @@ namespace asvc
             steps = Mathf.Round(Read(data,"steps",16,192));
             flip = Mathf.Round(Read(data,"flipY",-1,1));
             haze = Read(data,"haze",0,1);
+            shafts = data.HasValue("sunShafts") ? Read(data,"sunShafts",0,1) : .8f;
+            shine = data.HasValue("planetShine") ? Read(data,"planetShine",0,1) : .65f;
             mapDivisor = Mathf.Round(Read(data,"mapDivisor",1,4));
-            diagnostics = Read(data,"diagnostics",0,4);
+            diagnostics = Read(data,"diagnostics",0,5);
             stage = (int)Read(data,"stage",0,3);
         }
 
@@ -93,7 +96,7 @@ namespace asvc
         static readonly CameraEvent[] Stages = { CameraEvent.AfterForwardAlpha,
             CameraEvent.BeforeImageEffects, CameraEvent.AfterEverything, CameraEvent.AfterSkybox };
         CameraEvent stage;
-        readonly float[] frame = new float[32];
+        readonly float[] frame = new float[36];
         readonly HashSet<int> seen = new HashSet<int>();
         string directory, shaderPath, configPath, status;
         DateTime shaderTime, configTime;
@@ -101,7 +104,7 @@ namespace asvc
         IntPtr render;
         CommandBuffer buffer;
         Camera attached;
-        int sequence;
+        int sequence, lastFrame;
         bool active = true;
         bool lastScaled;
         float nextPoll;
@@ -203,7 +206,8 @@ namespace asvc
             // Subtracting transformed points also cancels the floating origin.
             float units = scaled ? (float)(ScaledSpace.ScaledToLocalSpace(Vector3.right)
                 - ScaledSpace.ScaledToLocalSpace(Vector3.zero)).magnitude : 1f;
-            double phase = Planetarium.GetUniversalTime() * profile.wind / body.Radius;
+            double time = Planetarium.GetUniversalTime();
+            double phase = time * profile.wind / body.Radius;
             Quaternion basis = Quaternion.AngleAxis((float)(-phase * Mathf.Rad2Deg % 360), Vector3.up)
                              * Quaternion.Inverse(body.bodyTransform.rotation);
             float tan = Mathf.Tan(cam.fieldOfView * Mathf.Deg2Rad * .5f);
@@ -217,14 +221,23 @@ namespace asvc
             frame[20] = profile.bottom; frame[21] = profile.top;
             frame[22] = profile.cover; frame[23] = profile.extinction;
             frame[24] = profile.scale; frame[25] = profile.steps;
-            frame[26] = (float)(phase % (Math.PI * 2)); frame[27] = profile.diagnostics;
+            // Periodic evolution follows game time independently of planet radius.
+            frame[26] = profile.wind == 0 ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
+            frame[27] = profile.diagnostics;
             frame[28] = scaled ? profile.mapDivisor : profile.divisor;
             frame[29] = QualitySettings.activeColorSpace == ColorSpace.Linear ? 1 : 0;
             frame[30] = profile.haze;
+            frame[31] = profile.stormTop;
+            frame[32] = profile.shafts;
+            frame[33] = profile.shine;
             if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));
             lastScaled = scaled;
+            // A gap in event IDs discards history after a scene change, a
+            // disabled effect, or a camera that did not render last frame.
+            if (Time.frameCount != lastFrame + 1 || first) ++sequence;
+            lastFrame = Time.frameCount;
             Native.Submit(++sequence, frame);
             if (attached != null) Detach(attached);
             buffer.Clear();

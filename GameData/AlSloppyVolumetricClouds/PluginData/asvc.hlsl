@@ -1,12 +1,16 @@
 // All distances are metres in a rotating, body-centred coordinate system.
 cbuffer Frame : register(b0) {
-    float4 eye, dx, dy, look, sun, layer, style, options, target;
+    float4 eye, dx, dy, look, sun, layer, style, options, effects, target;
+    float4 oldEye, oldDx, oldDy, oldLook, temporal;
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
 Texture2DMS<float> depthMS : register(t2);
 Texture2D<float4> cloud : register(t3);
-Texture2D<float2> info : register(t4);
+Texture2D<float4> info : register(t4);
+Texture2D<float4> history : register(t5);
+Texture2D<float4> ranges : register(t6);
+Texture2D<float4> sunMap : register(t7);
 SamplerState wrapLinear : register(s0);
 
 struct Raster { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
@@ -52,98 +56,510 @@ float weatherScale() { return style.x * sqrt(max(1,eye.w/1000000)); }
 float3 fronts(float3 n) {
     float3 shear = noise3(n*1.85).abr-.5;
     n = normalize(n+shear*.052);
-    n = curlFront(n,normalize(float3(.38,.56,.74)),4.4);
-    n = curlFront(n,normalize(float3(-.75,-.49,.44)),-4);
-    n = curlFront(n,normalize(float3(.53,-.56,-.63)),-3.7);
-    n = curlFront(n,normalize(float3(-.47,.56,-.72)),4.5);
+    float pulse = sin(style.z);
+    n = curlFront(n,normalize(float3(.38,.56,.74)),3.4+1.2*pulse);
+    n = curlFront(n,normalize(float3(-.75,-.49,.44)),-3.1+1.3*pulse);
+    n = curlFront(n,normalize(float3(.53,-.56,-.63)),-3.2-1.1*cos(style.z));
+    n = curlFront(n,normalize(float3(-.47,.56,-.72)),3.3-.97*cos(style.z));
     return n;
 }
 
-float weather(float3 p) {
+// h=0 and h=1 are reference levels. Include the entire elevated
+// moisture layer in the ray bounds even with deep convection disabled.
+float ceiling() { return max(layer.y+.46*(layer.y-layer.x),options.w); }
+float iceHeight() { return max(ceiling()+200,layer.y+3600*style.x); }
+float shellHeight() { return (ceiling()-layer.x)/(layer.y-layer.x); }
+
+// Coverage, inversion strength, relative condensation height and upper moisture. Sample in
+// the wind frame so features travel with their parent weather systems.
+float4 weather(float3 p) {
     float3 n = normalize(p);
     float3 q = fronts(n) * (eye.w/(550000*weatherScale()));
-    float4 warp = noise3(q);
+    float3 cycle = float3(sin(style.z),cos(style.z),sin(2*style.z));
+    float4 warp = noise3(q + .052*cycle);
     float3 f = q + (warp.abr-.5)*.15;
-    float frontal = noise3(f + .27).b;
-    float pockets = noise3(f*4.7).a;
-    float belts = -.042*cos(n.y*10.7);
-    return saturate(layer.z + (frontal-.5)*1.23 + (pockets-.5)*.44 + belts);
+    float4 front = noise3(f + .27 + .043*cycle);
+    float4 pockets = noise3(f*4.7 - .117*cycle);
+    // A wandering tropical convergence zone, drier subtropical air
+    // and two broad storm tracks. Use the uncurled latitude so a
+    // cyclone cannot wrap a whole climate belt around its centre.
+    float latitude = abs(n.y + .19*(warp.a-.5) + .022*cycle.x);
+    float tropical = 1-smoothstep(.025,.22,latitude);
+    float dry = smoothstep(.15,.41,latitude)*(1-smoothstep(.49,.69,latitude));
+    float track = smoothstep(.51,.74,latitude)*(1-smoothstep(.83,.97,latitude));
+    float belts = -.052 + .035*tropical - .083*dry + .129*track;
+    belts += .056*(warp.r-.5) - .059*smoothstep(.89,1,abs(n.y));
+    float cover = saturate(layer.z + (front.b-.5)*1.23 + (pockets.a-.5)*.44 + belts);
+    float stable = smoothstep(.34,.68,.65*front.a+.35*pockets.b+.10*abs(n.y)+.08*dry-.009*tropical);
+    // Synthetic surface parcel. The profile base sets the reference
+    // dew-point depression, roughly 8 kelvin per kilometre of lift.
+    float temp = 300-42*latitude*latitude+9*(front.r-.5);
+    float spread = layer.x*.008 + 11*(.49-cover) + 13*(pockets.b-.5)
+                 - 13*stable*smoothstep(.66,.97,cover);
+    float dew = temp-clamp(spread,-4,35);
+    // Bolton LCL temperature, dry adiabatic pressure ratio and
+    // hypsometric thickness using mean parcel temperature.
+    float tlcl = 56+rcp(rcp(dew-56)+log(temp/dew)/800);
+    float logPressureRatio = 3.5*log(temp/tlcl);
+    float base = 14.63*(temp+tlcl)*logPressureRatio;
+    float offset = (base-layer.x)/(layer.y-layer.x);
+    // A separate moist intrusion above the inversion can remain
+    // saturated over dry low air. Its phase differs from surface weather.
+    float upper = .58*front.g+.42*pockets.r+.11*track+.22*(layer.z-.45);
+    return float4(cover,stable,offset,upper);
 }
 
-float density(float3 p, float h, float w, bool fine) {
-    if (h <= 0 || h >= 1 || w < .035) return 0;
-    // Stretch lower frequencies vertically in convective areas. Keep surface
-    // detail isotropic and advect it at a slightly different rate.
-    float3 q = p / (16900*style.x);
-    float3 main = q - normalize(p)*h*w*.084;
-    float3 flow = float3(sin(style.z*41),cos(style.z*41),sin(style.z*19));
-    q += flow*.031;
-    float4 n = noise3(main);
-    float crown = .26 + .72*smoothstep(.26,.84,w);
-    float taper = smoothstep(.0,.085,h) * (1-smoothstep(crown*.33,crown,h));
-    float mass = n.r + .34*(n.g-.48) + .66*(w-.5) - .506 - (1-taper)*.68;
-    if (mass < -.14) return 0;
-    float4 folds = noise3(q*3.31 + (n.abr-.5)*.135);
-    mass += (folds.g-.49)*.29 + (folds.r-.5)*.12;
-    if (fine) {
-        float4 edge = noise3(q*12.3 + folds.abr*.24);
-        mass += (edge.g-.485)*.13 + (edge.r-.5)*.05;
+// Storm potential and growth phase are fixed at the cell centre.
+// Cache the last visited cell along the ray, including empty tiles.
+struct Cell {
+    float3 tile;
+    float energy;
+    float pulse;
+    float base;
+};
+
+Cell emptyCell() {
+    Cell cell = (Cell)0;
+    cell.tile = 1e8;
+    return cell;
+}
+
+// Intersect a jittered 3D lattice with the sphere. The entire cell, including
+// its downwind anvil, fits within its tile, so no neighbour search is needed.
+float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
+    if (options.w<=layer.y || abs(p.y)>.99*length(p)) return 0;
+    float3 up = normalize(p);
+    float tiles = eye.w/(19500*style.x);
+    float3 pos = up*tiles;
+    float3 origin = float3(.39,.62,.12);
+    float3 tile = floor(pos+origin);
+    float4 seed = noise3(tile*.371+.163);
+    float3 centre = tile+.5-origin+(seed.rga-.5)*.24;
+    float3 delta = pos-centre;
+    float d2 = dot(delta,delta);
+    if (d2>=.14) return 0;
+    [branch] if (any(tile!=cell.tile)) {
+        cell.tile = tile;
+        cell.energy = 0;
+        // Evaluate at the cell centre to avoid splitting the cap on
+        // glancing cuts or displacing it as the camera moves.
+        float offset = abs(length(centre)-tiles);
+        if (offset<.205) {
+            float4 localWeather = weather(centre);
+            cell.base = localWeather.z;
+            float potential = smoothstep(.36,.69,localWeather.x)*(1-.96*localWeather.y)*
+                (1-smoothstep(.68,.96,abs(normalize(centre).y)))*(1-smoothstep(.115,.205,offset));
+            cell.pulse = .5+.5*sin(6*style.z + 18*seed.a);
+            cell.energy = saturate(potential*(.42+.8*cell.pulse)+.45*(seed.b-.5)*smoothstep(.05,.30,potential));
+        }
     }
-    return smoothstep(.018,.168,mass)*taper*saturate(w*3);
+    float energy = cell.energy;
+    if (energy<.10) return 0;
+    delta -= up*dot(delta,up);
+    float pulse = cell.pulse;
+    float mature = smoothstep(.56,.823,energy);
+    float storm = (options.w-layer.x)/(layer.y-layer.x);
+    h -= cell.base;
+    float height = min(storm-cell.base,lerp(.38,storm-cell.base,smoothstep(.10,.92,energy)));
+    if (height<=0) return 0;
+    float z = h/height;
+    if (z<=0 || z>=1) return 0;
+    // Updrafts gather into turrets around a rising core. Above the
+    // inversion, outflow spreads in a shallower downwind sheet.
+    float3 wind = cross(float3(0,1,0),up);
+    float3 uv = p/(16900*style.x)-up*.032*sin(6*style.z);
+    float4 shape = noise3(uv);
+    float4 detail = noise3(uv*3.61+.038*shape.abr);
+    float folds = (detail.g-.5)*.063+(detail.r-.5)*.032;
+    if (fine) {
+        float4 tuft = noise3(uv*11.8+.036*detail.abr);
+        // Small lobes gather on protruding, actively rising folds.
+        float relief = smoothstep(.22,.72,detail.g+.21*(shape.a-.5));
+        folds += (tuft.g-.5)*lerp(.016,.035,relief)+(tuft.r-.5)*.008;
+        float4 bead = noise3(uv*38+.045*tuft.abr);
+        folds += (bead.g-.5)*lerp(.003,.008,relief);
+    }
+    float edge = (shape.r-.5)*.094+(shape.g-.5)*.068+folds;
+    // A mature column loses its smaller protrusions as it feeds
+    // the ice outflow. Young towers keep their rounded growing tips.
+    float column = mature*smoothstep(.15,.66,z);
+    edge = lerp(edge, (shape.a-.5)*.046+(shape.r-.5)*.05+folds*.32,column);
+    float rise = smoothstep(.08,.9,z);
+    float3 axis = delta-wind*.022*rise;
+    float r = length(axis);
+    float width = .071+.040*energy+.081*(1-smoothstep(.14,.60,z));
+    width += column*(.091*smoothstep(.47,.82,z)-.027);
+    float dome = .145*smoothstep(.69+.14*mature,1,z);
+    float core = width-r+edge-dome;
+    float4 buds = noise3((up*tiles+.14*axis)*.93+shape.bra*.037);
+    float capHeight = .31+.48*smoothstep(.27,.73,buds.r)+edge-.124*mature;
+    float budsWidth = .162+.03*energy-.091*rise;
+    float turrets = min(budsWidth-r+edge,(capHeight-z)*.37+folds);
+    // Multiple updrafts can break through the flanks. Their tops are
+    // rounded independently, well below the more diffuse ice outflow.
+    float3 east = normalize(wind);
+    float3 north = cross(up,east);
+    float sa,ca;
+    sincos(13*seed.g,sa,ca);
+    float2 local = float2(dot(axis,east),dot(axis,north));
+    float2 side = float2(ca,sa);
+    [unroll] for (int k=0;k<3;k++) {
+        float vigor = seed[k];
+        float summit = (.385+.32*vigor+.084*pulse)*(1-.32*mature);
+        float girth = (.056+.041*seed[k+1])*(1-.09*mature);
+        float2 lateral = local-side*(.107+.090*vigor+.016*rise)*(1-.34*mature);
+        float3 cap = float3(lateral,max(z-summit+.17,0)*girth/.17);
+        // Keep strong billows attached to the feeder column. The
+        // large-scale displacement falls off before it can turn a
+        // narrow turret into a stack of disconnected droplets.
+        float skin = (edge*.49+folds*.19)*(1-.38*mature);
+        turrets = max(turrets,girth-length(cap)+skin);
+        side = float2(-.5*side.x-.866*side.y,.866*side.x-.5*side.y);
+    }
+    float crisp = smoothstep(.12,.70,pulse*.36+energy*.64)*smoothstep(.02,.31,z);
+    crisp *= 1-.45*column;
+    float tower = smoothstep(lerp(-.024,.009,crisp),lerp(.069,.017,crisp),max(core,turrets));
+    // A broad skylight probe covers both sides of a narrow boundary.
+    if (cone>0) tower = smoothstep(.012-cone,.012+cone,max(core,turrets));
+    // Keep incipient storms rounded. The cap broadens and shears as
+    // the cell matures, and different cells reach different widths.
+    float spread = mature*lerp(.71,1,smoothstep(.18,.81,seed.r));
+    float3 fan = delta-wind*(.054+.071*spread);
+    fan += north*(shape.b-.5)*.064;
+    float outflow = length(fan-.37*wind*dot(fan,wind));
+    float rim = outflow/(.126+.159*spread);
+    // The spreading ice has a common upper boundary. Stretch the
+    // fine structure downwind and put most relief on the underside.
+    float downwind = smoothstep(-.14,.18,dot(fan,wind));
+    float3 streak = fan-.64*wind*dot(fan,wind);
+    float4 ice = noise3(streak*2.3 + seed.bra + up*z*.74);
+    // Fray the outflow along the wind. Thin wisps modulate opacity
+    // much more than the height of the anvil top.
+    float fiber = (detail.a-.5)*.45 + (shape.g-.48)*.16;
+    if (fine && z>.53) {
+        float4 strands = noise3(streak*10.3+seed.bra+up*z*2.9+ice.abr*.32);
+        fiber += smoothstep(.53,.68,z)*(strands.r-.5+.31*(strands.g-.48));
+    }
+    float feather = ice.r-.5+.38*(ice.g-.48)+.37*fiber;
+    float fringe = rim-.41*(buds.a-.5)-.44*feather-.23*(shape.b-.5);
+    // Near the updraft a compact dome can overshoot the ice plane.
+    // Disturb the outer margin much more than the altitude of the lid.
+    float domeLift = (1-smoothstep(.01,.105,r))*.025*pulse;
+    float lid = .892+.021*(shape.b-.5)+.028*feather+.020*fiber-.006*rim*rim+domeLift;
+    float base = .723+.136*smoothstep(.06,.85,rim)+.075*(shape.a-.5)+.052*feather+.051*fiber;
+    float fringeWidth = .044+.106*downwind;
+    float edgeIce = 1-smoothstep(.76-fringeWidth,1+fringeWidth,fringe);
+    float fade = .011+.013*downwind+.012*smoothstep(.44,1,fringe);
+    float slab = smoothstep(base-2*fade,base+fade,z)*(1-smoothstep(lid-fade,lid+.66*fade,z));
+    float anvil = edgeIce*slab*lerp(1.15,.265,downwind)*saturate(.74+.81*feather+.56*fiber);
+    tower *= (1-mature*smoothstep(.81,.86,z))*(1-.25*column);
+    float taper = smoothstep(.015,.12,h)*(1-smoothstep(.96,1,z));
+    return max(tower*(1+4.65*crisp*crisp),anvil*mature)*taper*
+        smoothstep(.10,.38,energy)*(1-smoothstep(.09,.14,d2));
+}
+
+float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, float cone) {
+    if (h>=shellHeight()) return 0;
+    float tower = convection(p,h,fine,cell,cone);
+    float3 q = p / (16900*style.x);
+    if (w.w>.54 && h>.65) {
+        float4 mid = noise3(q*.64 + float3(.17,.36,.04)+ .06*sin(style.z));
+        float level = 1.09+.29*(mid.b-.5)-.12*w.y;
+        float thickness = .055+.14*smoothstep(.54,.81,w.w);
+        float depth = abs(h-level)/thickness;
+        float wet = mid.r+.34*(mid.g-.48)+1.6*(w.w-.65)-.48;
+        if (fine && depth<1) {
+            float4 ripples = noise3(q.zxy*3.2+mid.bra*.13);
+            wet += (ripples.g-.48)*.14+(ripples.r-.5)*.085;
+        }
+        tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
+                    *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
+    }
+    h -= w.z;
+    if (h<=0 || h>=1.17 || w.x<.035) return tower;
+    // Pull some of a cumulus crown down into its supporting stem.
+    float stem = (1-w.y)*smoothstep(.23,.63,w.x);
+    float3 up = normalize(p);
+    float3 main = q + up*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
+    float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
+    q += flow*.031;
+    float4 n = noise3(main+.019*flow);
+    // Broad, slowly varying air masses organize neighboring lobes.
+    // Mix two fixed scales so changing humidity cannot slide the noise
+    // coordinates or change their phase over a planet-sized distance.
+    float4 group = noise3((main+.019*flow)*.41);
+    float organized = smoothstep(.23,.78,.47*group.b+.22*w.y+.43*w.x);
+    float bankSize = .19+.65*organized;
+    n.rg = lerp(n.rg,group.rg,bankSize);
+    // Approximate neutral buoyancy in the capping layer. A colder
+    // saturated parcel cools faster. Stability lowers the environmental
+    // lapse rate, so the parcel loses its thermal excess sooner.
+    float lcl = layer.x+w.z*(layer.y-layer.x);
+    float parcelTemp = 300-42*up.y*up.y-.0098*lcl;
+    float moistRate = lerp(8,4.6,smoothstep(245,290,parcelTemp)); // K/km
+    // Cold air also has a steeper background lapse rate. Keep polar
+    // clouds from collapsing to a film at the condensation level.
+    float capRate = lerp(2.6,1.3,w.y)+.83*(moistRate-4.6);
+    float excess = lerp(3.62+4.58*smoothstep(.22,.81,w.x),4.56+1.93*n.b,w.y);
+    float crown = .25*excess/(moistRate-capRate); // relative to a 4 km profile
+    float quiet = organized*smoothstep(.53,.89,w.x);
+    // Stable caps suppress buoyancy. Vary the depth between
+    // neighboring parcels to avoid clipping adjacent crowns together.
+    crown *= (1-.17*quiet)*clamp(1+.62*(group.a-.5)+.39*(n.r-.48),.58,1.35);
+    crown = min(crown,min(1.16,1.44-w.z));
+    // The condensation level rises in dry pockets and varies less
+    // beneath stable sheets. Keep the lowest bases inside the profile.
+    float dry = smoothstep(.19,.78,.51*n.a+.32*(1-n.g)+.17*(1-w.x));
+    float bottom = (.012+.156*dry)*lerp(1,.52,w.y);
+    if (crown<=bottom+.025) return tower;
+    float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
+    float mass = n.r + .36*(n.g-.48) + .66*(w.x-.5) - .506;
+    mass += .083*organized*(group.a-.5)+.028*quiet;
+    mass += w.y*(.14+.18*(.5-n.r))*smoothstep(.16,.55,w.x);
+    mass -= (.11*dry+.034-.034*stem)*(1-smoothstep(.17,.63,h));
+    // A shallow, connected bank shares the base of the growing
+    // cumulus. Its broad humidity variations keep clear sectors open.
+    float moisture = w.x+.13*w.y+.33*(n.b-.5);
+    float deck = smoothstep(.63,.86,moisture);
+    float body = n.r+.17*(n.g-.5)+.33*(n.b-.5);
+    float depth = .104+.204*deck+.12*(body-.5);
+    float sheet = smoothstep(bottom,bottom+.077,h)*(1-smoothstep(depth-.13,depth+.09,h));
+    float foundation = body-.70+.41*deck-.93*(1-sheet);
+    // Estimate the footprint before height taper. A dense bank can
+    // have a thin optical surface even in the middle of the deck.
+    float interior = smoothstep(.025,.265,mass)*saturate(.18+.48*w.y+.54*organized);
+    mass = max(mass-(1-taper)*.68-.012*(1-deck),foundation);
+    if (mass < -.14) return tower;
+    // Moist updrafts have a narrow condensation boundary. Vary it across
+    // the same bank with a slower field than the individual billows.
+    float lift = smoothstep(.14,.51,w.x)*lerp(1,.35,w.y);
+    float crownLift = smoothstep(.08,.48,h/crown);
+    float bloom = smoothstep(.25,.64,n.a+.24*(n.g-.46));
+    float crisp = saturate(1.82*lift*lerp(.44,1,bloom))*lerp(.29,1,crownLift);
+    // Preserve gently rolling tops across larger, wetter banks.
+    crisp *= 1-.49*quiet;
+    float rim = (1-interior)*crownLift*smoothstep(.18,.58,w.x);
+    crisp = lerp(crisp,1,.28*rim);
+    float support = smoothstep(-.023,.09,mass);
+    // Advect the fine scales with the larger lobes, turning each
+    // octave away from the axes of the repeating cellular texture.
+    float3 flowUV = q + (n.abr-.5)*.019 + (group.abr-.5)*.039;
+    float4 folds = noise3(flowUV*2.15 + (n.abr-.5)*lerp(.035,.004,crisp));
+    float relief = (folds.g-.49)*(.24+.078*crisp) + (folds.r-.5)*.074;
+    // Let some billows break through the sheet in coherent patches.
+    float calm = interior*(1-.48*smoothstep(.48,.79,folds.b));
+    mass += lerp(relief,(folds.r-.5)*.21,calm)*(1-.46*organized);
+    if (fine) {
+        float3 detailUV = flowUV*9.63 + (folds.abr-.5)*.127;
+        float4 edge = noise3(mul(float3x3(.8,-.6,0,.48,.64,-.6,.36,.48,.8),detailUV));
+        float erosion = (edge.g-.485)*lerp(.13,.16,crisp) + (edge.r-.5)*.05;
+        // Use smooth turbulence inside the bank. Away from the
+        // perimeter the small cellular lobes would read as a lattice.
+        erosion = lerp(erosion,(edge.a-.5)*.057,calm);
+        float4 bead = noise3(detailUV.zxy*3.53 + (edge.bra-.5)*.115);
+        erosion += (bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
+        mass += (min(0,erosion)+max(0,erosion)*smoothstep(-.03,.06,mass))*
+                (1-.37*organized)*(1-.41*calm);
+    }
+    float bank = smoothstep(lerp(.018,.063,crisp),lerp(.145,.082,crisp),mass);
+    if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
+    return max(tower,bank*(.035+.965*support)*(1+5.3*crisp*crisp)*taper*saturate(w.x*3));
+}
+
+float density(float3 p, float h, float4 w, bool fine, inout Cell cell) {
+    return sampleDensity(p,h,w,fine,cell,0);
 }
 
 float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
-float optical(float3 p, float w) {
-    float total=0, dist=0, stride=84*style.x;
-    [loop] for (int i=0; i<10; ++i) {
+float2 optical(float3 p, float4 w, Cell cell) {
+    float total=0, remote=0, dist=0, stride=33*style.x;
+    [loop] for (int i=0; i<15; ++i) {
         float3 q = p + sun.xyz*(dist + stride*.46);
         float h = altitude(q);
-        if (h>=1 && dot(q,sun.xyz)>0) break;
+        if (h>=shellHeight() && dot(q,sun.xyz)>0) break;
         // A distant bank may have different coverage than the receiver.
-        if (i==5 || i==7 || i==9) w = weather(q);
-        total += density(q,h,w,i<2)*stride;
+        if (i>=5 && (i&1)==1) w = weather(q);
+        // Long strides sample a broad patch of cloud. Limit how much a
+        // single unresolved tuft can darken the entire light path.
+        float rho = density(q,h,w,i<3,cell);
+        float unresolved = smoothstep(160,1300,stride/style.x);
+        float mass = rho*stride/(1+unresolved*.69*rho*stride*layer.w);
+        // Fade the contribution of remote occluders behind a dense
+        // foreground lobe before terminating the light ray.
+        remote += mass*smoothstep(550,2500,dist/style.x)*(1-smoothstep(2,5,total*layer.w));
+        total += mass;
         if (total*layer.w>5) break;
         dist += stride;
-        stride = min(stride*1.65,1700*style.x);
+        stride = min(stride*1.79,1700*style.x);
     }
-    return total*layer.w;
+    return float2(total,remote)*layer.w;
+}
+
+// Orthographic projection along sunlight. Snap the map centre in
+// body space so the ray lattice stays still as the camera translates.
+float mapWidth() { return 40000*style.x; }
+float localWeight() {
+    return 1-smoothstep(.60,1,(length(eye.xyz)-eye.w)/mapWidth());
+}
+
+void sunBasis(out float3 x,out float3 y,out float3 origin) {
+    float3 axis = abs(sun.y)<.95 ? float3(0,1,0) : float3(1,0,0);
+    x = normalize(cross(axis,sun.xyz));
+    y = cross(sun.xyz,x);
+    origin = normalize(eye.xyz)*eye.w;
+    float pitch = mapWidth()/256;
+    float2 offset = float2(dot(origin,x),dot(origin,y))/pitch;
+    float2 snap = (round(offset)-offset)*pitch;
+    origin += x*snap.x + y*snap.y;
+}
+
+float2 sunUV(float3 p) {
+    float3 x,y,origin;
+    sunBasis(x,y,origin);
+    return .5+float2(dot(p-origin,x),dot(p-origin,y))/mapWidth();
+}
+
+// Store direct sunlight at cloud base and three heights above it.
+// Integrate the sunward shell only, even when the eye is above the deck.
+float4 Transmission(Raster r) : SV_Target {
+    float3 x,y,origin;
+    sunBasis(x,y,origin);
+    float3 p = origin + mapWidth()*(x*(r.uv.x-.5)+y*(r.uv.y-.5));
+    float start = crossings(p,sun.xyz,eye.w).y;
+    if (start < -1e9) return 1;
+    float end = crossings(p,sun.xyz,eye.w+ceiling()).y;
+    float ds = min((end-start)/24,2400*style.x);
+    float4 tau=0;
+    Cell cell=emptyCell();
+    float4 w=0;
+    [loop] for(int i=0;i<24;i++) {
+        float3 q = p+sun.xyz*(start+(i+.5)*ds);
+        if ((i&3)==0) w=weather(q);
+        float h = altitude(q);
+        float opticalDepth = density(q,h,w,false,cell)*ds*layer.w;
+        // Cumulative depth above the ground and three levels within
+        // the bank. Keep the high layers even under an opaque deck.
+        float3 fraction = saturate(.5+(h-float3(.48,.87,1.24))*
+            (layer.y-layer.x)/max(1,ds*dot(normalize(q),sun.xyz)));
+        tau += float4(1,fraction)*opticalDepth/(1+.24*opticalDepth);
+    }
+    return exp(-tau);
+}
+
+float mapWeight(float2 uv) {
+    float2 edge=abs(uv-.5);
+    return 1-smoothstep(.36,.485,max(edge.x,edge.y));
+}
+
+float irradiance(float3 p) {
+    // Broad footprint of reflected light on the underside of the deck.
+    float2 uv = sunUV(normalize(p)*eye.w);
+    float2 d = float2(.023,.017);
+    float sky = sunMap.SampleLevel(wrapLinear,uv,0).x*.32;
+    sky += .17*(sunMap.SampleLevel(wrapLinear,uv+d,0).x+sunMap.SampleLevel(wrapLinear,uv-d,0).x
+              + sunMap.SampleLevel(wrapLinear,uv+float2(-d.y,d.x),0).x
+              + sunMap.SampleLevel(wrapLinear,uv+float2(d.y,-d.x),0).x);
+    float2 edge = abs(uv-.5);
+    return lerp(sky,.5,smoothstep(.36,.47,max(edge.x,edge.y)));
 }
 
 float shadowAt(float3 p) {
     float elev = dot(normalize(p),sun.xyz);
-    if (elev<=0 || altitude(p)>1) return 0;
-    float2 span = crossings(p,sun.xyz,eye.w+layer.y);
-    float start = max(0,crossings(p,sun.xyz,eye.w+layer.x).y);
-    float ds = min((span.y-start)/9,1300);
-    float w = weather(p + sun.xyz*(start+ds*4));
-    float tau=0;
-    [unroll] for(int i=0;i<9;i++) {
-        float3 q = p + sun.xyz*(start+(i+.5)*ds);
-        tau += density(q,altitude(q),w,false);
+    if (elev<=0 || altitude(p)>shellHeight()) return 0;
+    // Reuse the same blockers under a shaft and at its footprint.
+    float blend=0, cached=0;
+    if (temporal.z>0 && altitude(p)<0) {
+        float2 uv = sunUV(p);
+        blend = localWeight()*mapWeight(uv)*smoothstep(.01,.1,elev);
+        cached = sun.w*smoothstep(0,.22,elev)*(1-sunMap.SampleLevel(wrapLinear,uv,0).x);
+        if (blend>=1) return cached;
     }
-    return sun.w*smoothstep(0,.22,elev)*(1-exp(-tau*ds*layer.w*.68));
+    float2 span = crossings(p,sun.xyz,eye.w+ceiling());
+    float start = max(0,crossings(p,sun.xyz,eye.w).y);
+    float ds = min((span.y-start)/12,1400*style.x);
+    float4 w = 0;
+    Cell cell = emptyCell();
+    float tau=0;
+    [loop] for(int i=0;i<12;i++) {
+        float3 q = p + sun.xyz*(start+(i+.5)*ds);
+        if ((i%4)==0) w = weather(q);
+        float rho = density(q,altitude(q),w,false,cell);
+        tau += rho/(1+.56*ds*layer.w*rho);
+    }
+    return lerp(sun.w*smoothstep(0,.22,elev)*(1-exp(-tau*ds*layer.w*.68)),cached,blend);
 }
 
-float3 lighting(float3 p, float h, float w, float rho, float mu, float distance) {
+float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell) {
     float elev = dot(normalize(p),sun.xyz);
     float day = smoothstep(-.105,.10,elev);
-    float warm = 1-smoothstep(-.05,.29,elev);
-    float3 sunlight = lerp(float3(1,.962,.89),float3(1.45,.79,.23),warm);
-    float3 ambient = lerp(float3(.115,.164,.255),float3(.39,.51,.69),saturate(h*1.6));
-    float tau = optical(p,w);
+    float warm = 1-smoothstep(.045,.30,elev);
+    float3 sunlight = lerp(float3(1.14,.99,.81),float3(1.83,1.01,.124),warm);
+    float3 ambient = lerp(float3(.085,.197,.37),float3(.20,.465,.83),smoothstep(-.1,1.20,h));
+    float2 path = optical(p,w,cell);
+    float tau = path.x;
+    float cast = 1-exp(-path.y);
+    // A high storm shadows even opaque parts of the lower bank where
+    // the local light march stops before reaching the obstruction.
+    float shelter = 0;
+    if (temporal.z>0 && h<1.24) {
+        float2 uv = sunUV(p);
+        float3 direct = sunMap.SampleLevel(wrapLinear,uv,0).yzw;
+        float t = lerp(direct.x,direct.y,smoothstep(.04,.44,h));
+        t = lerp(t,direct.z,smoothstep(.44,.85,h));
+        shelter = (1-t)*mapWeight(uv)*localWeight()*(1-smoothstep(1.04,1.24,h));
+    }
     float edge = 1.0 / (1.04 - .98*mu);
-    float phase = .73 + .18*mu*mu + .093*edge;
+    float phase = .72 + .16*mu*mu + .16*edge;
+    float rim = saturate(.5+.5*mu);
     // Local optical depth also attenuates skylight in dense cores.
     float core = 1-exp(-2.6*tau);
-    ambient *= lerp(.96,.30,core)*lerp(float3(1,1,1),float3(.87,.61,.37),warm);
-    float bounce = .23*exp(-1.7*tau) + .045*exp(-.38*tau);
-    float scattering = 1.45*phase*exp(-3.1*tau) + bounce + warm*(.09*exp(-.22*tau)+.73*exp(-1.25*tau));
-    float3 c = ambient*(.76+.18*rho) + sunlight*scattering*(.46+.34*saturate(2*elev));
+    ambient *= lerp(.78,.34,core)*lerp(float3(1,1,1),float3(.29,.37,.60),warm);
+    // Broader scattering lobes fill shadowed edges without carrying the
+    // intense forward peak through the entire bank.
+    float bounce = .39*exp(-.64*tau) + .18*exp(-.17*tau);
+    // A narrow lobe of light escapes from the sun-facing surface
+    // while the thicker interior receives predominantly diffuse light.
+    float silver = 1.04*rim*rim*exp(-4.3*tau)*(1-.8*warm);
+    float scattering = 1.28*phase*exp(-1.78*tau) + bounce + silver + warm*.47*exp(-.68*tau);
+    // Thick walls occlude the sky more than the dilute wisps at their edges.
+    float sky = .98;
+    // Shade recesses under overhangs even on the side facing away from the sun.
+    if (tau>.25 && distance<45000*style.x) {
+        float3 up = normalize(p);
+        float3 side = sun.xyz-up*elev;
+        float3 a = p+(up*310+side*170)*style.x;
+        float3 b = p+(up*1130-side*370)*style.x;
+        float nearCover = sampleDensity(a,altitude(a),w,false,cell,.028);
+        float farCover = sampleDensity(b,altitude(b),w,false,cell,.065);
+        float cover = 1-exp(-.235*nearCover-.165*farCover);
+        sky *= lerp(1,1.37-.82*cover,smoothstep(.25,2,tau)*(1-smoothstep(24000,45000,distance/style.x)));
+    }
+    // Light scattered inside the local lobe can escape from its sides.
+    // A separate bank in the light path also dims that broad source.
+    float3 c = ambient*sky*(1-.28*cast) + sunlight*scattering*(.34+.38*saturate(2*elev))*(1-.64*cast);
+    c += float3(.087,.070,.048)*smoothstep(.14,.95,h)*exp(-.36*tau)*(1-warm);
+    // Diffuse return from a mixed land/ocean surface. Exposed bases
+    // see the ground, while intervening cloud absorbs the return path.
+    if (effects.y>0 && elev>0 && h>0 && h<.69 && tau>.14) {
+        float3 below = p-normalize(p)*min(540*style.x,h*(layer.y-layer.x));
+        float under = density(below,altitude(below),w,false,cell);
+        float open = exp(-.91*under)*(1-smoothstep(.15,.69,h));
+        float lit = .19+.81*irradiance(p);
+        float3 albedo = float3(.116,.151,.187);
+        c += effects.y*localWeight()*albedo*sunlight*lit*open*sqrt(elev)*smoothstep(.14,1,tau);
+    }
+    // Shadowed banks receive a broader, cooler distribution of
+    // skylight. Their local contrast falls under an opaque anvil.
+    float3 fill = float3(.055,.12,.215)*lerp(.31,1,smoothstep(.0,.5,elev));
+    float shade = shelter*smoothstep(.05,.27,elev);
+    c = lerp(c,fill*(.52+.48*sky),shade*.58);
     c = lerp(float3(.002,.004,.009),c,day);
-    float air = 1-exp(-distance/68000);
-    float3 horizon = lerp(float3(.43,.665,.93),float3(.97,.61,.32),warm*.75);
+    // Low sun scatters through a longer column of air. Let warm light
+    // reach the distant banks while keeping nearby shadows blue.
+    float air = 1-exp(-distance*(1+warm*.25)/64000);
+    float3 horizon = lerp(float3(.29,.44,.68),float3(.295,.17,.08),warm*.93);
     return lerp(c, horizon*day + .004, air*.84);
 }
 
@@ -155,7 +571,7 @@ float3 display(float3 c) {
 
 // Thin ice veil above the liquid layer. Elongate across lines of latitude.
 float4 cirrus(float3 p,float3 d,float surface,float above) {
-    float2 ice = crossings(p,d,eye.w+layer.y+3600*style.x);
+    float2 ice = crossings(p,d,eye.w+iceHeight());
     float t = ice.x>0 ? ice.x : ice.y;
     if (t<=0 || t>=surface) return 0;
     float3 n = normalize(p+d*t);
@@ -163,7 +579,10 @@ float4 cirrus(float3 p,float3 d,float surface,float above) {
     float4 curl = noise3(q+.12);
     q += (curl.rba-.5)*.12;
     float mask = smoothstep(.49,.83,noise3(q).b);
-    q.y *= 3.6;
+    // Break up latitude-aligned streaks and fade the nearly edge-on sheet.
+    q += .065*(noise3(n*(eye.w/(91000*style.x))).arb-.5);
+    q.y *= 1.9;
+    mask *= lerp(smoothstep(.075,.34,abs(dot(n,d))),1,above);
     float streak = noise3(q*3.1).a*.68 + noise3(q*9.7).r*.32;
     float a = mask*smoothstep(.31,.79,streak)*.42*lerp(exp(-t/120000),1,above);
     float e = dot(n,sun.xyz);
@@ -180,14 +599,15 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     float3 q = fronts(n)*(eye.w/(88000*weatherScale()));
     // Break up stretched bands with detail in the unwarped body frame.
     float4 broken = noise3(n*(eye.w/(72000*style.x)));
-    float gaps = (broken.r-.5)*.34 + (broken.g-.5)*.28;
-    float w = weather(p);
+    q += (broken.abr-.5)*.09;
+    float gaps = (broken.r-.5)*.45 + (broken.g-.5)*.40;
+    float4 w = weather(p);
     float sum = 0;
     [unroll] for(int i=0;i<9;i++) {
         float3 x = q + (a*(i%3-1) + b*(i/3-1))*min(.04,footprint/260000);
         float4 fold = noise3(x);
         float grain = noise3(x*3.75 + fold.bga*.19).r;
-        float fieldValue = w + gaps + .43*(fold.b-.5) + .23*(fold.r-.5) + .25*(grain-.5);
+        float fieldValue = w.x + .10*w.y*smoothstep(.16,.55,w.x) + gaps + .43*(fold.b-.5) + .23*(fold.r-.5) + .25*(grain-.5);
         sum += smoothstep(.235,.85,fieldValue);
     }
     float coverage = sum/9;
@@ -202,9 +622,59 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     return float4(display(c)*opacity,opacity);
 }
 
-struct Result { float4 light : SV_Target0; float2 guide : SV_Target1; };
+// Use the identical distance mapping for weather anchors and density.
+float rayFraction(float u, float bias, float nearWeight, float warp) {
+    // Move the interval boundaries as well as the samples. On tangential
+    // rays the same bright surface can otherwise fall between steps in rows.
+    u += warp*u*(1-u);
+    return lerp(u,u*u*lerp(1,u,nearWeight),bias);
+}
+
+// Integrate single scattering in the air below the bank. Project
+// each sample along the sun, including blockers outside the camera.
+float4 shafts(float3 p,float3 d,float2 inner,float surface) {
+    float start = max(0,inner.x);
+    float end = min(min(surface,inner.y),mapWidth()*.48);
+    float e = dot(normalize(p),sun.xyz);
+    if (effects.x<=0 || end<=start || e<=0 || layer.w==0) return 0;
+    float mu = dot(d,sun.xyz);
+    float forward = 1/(1+14*(1-mu));
+    float ds = (end-start)/24;
+    float2 uv = sunUV(p+d*start);
+    float2 delta = (sunUV(p+d*end)-uv)/24;
+    float sum=0, lit=0;
+    [loop] for(int i=0;i<24;i++) {
+        float2 q = uv+delta*(i+.5);
+        float weight = mapWeight(q)*exp(-(start+ds*(i+.5))/11500);
+        lit += weight*sunMap.SampleLevel(wrapLinear,q,0).x;
+        sum += weight;
+    }
+    float a = effects.x*smoothstep(.015,.16,e)*(.21+.91*forward)
+            * (1-exp(-ds*sum/7200));
+    float3 tint = lerp(float3(1,.49,.16),float3(1,.94,.81),smoothstep(.065,.48,e));
+    // Composite the sunlit and shaded parts separately. Tone mapping
+    // their average would brighten even small breaks in deep shadow.
+    float fraction = saturate(lit/max(.001,sum));
+    float3 shade = display(float3(.04,.075,.142));
+    float3 direct = display(tint*(.78+.84*forward));
+    return float4(lerp(shade,direct,fraction)*a,a);
+}
+
+struct Result { float4 light : SV_Target0; float4 guide : SV_Target1; };
 Result March(Raster r) {
     Result o;
+    if (style.w==5) {
+        // Longitude vs height at camera latitude in the weather frame.
+        float lat = normalize(eye.xyz).y;
+        float lon = 6.2831853*r.uv.x;
+        float2 xz = float2(cos(lon),sin(lon))*sqrt(saturate(1-lat*lat));
+        float3 x = float3(xz.x,lat,xz.y)*(eye.w+ceiling()*(1-r.uv.y));
+        Cell probe = emptyCell();
+        float rho = density(x,altitude(x),weather(x),true,probe);
+        o.light = float4(saturate(rho).xxx,1);
+        o.guide = 0;
+        return o;
+    }
     float3 p = eye.xyz, d = rayAt(r.uv);
     float z = sceneZ(int2(r.uv*target.xy));
     float ground = crossings(p,d,eye.w).x;
@@ -218,11 +688,12 @@ Result March(Raster r) {
     if (surface < 1e8 && sun.w>0) {
         shadow = shadowAt(p+d*surface) * lerp(exp(-surface/46000),.82,above);
     }
-    o.guide = float2(z,shadow);
+    o.guide = float4(z,shadow,0,0);
     float4 ice = cirrus(p,d,surface,above);
-    o.light = ice;
-    float2 outer = crossings(p,d,eye.w+layer.y);
-    float2 inner = crossings(p,d,eye.w+layer.x);
+    float2 outer = crossings(p,d,eye.w+ceiling());
+    float2 inner = crossings(p,d,eye.w);
+    float4 air = style.w==0 ? shafts(p,d,crossings(p,d,eye.w+layer.x),surface) : 0;
+    o.light = height>iceHeight() ? ice+air*(1-ice.a) : air+ice*(1-air.a);
     float start = max(0,outer.x), end = min(surface,outer.y);
     if (inner.x>0) end = min(end,inner.x);
     else start = max(start,inner.y);
@@ -234,85 +705,251 @@ Result March(Raster r) {
     if (farBlend>0) {
         distant = distantDeck(p+d*lerp(start,end,.66),d,footprint);
         if (farBlend>=1) {
+            distant += air*(1-distant.a);
             o.light = ice + distant*(1-ice.a);
             o.guide.y *= .28;
             return o;
         }
     }
-    uint2 pixel = uint2(r.pos.xy);
+    float2 position = r.pos.xy + effects.zw; // Global pixel in a tiled reference render.
+    uint2 pixel = uint2(int2(floor(position)));
     uint bits = pixel.x*1597334677u ^ pixel.y*3812015801u;
     bits = (bits ^ (bits >> 16))*2246822519u;
-    float jitter = (bits >> 8)/16777216.0;
+    bits = (bits ^ (bits >> 13))*3266489917u;
+    // Distribute the four warp quartiles across each 2x2 quad.
+    // A hashed permutation avoids aligning the strata into stripes.
+    uint2 block = pixel >> 1;
+    uint mix = block.x*2246822519u ^ block.y*3266489917u;
+    mix = (mix ^ (mix >> 15))*1597334677u;
+    uint index = (pixel.x&1u) + 2*(pixel.y&1u);
+    uint stratum = (index ^ (mix>>30));
+    float jitter = (stratum+(bits >> 8)/16777216.0)*.25;
+    float phase = frac(52.982*frac(dot(position,float2(.06711,.005837))));
+    // Advance both quadrature offsets independently. Keep the camera ray
+    // fixed so silhouettes in Unity's depth buffer never jitter.
+    jitter = frac(jitter + temporal.y*.75487767);
+    phase = frac(phase + temporal.y*.56984029);
     float span = end-start;
     float stepCount = min(style.y,max(1,span/(42*style.x)));
-    float bias = (1-above)*smoothstep(8000,60000,span)*.91;
-    jitter = lerp(.5,jitter,.43+.57*smoothstep(130,600,span/stepCount));
+    // For long paths starting in cloud, shorten the first steps even
+    // further. Otherwise the near wall is lit in visible horizontal slices.
+    float inside = smoothstep(layer.x-200,layer.x,height)*(1-smoothstep(layer.y,ceiling()+200,height));
+    float bias = (1-above)*smoothstep(8000,60000,span)*lerp(.91,.993,inside);
+    float close = inside*smoothstep(18000,80000,span);
+    // Dither by a few step intervals. Excessive displacement varies
+    // the near-wall spacing and turns small creases into speckle.
+    float warp = (jitter-.5)*min(.25,24/stepCount)*smoothstep(7000,35000,span);
+    // Short rays use fixed metre spacing. Shift the interval lattice by
+    // one stratified phase per pixel so a smooth deck cannot trace arcs
+    // at each step radius. Keep the two shell endpoints fixed.
+    float shift = (jitter-.5)*(1-smoothstep(7000,21000,span/style.x));
     float t = start;
     float mu = dot(d,sun.xyz);
     float transmission = 1;
     float3 light = 0;
-    float w = 0;
-    float visibility = 0;
+    // Interpolate weather in distance, including the secondary sample.
+    // Holding a value for four strides creates contours on long slanted rays.
+    float4 wa = 0, wb = weather(p+d*start);
+    float ta = start, tb = start;
+    Cell cell = emptyCell();
+    float visibility = 0, rangeSum = 0;
     [loop] for(int i=0;i<(int)style.y && t<end;i++) {
-        float u = saturate((i+1)/stepCount);
-        float next = start + span*lerp(u,u*u,bias);
+        float u = i+1>=stepCount ? 1 : saturate((i+1+shift)/stepCount);
+        float next = start + span*rayFraction(u,bias,close,warp);
         float stride = max(next-t,0);
-        float3 q = p+d*(t+jitter*stride);
-        t = next;
-        if ((i&3)==0) w = weather(q);
-        float h = altitude(q);
-        float rho = density(q,h,w,t < 70000);
-        if (stride>190*style.x) {
-            float3 q2 = p+d*(t-stride*frac(.5-jitter));
-            float rho2 = density(q2,altitude(q2),w,false);
-            if (rho2>rho) { q=q2; h=altitude(q); }
-            rho = .5*(rho+rho2);
+        if ((i&3)==0) {
+            float boundary = i+4>=stepCount ? 1 : saturate((i+4+shift)/stepCount);
+            ta = tb;
+            wa = wb;
+            tb = start + span*rayFraction(boundary,bias,close,warp);
+            wb = weather(p+d*tb);
         }
-        if (rho>0) {
-            float opacity = 1-exp(-rho*stride*layer.w);
-            float airPath = lerp(t, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
-            light += lighting(q,h,w,rho,mu,airPath)*(transmission*opacity);
+        // Integrate transmittance front to back. Keep the representative
+        // lighting point on the first cloud even if a second bank is denser.
+        float invSpan = rcp(max(.01,tb-ta));
+        // Subdivide nearby long intervals before testing for a hit.
+        // Native rendering needs more samples because it has no history.
+        int samples = stride>90*style.x ? 2 : 1;
+        if (t<16000*style.x && inside>.1)
+            samples = min(options.x==1 ? 8 : 4,1+(int)(stride/((options.x==1 ? 45 : 66)*style.x)));
+        float ds = stride/samples;
+        float travel = 0, opacity = 0;
+        [loop] for (int j=0;j<samples;j++) {
+            float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
+            float sampleT = t+(j+offset)*ds;
+            float3 q = p+d*sampleT;
+            float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
+            float rho = density(q,altitude(q),w,sampleT<70000,cell);
+            // Refine only when the coarse step hits an opaque wall.
+            if (transmission>.14 && ds>69*style.x && rho*ds*layer.w>.105 && sampleT<38000*style.x) {
+                int count = ds<160*style.x ? 2 : 4;
+                float sub = ds/count;
+                [loop] for (int k=0;k<count;k++) {
+                    float pos = t+j*ds+(k+.25+.5*phase)*sub;
+                    float3 x = p+d*pos;
+                    float local = density(x,altitude(x),w,true,cell);
+                    float weight = (1-opacity)*(1-exp(-local*sub*layer.w));
+                    travel += pos*weight;
+                    opacity += weight;
+                    if (opacity>.96) break;
+                }
+            } else if (rho>0) {
+                float weight = (1-opacity)*(1-exp(-rho*ds*layer.w));
+                travel += sampleT*weight;
+                opacity += weight;
+            }
+            if (opacity>.96) break;
+        }
+        t = next;
+        if (opacity>0) {
+            float hit = travel/opacity;
+            float3 q = p+d*hit;
+            float h = altitude(q);
+            float4 w = lerp(wa,wb,saturate((hit-ta)*invSpan));
+            float airPath = lerp(hit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
+            light += lighting(q,h,w,mu,airPath,cell)*(transmission*opacity);
+            rangeSum += hit*(transmission*opacity);
             visibility += transmission*opacity*exp(-airPath*airPath/3.8e9);
             transmission *= 1-opacity;
             if (transmission < .008) break;
         }
     }
     float a = 1-transmission;
+    o.guide.z = rangeSum/max(a,1e-5);
     float3 c = light/max(a,1e-5);
     float4 low = lerp(float4(display(c)*visibility,visibility),distant,farBlend);
     o.guide.y *= 1-.72*farBlend;
-    o.light = height > layer.y ? ice+low*(1-ice.a) : low+ice*(1-low.a);
+    if (height < layer.x) low = air+low*(1-air.a);
+    else low += air*(1-low.a);
+    o.light = height > iceHeight() ? ice+low*(1-ice.a) : low+ice*(1-low.a);
+    return o;
+}
+
+Result Accumulate(Raster r) {
+    int2 pixel = int2(r.pos.xy);
+    float4 guide = info.Load(int3(pixel,0));
+    float4 current = cloud.Load(int3(pixel,0));
+    Result o;
+    o.light = current;
+    o.guide = guide;
+    if (temporal.x==0) return o;
+    float2 size = ceil(target.xy/options.x);
+    // A thin cloud may fall between samples on one frame. Use only its
+    // neighbours' range to reproject that miss, never their radiance.
+    float4 lo=current, hi=current;
+    float nearest=1e10;
+    float3 residual=0;
+    float support=0;
+    [unroll] for(int j=-1;j<=1;j++) [unroll] for(int i=-1;i<=1;i++) {
+        int2 q = clamp(pixel+int2(i,j),0,int2(size)-1);
+        float4 c = cloud.Load(int3(q,0));
+        // Suppress isolated lighting noise inside opaque cloud. Only
+        // accept neighbours of similar radiance and opacity, keeping
+        // silhouettes and high-contrast silver edges out of the filter.
+        float4 diff = c-current;
+        float weight = exp2(-dot(diff,diff)*32);
+        residual += diff.rgb*weight;
+        support += weight;
+        lo=min(lo,c);
+        hi=max(hi,c);
+        float range=info.Load(int3(q,0)).z;
+        if (range>0) nearest=min(nearest,range);
+    }
+    current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
+    o.light = current;
+    if (guide.z<=0) {
+        if (nearest>=1e10 || nearest*dot(rayAt(r.uv),look.xyz)>guide.x) return o;
+        guide.z=nearest;
+        o.guide.z=nearest;
+    }
+
+    // Both cameras are in the moving weather frame. Subtract their origins
+    // before adding the hit vector to retain precision near RSS Earth.
+    float3 shift = eye.xyz-oldEye.xyz;
+    float3 v = shift + rayAt(r.uv)*guide.z;
+    float forward = dot(v,oldLook.xyz);
+    if (forward<=0) return o;
+    float2 ndc = float2(dot(v,oldDx.xyz)/dot(oldDx.xyz,oldDx.xyz),
+                        dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward;
+    float2 uv = ndc*float2(.5,-.5)+.5;
+    if (any(abs(ndc)>=1-1/size)) return o;
+    float4 old = ranges.Load(int3(int2(uv*size),0));
+    // Never reuse sky through a spacecraft or a newly uncovered surface.
+    if (old.z<=0 || abs(old.x-guide.x)>.08*min(old.x,guide.x)) return o;
+    float mismatch = abs(old.z-length(v))/max(100,min(old.z,guide.z));
+    float parallax = length(shift)*size.y/max(100,guide.z*length(dy.xyz));
+    float confidence = 1-smoothstep(.12,.75,mismatch*saturate(parallax*.5));
+    float4 prior = history.SampleLevel(wrapLinear,uv,0);
+
+    // Bound the old sample by today's neighbourhood when a foreground lobe
+    // moves independently of the more distant cloud visible behind it.
+    prior = clamp(prior,lo-.025,hi+.025);
+    o.guide.w = min(temporal.x,old.w+1)*confidence;
+    float weight = o.guide.w/(o.guide.w+1);
+    o.light = lerp(current,prior,weight);
     return o;
 }
 
 float4 Resolve(Raster r) : SV_Target {
     float z = sceneZ(int2(r.pos.xy));
     float2 size = ceil(target.xy/options.x);
+    if (style.w==5) return cloud.Load(int3(int2(r.uv*size),0));
     float2 f = r.uv*size-.5;
     int2 center = int2(floor(f+.5));
     float2 uv = f-center;
     float4 sum=0;
     float weight=0;
     float shade=0;
-    [unroll] for(int j=-1;j<=1;j++) [unroll] for(int i=-1;i<=1;i++) {
+    float4 inner=0;
+    float innerWeight=0;
+    float2 gradient=0;
+    float second=0;
+    // Cover a similar screen area at either resolution. At full size a
+    // wider kernel removes isolated bright samples on nearby opaque walls.
+    // The orbital deck already averages over the projected footprint.
+    // Fade out the wide filter as the weather systems shrink on screen.
+    float detail = smoothstep(540,1200,target.y);
+    float full = lerp(lerp(.36,.42,detail),1.5,smoothstep(80000,480000,length(eye.xyz)-eye.w));
+    int reach = options.x==1 ? 2 : 1;
+    [loop] for(int j=-reach;j<=reach;j++) [loop] for(int i=-reach;i<=reach;i++) {
         int2 pix = clamp(center+int2(i,j),0,int2(size)-1);
-        float2 g = info.Load(int3(pix,0));
+        float4 g = info.Load(int3(pix,0));
         float delta = abs(z-g.x)/max(1,min(z,g.x));
         float2 filter = float2(i,j)-uv;
-        float k = exp2(-lerp(2.95,1.55,smoothstep(.2,.86,cloud.Load(int3(pix,0)).a))*dot(filter,filter));
+        float4 sampleCloud = cloud.Load(int3(pix,0));
+        float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
+        radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
+        float k = exp2(-(options.x==1 ? full : radius)*dot(filter,filter));
         k /= 1+min(delta,1000)*24;
-        sum += k*cloud.Load(int3(pix,0));
+        if (options.x==1) {
+            // A rim has a consistent direction across the footprint.
+            // Randomly scattered highlights have variance but little
+            // net slope. Only narrow the filter for coherent edges.
+            float luma = dot(sampleCloud.rgb,float3(.21,.72,.07));
+            gradient += filter*(k*luma);
+            second += k*luma*luma;
+            float tight = k*k*k;
+            inner += tight*sampleCloud;
+            innerWeight += tight;
+        }
+        sum += k*sampleCloud;
         shade += k*g.y;
         weight += k;
     }
     sum /= max(weight,1e-6);
+    if (options.x==1 && innerWeight>.001) {
+        float avg = dot(sum.rgb,float3(.21,.72,.07));
+        float variance = max(0,second/weight-avg*avg);
+        float strength = dot(gradient,gradient)/(weight*weight);
+        float coherence = smoothstep(.28,.98,strength/(.00021+variance));
+        sum = lerp(sum,inner/innerWeight,coherence*detail*.8);
+    }
     shade /= max(weight,1e-6);
     if (weight<.0001 && z<layer.x*.7) { sum=0; shade=0; }
     if (style.w==1) return float4(sum.aaa,1);
     if (style.w==2) return float4((saturate(log2(max(1,z))/20)).xxx,1);
     if (style.w==3) return float4(shade.xxx,1);
     if (style.w==4) return float4(rayAt(r.uv)*.5+.5,1);
-    sum.a += (1-sum.a)*shade;
     // Fill the gap between the stock, unfogged terrain and the sky at the
     // limb. Integrate only the last few kilometres of dense lower atmosphere.
     float3 d = rayAt(r.uv);
@@ -323,7 +960,24 @@ float4 Resolve(Raster r) : SV_Target {
     // Continue haze above the limb along the tangent to avoid a hard cutoff.
     float closest = max(0,-dot(eye.xyz,d));
     float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
-    t = min(t, max(closest, 0));
+    // Stock sky rays looking up still traverse the haze layer. Integrate
+    // that part behind the clouds, then the nearer path over the result.
+    float altitudeEye = length(eye.xyz)-eye.w;
+    if (options.z>0 && t>closest+1700 && altitudeEye<14500) {
+        float3 up = normalize(eye.xyz);
+        float toSun = saturate(dot(d,sun.xyz));
+        float e = dot(up,sun.xyz);
+        float horizon = exp(-4.4*max(0,dot(up,d)));
+        float twilight = 1-smoothstep(.025,.27,e);
+        float glare = pow(toSun,7);
+        float3 dusk = lerp(float3(.025,.114,.243),float3(1.04,.37,.014),horizon*horizon);
+        float3 tint = lerp(float3(.54,.68,.87),dusk,twilight);
+        tint += glare*float3(.48,.26,.105);
+        float a = (.48*horizon+.34*glare+.27*twilight)*smoothstep(-.105,.10,e);
+        a *= options.z*(1-smoothstep(0,14500,altitudeEye))*smoothstep(1700,32000,t-closest);
+        sum += float4(display(tint),1)*(a*(1-sum.a));
+    }
+    t = min(t, closest);
     if (options.z>0 && t>1700 && tangentHeight<7500) {
         float3 p = eye.xyz+d*t;
         float3 n = normalize(p);
@@ -335,5 +989,7 @@ float4 Resolve(Raster r) : SV_Target {
         a *= (1-smoothstep(0,7500,tangentHeight))*options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
         sum = sum*(1-a) + float4(display(sky),1)*a;
     }
+    // Ground shadows attenuate the terrain behind the air column.
+    sum.a += (1-sum.a)*shade;
     return sum;
 }

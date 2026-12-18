@@ -30,7 +30,9 @@ def bake():
     fine = bubbles(32)
     shape = .48 + .127*smooth(4) + .067*smooth(9) + .04*smooth(22)
     shape += .38*(billow-.48) + .18*(medium-.48) + .09*(fine-.48)
-    detail = .5*billow + .3*medium + .2*fine + .04*smooth(45)
+    # Favor broad cells for coherent silhouettes. Add
+    # smaller cells in the shader where the ray can resolve them.
+    detail = .69*billow + .22*medium + .09*fine + .018*smooth(45)
     weather = .5 + .167*smooth(3) + .081*smooth(6) + .045*smooth(14) + .023*smooth(31)
     curl = .5 + .155*smooth(5) + .068*smooth(12) + .034*smooth(27)
     data = np.stack((shape, detail, weather, curl), axis=-1)
