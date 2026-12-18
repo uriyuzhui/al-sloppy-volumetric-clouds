@@ -93,6 +93,10 @@ def build(args):
     sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                'src/asvc.cs','native/renderer.cpp','tools/bake.py',
+               'docs/weather.md','tools/weather/README.md','tools/weather/requirements.txt',
+               'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
+               'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
+               'tools/weather/local.py','tools/weather/local.hlsl',
                'tests/render.cpp','tests/check.py','notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
                'GameData/AlSloppyVolumetricClouds/PluginData/home.cfg']

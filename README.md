@@ -126,4 +126,6 @@ Tested on stock-size Kerbin with Deferred and Parallax Continued. Other graphics
 
 For another body, start by separating the home profile from body selection and scheduling a visible shell per body. Only the home body is selected now and rendering stops beyond 60 body radii.
 
+The source tree includes a [weather generation design](docs/weather.md) and [offline experiments](tools/weather/README.md). These tools are separate from the game installation.
+
 See `NOTICE.md` for provenance and `LICENSE` for the project license.
