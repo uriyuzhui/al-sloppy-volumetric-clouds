@@ -117,7 +117,14 @@ namespace asvc
                     throw new NotSupportedException("Requires Windows x64 D3D11 and reversed Z");
                 directory = Path.Combine(KSPUtil.ApplicationRootPath,"GameData/AlSloppyVolumetricClouds/PluginData");
                 shaderPath = Path.Combine(directory,"asvc.hlsl");
-                configPath = Path.Combine(directory,"home.cfg");
+                // ModuleManager has finished patching by the main menu. Keep
+                // the selected file hot-reloadable and restrict paths to shipped profiles.
+                ConfigNode[] selectors = GameDatabase.Instance.GetConfigNodes("ASVC_SELECTION");
+                string selected = selectors.Length == 0 ? "Kerbin" : selectors[0].GetValue("profile");
+                if (selected != "Kerbin" && selected != "Earth")
+                    throw new InvalidDataException("Invalid ASVC_SELECTION profile");
+                configPath = Path.Combine(directory,selected == "Earth" ? "rss.cfg" : "home.cfg");
+                Debug.Log(Prefix + "Selected profile " + selected);
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
                 configTime = File.GetLastWriteTimeUtc(configPath);
                 profile = new Profile(configPath);
