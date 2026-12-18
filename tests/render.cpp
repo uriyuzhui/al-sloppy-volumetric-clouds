@@ -15,13 +15,28 @@ static char* readFile(const char* name) {
     return data;
 }
 
-static bool run() {
+// Place the camera at the equator facing south. Rotate the entire local
+// frame including sunlight to keep the viewing geometry comparable.
+static void equator(Params& p, float longitude, float south=0) {
+    float* axes[]={p.camera,p.right,p.up,p.forward,p.sun};
+    for(float* v : axes) {
+        float x=v[0], y=v[1];
+        float z=v[2]*cosf(south)+y*sinf(south);
+        y=y*cosf(south)-v[2]*sinf(south);
+        v[0]=y*cosf(longitude)+x*sinf(longitude);
+        v[1]=-z;
+        v[2]=y*sinf(longitude)-x*cosf(longitude);
+    }
+}
+
+static bool run(bool detail, bool uhd, bool benchmark) {
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL level;
     CHECK(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
                             &device.p,&level,&ctx.p));
-    const int w=960,h=540;
+    // Two extra pixels per edge cover the native 5x5 resolve.
+    const int w=uhd ? 1924 : (detail || benchmark) ? 1920 : 960, h=uhd ? 1084 : (detail || benchmark) ? 1080 : 540;
     D3D11_TEXTURE2D_DESC info={};
     info.Width=w;info.Height=h;info.MipLevels=info.ArraySize=info.SampleDesc.Count=1;
     info.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -42,47 +57,288 @@ static bool run() {
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
-    float heights[]={80,2600,7150,120000,1400000,180,80,100,11000,400000,17000000,3450,5400,5400};
-    float pitch[]={.33f,.04f,-.32f,-.78f,-1.5708f,.25f,.33f,.36f,-.52f,-1.5708f,-1.5708f,-.09f,-.33f,-.33f};
-    for(int i=0;i<14;i++) {
-        float c=cosf(pitch[i]),s=sinf(pitch[i]);
+    struct View { float height, pitch; };
+    const View views[]={
+        {80,.33f},{2600,.04f},{7150,-.32f},{120000,-.78f},{1400000,-1.5708f},{180,.25f},{80,.33f},
+        {100,.36f},{11000,-.52f},{400000,-1.5708f},{17000000,-1.5708f},
+        {3450,-.09f},{5400,-.33f},{5400,-.33f},
+        {6300,-.16f},{6300,-.16f},{6300,-.16f},{6300,-.16f},{6300,-.16f},
+        {10500,-.16f},{9300,-.16f},{6300,-.16f},
+        {900,.32f},{900,.32f},{900,.30f},{900,.32f},
+        {4770,.07f},{4430,.065f}
+    };
+    const int stills=int(sizeof views/sizeof views[0]);
+    // Revisit the close-up at the shipped resolution. Settle, pitch up
+    // twelve screen pixels, cover the camera, then skip one render event.
+    for(int frame=0;frame<stills+62;frame++) {
+        if (benchmark && frame!=2 && frame!=3 && frame!=4 && frame!=8 && frame!=9 && frame!=10) continue;
+        if (uhd && frame!=26 && frame!=27 && frame!=53 && frame!=79 && frame!=88 && frame!=89) continue;
+        if (detail && frame!=19 && frame!=22 && frame!=26 && frame!=27 && frame!=53 && frame!=79 && frame!=88 && frame!=89) continue;
+        const int j=frame-stills;
+        const int probe=j-25;
+        const int i=j<0 ? frame : probe<0 ? 26 : probe<6 ? 0 : probe<10 ? 4 : probe<14 ? 10 : 4;
+        float c=cosf(views[i].pitch),s=sinf(views[i].pitch);
         float sy=(i==5 || i==11)?.05f:.65f;
-        Params p={{0,600000+heights[i],0,600000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,750000},
+        Params p={{0,600000+views[i].height,0,600000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,750000},
                   {0,s,c,i==4?1.f:0.f},{.6f,sy,sqrtf(.64f-sy*sy),.38f},{1550,5550,.45f,.0026f},
-                  {1,80,0,0},{i==4?1.f:2.f,0,.85f,0},{}};
-        if(i>=7 && i<=10) {
-            Params earth={{0,6371000+heights[i],0,6371000},{.96f,0,0,i==10?1200.f:.1f},
+                  {1,80,0,0},{i==4?1.f:2.f,0,.85f,8950},{.8f,.65f}};
+        if((i>=7 && i<=10) || i==19 || i==20) {
+            Params earth={{0,6371000+views[i].height,0,6371000},{.96f,0,0,i==10?1200.f:.1f},
                           {0,.54f*c,-.54f*s,i==10?6e12f:3000000.f},
                           {0,s,c,i==10?1.f:0.f},{.6f,sy,sqrtf(.64f-sy*sy),.25f},
-                          {1350,6900,.36f,.0017f},{1.65f,96,0,0},{i==10?1.f:2.f,0,0,0},{}};
+                          {1350,6900,.36f,.0017f},{1.65f,96,0,0},{i==10?1.f:2.f,0,0,12500},{.45f,.65f}};
             p=earth;
         }
-        if (i>=12) {
+        if (i==12 || i==13) {
             p.sun[0]=i==12?.96f:-.96f; p.sun[1]=.28f; p.sun[2]=p.sun[3]=0;
             p.layer[2]=.68f;
+            equator(p,0);
+        }
+        // Follow one system in the wind frame, with illumination held fixed.
+        if (i>=14 && i<=18) {
+            equator(p,1.1519173f,i==14?0:24000/p.camera[3]);
+            if (i==16) p.options[3]=p.layer[1]; // no towers
+            if (i==17) p.style[2]=.5235988f; // half an hour later
+            if (i==18) p.style[2]=6.2831853f; // end of the six-hour cycle
+        }
+        if (i==19 || i==20) equator(p,i==19?4.5029495f:3.1415927f,20000/p.camera[3]);
+        if (i==21) equator(p,.9424778f);
+        // Backlit cloud boundaries, including a full-resolution reference.
+        if (i>=22 && i<=25) {
+            p.right[0]=.69f;
+            p.up[1]=.388125f*c; p.up[2]=-.388125f*s;
+            p.sun[0]=.38f; p.sun[2]=sqrtf(1-.38f*.38f-sy*sy);
+            if (i==23) p.options[0]=1;
+            if (i==24) equator(p,.9424778f,20000/p.camera[3]);
+            else equator(p,0,(i==25?8000:28000)/p.camera[3]);
+        }
+        // Look along the edge of the storm shell where long camera steps
+        // can leave horizontal bands across the faces of nearby towers.
+        if (i==26 || i==27) {
+            const bool close=i==26;
+            float el=close?.66f:.4f, az=close?-1.43f:1.05f;
+            float tangent=close?.32f:.53f;
+            p.right[0]=tangent;
+            p.up[1]=.5625f*tangent*c; p.up[2]=-.5625f*tangent*s;
+            p.sun[0]=cosf(el)*sinf(az); p.sun[1]=sinf(el); p.sun[2]=cosf(el)*cosf(az);
+            p.style[1]=160; p.style[2]=close?.24f:0;
+            p.options[0]=1;
+            if (j>=0) {
+                p.style[1]=80;
+                p.options[0]=2;
+                float pitch=views[i].pitch+(j>=18 && j<=20 ? .008f : 0);
+                p.forward[1]=sinf(pitch); p.forward[2]=cosf(pitch);
+                p.up[1]=.5625f*tangent*cosf(pitch);
+                p.up[2]=-.5625f*tangent*sinf(pitch);
+                if(j==23) p.style[2]+=1;
+            }
+            equator(p,close?1.164f:1.162f,(close?28000:22000)/p.camera[3]);
+        }
+        if (probe>=0 && probe<6) {
+            // Paired renders from below the cloud base. Compare shafts
+            // alone, surface reflection alone, and both at night.
+            float elevation=probe<2 ? .22f : probe<4 ? .72f : -.45f;
+            float azimuth=probe<2 ? .07f : .64f;
+            p.sun[0]=cosf(elevation)*sinf(azimuth);
+            p.sun[1]=sinf(elevation);
+            p.sun[2]=cosf(elevation)*cosf(azimuth);
+            p.sun[3]=0; // isolate the air and cloud terms from ground shadows
+            p.effects[0]=(probe==0 || probe==4) ? .8f : 0;
+            p.effects[1]=(probe==2 || probe==4) ? .65f : 0;
+            if (probe<2) {
+                p.layer[2]=.51f;
+                equator(p,1.15f,5000/p.camera[3]);
+            } else equator(p,0,8000/p.camera[3]);
+        }
+        if (probe>=6 && probe<16) {
+            // Four quarter-turns per body. The opacity diagnostic removes
+            // terrain and lighting from the latitude profile.
+            p.camera[1]=6*p.camera[3];
+            p.right[0]=.32f;
+            p.up[1]=.18f*c; p.up[2]=-.18f*s;
+            if (probe<14) p.style[3]=1;
+            else {
+                // Two times from one equatorial orbit, in the wind frame.
+                p.style[2]=probe==14 ? 0 : 1.57079633f;
+                p.sun[0]=.48f; p.sun[1]=sqrtf(1-.48f*.48f-.11f*.11f); p.sun[2]=.11f;
+            }
+            equator(p,probe<14 ? 1.57079633f*((probe-6)%4) : .68f);
+        }
+        if (probe>=16 && probe<18) {
+            // The low sun projects a storm onto a separate bank to the
+            // right. Isolate cloud lighting from terrain, air and bounce.
+            const float pitch=-.54f, el=.305f, az=-1.08f;
+            Params deck={{0,613600,0,600000},{.65f,0,0,.1f},
+                         {0,.365625f*cosf(pitch),-.365625f*sinf(pitch),750000},
+                         {0,sinf(pitch),cosf(pitch),0},
+                         {cosf(el)*sinf(az),sinf(el),cosf(el)*cosf(az),0},
+                         {1550,5550,.92f,.0026f},{1,160,0,0},
+                         {1,0,.85f,probe==16 ? 8950.f : 5550.f}};
+            equator(deck,1.151f,20000/deck.camera[3]);
+            p=deck;
+        }
+        if (probe>=18 && probe<26) {
+            // View eight ordinary banks from directly overhead. Disable
+            // deep cells to isolate the distribution of low clouds.
+            Params bank={{0,620000,0,600000},{1,0,0,.1f},{0,0,.5625f,750000},
+                         {0,-1,0,0},{.6f,.8f,0,0},
+                         {1550,5550,.45f,.0026f},{1,80,0,1},
+                         {1,0,0,5550}};
+            equator(bank,(probe-18)*.78539816f);
+            p=bank;
+        }
+        if (frame==79) {
+            // Look obliquely across a stratocumulus bank. The near
+            // edge and the deck interior occupy distinct test regions.
+            const float pitch=-.47f, el=.36f, az=-1.1f;
+            Params bank={{0,610500,0,600000},{.75f,0,0,.1f},
+                         {0,.421875f*cosf(pitch),-.421875f*sinf(pitch),750000},
+                         {0,sinf(pitch),cosf(pitch),0},
+                         {cosf(el)*sinf(az),sinf(el),cosf(el)*cosf(az),.38f},
+                         {1550,5550,.45f,.0026f},{1,160,0,0},
+                         {1,0,.85f,8950},{.8f,.65f}};
+            equator(bank,3.14159f);
+            p=bank;
+        }
+        if (frame>=80) {
+            // Four latitude sections per body, then two views into a
+            // humid Earth deck to test short camera rays for banding.
+            bool earth=frame>=84;
+            float radius=earth ? 6371000.f : 600000.f;
+            float pitch=frame==89 ? -.54f : -1.57079633f;
+            const float el=.32f, az=1.4f;
+            Params bank={{0,radius+5200,0,radius},{.95f,0,0,.1f},
+                         {0,.534375f*cosf(pitch),-.534375f*sinf(pitch),750000},
+                         {0,sinf(pitch),cosf(pitch),0},
+                         {cosf(el)*sinf(az),sinf(el),cosf(el)*cosf(az),.25f},
+                         {1350,6900,.36f,.0017f},{1.65f,96,0,0},{2,0,0,12500},{.45f,.65f}};
+            if(earth) p=bank;
+            if(frame<88) {
+                p.style[3]=5;
+                p.options[0]=1;
+                int slice=(frame-80)%4;
+                if (slice==3) p.layer[2]=.85f;
+                equator(p,0,.34f*slice);
+            } else {
+                p.layer[2]=.85f;
+                equator(p,1);
+            }
         }
         float blue[]={.25f,.56f,.86f,1},sea[]={.09f,.22f,.31f,1},dusk[]={.61f,.38f,.42f,1};
-        ctx->ClearRenderTargetView(target.p,i==5?dusk:((i>=2 && i<5) || i>=8?sea:blue));
-        ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,i==6?.03f:0,0);
-        Submit(i,(float*)&p); drawEvent(i);
-        if(strncmp(message,"Rendering",9)) return false;
-        Ref<ID3D11RenderTargetView> check;
-        ctx->OMGetRenderTargets(1,&check.p,nullptr);
-        if(check.p!=target.p) { strcpy(message,"Leaked render state"); return false; }
-        ctx->CopyResource(read.p,color.p);
-        D3D11_MAPPED_SUBRESOURCE map;
-        CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
-        char path[80];snprintf(path,sizeof path,".build/view%d.rgba",i);
-        FILE* out=fopen(path,"wb");
-        if(!out) return false;
-        for(int y=0;y<h;y++) fwrite((char*)map.pData+y*map.RowPitch,4,w,out);
-        fclose(out);
-        ctx->Unmap(read.p,0);
+        // Identical camera and weather for all three detail comparisons.
+        // Native renders have no history. Let the shipping mode settle.
+        const float* sky=i==5?dusk:((i>=2 && i<5) || (i>=8 && i<22)?sea:blue);
+        float ocean[]={.14f,.31f,.53f,1};
+        if (frame==79 || frame>=88) sky=ocean;
+        if(uhd) {
+            // Render the same frustum at 4K, 8K and 16K in overlapping
+            // tiles. These probes have no scene depth or camera history.
+            // Keep allocations and individual draws small even at 16K.
+            const int tw=w-4, th=h-4;
+            for(int scale=1;scale<=4;scale*=2) {
+                LARGE_INTEGER freq,start,end;
+                QueryPerformanceFrequency(&freq);
+                QueryPerformanceCounter(&start);
+                const int tiles=2*scale;
+                unsigned char* output=(unsigned char*)malloc(3840*2160*4);
+                if(!output) return false;
+                for(int ty=0;ty<tiles;ty++) for(int tx=0;tx<tiles;tx++) {
+                    Params tile=p;
+                    tile.options[0]=1;
+                    tile.style[1]=160;
+                    tile.effects[2]=float(tx*tw-2);
+                    tile.effects[3]=float(ty*th-2);
+                    for(int k=0;k<3;k++) {
+                        tile.forward[k]+=p.right[k]*((2*tx+1.f)/tiles-1)+p.up[k]*(1-(2*ty+1.f)/tiles);
+                        tile.right[k]*=float(w)/(tw*tiles);
+                        tile.up[k]*=float(h)/(th*tiles);
+                    }
+                    ctx->ClearRenderTargetView(target.p,sky);
+                    ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
+                    const int id=ty*tiles+tx;
+                    SubmitFrame(id,(float*)&tile); drawEvent(id);
+                    if(!strstr(message,"Rendering 1924x1084 -> 1924x1084")) return false;
+                    ctx->CopyResource(read.p,color.p);
+                    D3D11_MAPPED_SUBRESOURCE map;
+                    CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
+                    const unsigned char* data=(const unsigned char*)map.pData;
+                    for(int y=0;y<th;y+=scale) for(int x=0;x<tw;x+=scale) {
+                        unsigned sum[4]={};
+                        for(int j=0;j<scale;j++) for(int i2=0;i2<scale;i2++) {
+                            auto rgb=data+(y+j+2)*map.RowPitch+(x+i2+2)*4;
+                            for(int c=0;c<4;c++) sum[c]+=rgb[c];
+                        }
+                        auto dst=output+4*(((ty*th+y)/scale)*3840+(tx*tw+x)/scale);
+                        for(int c=0;c<4;c++) dst[c]=(sum[c]+scale*scale/2)/(scale*scale);
+                    }
+                    ctx->Unmap(read.p,0);
+                }
+                QueryPerformanceCounter(&end);
+                printf("View %d, %dx per axis, %.2fs including readback and box filter\n",
+                    frame,scale,double(end.QuadPart-start.QuadPart)/freq.QuadPart);
+                fflush(stdout);
+                char path[80];
+                snprintf(path,sizeof path,".build/uhd%d-%dx.rgba",frame,scale);
+                FILE* out=fopen(path,"wb");
+                if(!out || fwrite(output,4,3840*2160,out)!=3840*2160) return false;
+                fclose(out);
+                free(output);
+            }
+            continue;
+        }
+        const char* modes[]={"default","native","fine"};
+        LARGE_INTEGER freq,begin,end;
+        if(benchmark) QueryPerformanceFrequency(&freq);
+        const int runs=benchmark ? 12 : detail ? 3 : 1;
+        for(int mode=0; mode<runs; mode++) {
+            int count=1;
+            int id=frame+(j>=22)+(probe>=0 ? probe+1 : 0);
+            if(detail) {
+                p.options[0]=mode==0 ? 2 : 1;
+                p.style[1]=mode==2 ? 160 : (i==19 || frame>=88 ? 96 : 80);
+                count=mode==0 ? 16 : 1;
+                id=frame*100+mode*20;
+            }
+            if(benchmark) {
+                id=frame*100+mode;
+                QueryPerformanceCounter(&begin);
+            }
+            for(int k=0;k<count;k++) {
+                ctx->ClearRenderTargetView(target.p,sky);
+                ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,i==6 || j==20?.03f:0,0);
+                SubmitFrame(id+k,(float*)&p); drawEvent(id+k);
+                if(strncmp(message,"Rendering",9)) return false;
+            }
+            if(detail && mode!=0 && !strstr(message,"1920x1080 -> 1920x1080")) return false;
+            Ref<ID3D11RenderTargetView> check;
+            ctx->OMGetRenderTargets(1,&check.p,nullptr);
+            if(check.p!=target.p) { strcpy(message,"Leaked render state"); return false; }
+            if(j>=1 && j<16) continue;
+            ctx->CopyResource(read.p,color.p);
+            D3D11_MAPPED_SUBRESOURCE map;
+            CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
+            // Synchronize with GPU completion before stopping the clock.
+            if(benchmark) {
+                QueryPerformanceCounter(&end);
+                if(mode>=4) printf("Frame %d %.3f ms\n",frame,1000.*(end.QuadPart-begin.QuadPart)/freq.QuadPart);
+                if(mode+1<runs) { ctx->Unmap(read.p,0); continue; }
+            }
+            char path[80];
+            if(benchmark) snprintf(path,sizeof path,".build/bench%d.rgba",frame);
+            else if(detail) snprintf(path,sizeof path,".build/detail%d-%s.rgba",frame,modes[mode]);
+            else snprintf(path,sizeof path,".build/view%d.rgba",frame);
+            FILE* out=fopen(path,"wb");
+            if(!out) return false;
+            for(int y=0;y<h;y++) fwrite((char*)map.pData+y*map.RowPitch,4,w,out);
+            fclose(out);
+            ctx->Unmap(read.p,0);
+        }
     }
     return true;
 }
-int main() {
-    bool ok=run();
+int main(int argc, char** argv) {
+    bool ok=run(argc==2 && !strcmp(argv[1],"--detail"), argc==2 && !strcmp(argv[1],"--uhd"),
+                argc==2 && !strcmp(argv[1],"--benchmark"));
     puts(message);
     return !ok;
 }

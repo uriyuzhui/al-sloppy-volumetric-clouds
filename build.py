@@ -57,11 +57,14 @@ def build(args):
         bake().tofile(NOISE)
     if NOISE.stat().st_size != 128**3*4:
         raise SystemExit('Unexpected volume size')
-    if args.test:
+    if args.test or args.uhd:
         test = CACHE/'render.exe'
         subprocess.run([*compiler(),'tests/render.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
         subprocess.run([test],check=True)
-        subprocess.run([sys.executable,'tests/check.py'],check=True)
+        subprocess.run([test,"--detail"],check=True)
+        if args.uhd:
+            subprocess.run([test,'--uhd'],check=True)
+        subprocess.run([sys.executable,'tests/check.py']+(['--uhd'] if args.uhd else []),check=True)
     DATA.mkdir(parents=True,exist_ok=True)
     (OUT/'Plugins').mkdir(exist_ok=True)
     files = {SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',
@@ -119,4 +122,5 @@ if __name__ == '__main__':
     parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
     parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
     parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')
+    parser.add_argument('--uhd',action='store_true',help='include tests and tiled 4K, 8K and 16K quality checks')
     build(parser.parse_args())
