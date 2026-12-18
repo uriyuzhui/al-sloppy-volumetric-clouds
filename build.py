@@ -69,6 +69,7 @@ def build(args):
     (OUT/'Plugins').mkdir(exist_ok=True)
     files = {SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',
              ROOT/'profiles/rss.cfg':DATA/'rss.cfg', SOURCE.parent/'Profile.cfg':OUT/'Profile.cfg',
+             SOURCE.parent/'RSSVE.cfg':OUT/'RSSVE.cfg',
              NOISE:DATA/'billow.raw', NATIVE:DATA/'asvc64.d3d11',
              CACHE/'asvc.dll':OUT/'Plugins'/'asvc.dll'}
     for name in ['README.md','LICENSE','NOTICE.md']:
@@ -90,6 +91,7 @@ def build(args):
             if package.read(path.as_posix()) != (folder/path).read_bytes():
                 raise SystemExit(f'Package verification failed for {path}')
     sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
+               'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                'src/asvc.cs','native/renderer.cpp','tools/bake.py',
                'tests/render.cpp','tests/check.py','notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',

@@ -14,7 +14,11 @@ One package includes both profiles. ModuleManager patches `ASVC_SELECTION` in `P
 
 When upgrading from the old RSS package, back up your settings first. Move custom Earth settings from the old `PluginData/home.cfg` to `PluginData/rss.cfg` after installing.
 
-The Earth preset uses reference heights of 1,350 and 6,900 metres with storm tops up to 12,500 metres, 16 m/s drift, 96 samples and full-resolution map rendering. It leaves atmospheric haze to Scatterer. The shader scales weather patterns with body radius independently of the small cloud details. Existing EVE or RSSVE cloud layers remain visible and can overlap ASVC. Use **Alt+C** to compare.
+The Earth preset uses reference heights of 1,350 and 6,900 metres with storm tops up to 12,500 metres, 16 m/s drift, 96 samples and full-resolution map rendering. It leaves atmospheric haze to Scatterer. The shader scales weather patterns with body radius independently of the small cloud details.
+
+With RSS and Environmental Visual Enhancements installed, ModuleManager applies `AlSloppyVolumetricClouds/RSSVE.cfg` at startup. ASVC replaces RSSVE’s `EarthCloudsBase` object, including its 2D map and attached cloud particles. This prevents two cloud fields drifting across each other in flight and in the tracking station. Earth auroras, city lights, other planets and differently named cloud packs are untouched.
+
+**Alt+C** toggles ASVC alone. To keep RSSVE’s Earth layer too, rename the ASVC patch to `RSSVE.cfg.disabled` and restart KSP. Reinstalling the package restores the patch. Removing ASVC also restores the original RSSVE sky on restart.
 
 Use `dist/GameData` for either installation.
 
