@@ -1,6 +1,6 @@
 # ASVC weather probe
 
-These offline probes test the [weather design](../../docs/weather.md) independently of KSP. They require Windows x64, D3D11 feature level 11 or higher and the Python build dependencies. The probe can compile without a KSP installation. Only fetch.py, stations.py and the optional climate.py --fetch step need network access. From the repository root with Python 3.12, run
+These offline probes test the [weather design](../../docs/technical-note.md) independently of KSP. They require Windows x64, D3D11 feature level 11 or higher and the Python build dependencies. The probe can compile without a KSP installation. Only fetch.py, stations.py and the optional climate.py --fetch step need network access. From the repository root with Python 3.12, run
 
 ```powershell
 python -m pip install --target .build/deps -r tools/weather/requirements.txt
