@@ -65,7 +65,7 @@ namespace asvc
         public readonly float haze, mapDivisor, stormTop, shafts, shine;
         public readonly bool earthWeather;
         public readonly bool reducePausedRendering;
-        public readonly bool restoreExhaust;
+        public readonly bool menuClouds, restoreExhaust;
         public readonly ulong seed;
 
         public Profile(ConfigNode data)
@@ -88,13 +88,14 @@ namespace asvc
             diagnostics = Read(data,"diagnostics",0,5);
             stage = (int)Read(data,"stage",0,4);
             foreach (string key in new[]{"divisor","mapDivisor","steps","flipY","diagnostics","stage",
-                "earthWeather","restoreExhaust","reducePausedRendering"}) {
+                "earthWeather","menuClouds","restoreExhaust","reducePausedRendering"}) {
                 if (!data.HasValue(key)) continue;
                 float value=Read(data,key,-1,192);
                 if (value!=Mathf.Round(value) || (key=="earthWeather" && (value<0 || value>1)) ||
                     (key=="reducePausedRendering" && (value<0 || value>1)))
                     throw new FormatException("Invalid "+key);
             }
+            menuClouds = !data.HasValue("menuClouds") || Read(data,"menuClouds",0,1)==1;
             restoreExhaust = !data.HasValue("restoreExhaust") || Read(data,"restoreExhaust",0,1)==1;
             earthWeather = data.HasValue("earthWeather") && Read(data,"earthWeather",0,1) == 1;
             reducePausedRendering = !data.HasValue("reducePausedRendering") ||
@@ -137,6 +138,11 @@ namespace asvc
         bool paused, ownsInterval;
         bool lastScaled;
         float nextPoll;
+        MainMenuEnvLogic menu;
+        MeshFilter globe;
+        Light menuSun;
+        float nextMenuSearch;
+        bool rss;
         Vessel plumeVessel;
         readonly List<MeshRenderer> meshes = new List<MeshRenderer>();
         readonly List<MeshRenderer> plumes = new List<MeshRenderer>();
@@ -163,6 +169,7 @@ namespace asvc
                     throw new InvalidDataException("Invalid ASVC_SELECTION profile");
                 configPath = Path.Combine(directory,selected == "Earth" ? "rss.cfg" : "home.cfg");
                 Debug.Log(Prefix + "Selected profile " + selected);
+                rss = selected == "Earth";
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
                 configTime = File.GetLastWriteTimeUtc(configPath);
                 profile = new Profile(ConfigNode.Load(configPath).GetNode("ASVC"));
@@ -281,6 +288,62 @@ namespace asvc
             axes[i+8] = (float)(Math.Cos(lat)*Math.Sin(lon));
         }
 
+        // The title scene has a rotating display mesh, no flight frame.
+        // Kopernicus replaces the inactive stock Kerbin with a new Rotato.
+        void PrepareMenu(Camera cam)
+        {
+            if (!profile.menuClouds || cam.targetTexture != null) return;
+            if (menu == null || globe == null || !globe.gameObject.activeInHierarchy)
+            {
+                if (Time.realtimeSinceStartup < nextMenuSearch) return;
+                nextMenuSearch = Time.realtimeSinceStartup + 1;
+                menu = FindObjectOfType<MainMenuEnvLogic>();
+                globe = null;
+                if (menu == null || menu.areas == null) return;
+                foreach (GameObject area in menu.areas)
+                {
+                    if (area == null || !area.activeInHierarchy) continue;
+                    foreach (Rotato spin in area.GetComponentsInChildren<Rotato>())
+                    {
+                        MeshFilter mesh = spin.GetComponent<MeshFilter>();
+                        if (mesh == null || mesh.sharedMesh == null) continue;
+                        string name = spin.name.Replace("(Clone)","").Trim();
+                        if (name == "Kerbin" || name == "Earth") globe = mesh;
+                    }
+                }
+                if (globe == null) return;
+                menuSun = null;
+                foreach (Light lamp in FindObjectsOfType<Light>())
+                    if (lamp.type == LightType.Directional && lamp.enabled &&
+                        (lamp.cullingMask & (1 << globe.gameObject.layer)) != 0 &&
+                        (menuSun == null || lamp.intensity > menuSun.intensity)) menuSun = lamp;
+            }
+            if (cam != menu.landscapeCamera || globe.sharedMesh == null ||
+                (cam.cullingMask & (1 << globe.gameObject.layer)) == 0) return;
+            Transform planet = globe.transform, t = cam.transform;
+            Bounds bounds = globe.sharedMesh.bounds;
+            float radius = Mathf.Abs(planet.lossyScale.x)*bounds.extents.x;
+            if (radius <= 0) return;
+            float metres = rss ? 6371000f : 600000f;
+            float units = metres/radius;
+            Quaternion basis = Quaternion.Inverse(planet.rotation);
+            Vector3 offset = (t.position-planet.TransformPoint(bounds.center))*units;
+            if (offset.magnitude <= metres || offset.magnitude > 60*metres) return;
+            float tan = Mathf.Tan(cam.fieldOfView*Mathf.Deg2Rad*.5f);
+            float flip = profile.flip != 0 ? profile.flip :
+                (cam.actualRenderingPath == RenderingPath.DeferredShading ? -1 : 1);
+            Put(0,basis*offset,metres);
+            Put(4,basis*t.right*(tan*cam.aspect),cam.nearClipPlane*units);
+            Put(8,basis*t.up*(tan*flip),cam.farClipPlane*units);
+            Put(12,basis*t.forward,1);
+            Put(16,basis*(menuSun == null ? offset.normalized : -menuSun.transform.forward),profile.shadows);
+            SetWeather(Time.time,true,false);
+            if (seen.Add(cam.GetInstanceID()))
+                Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius);
+            Native.Submit(++sequence,frame);
+            Attach(cam,false);
+        }
+
         // Replay only additive emission against the same opaque depth.
         // The normal Waterfall draws, distortion and material queues stay intact.
         bool CaptureExhaust(Camera cam)
@@ -331,6 +394,7 @@ namespace asvc
             if (cam == attached) Detach(cam);
             GameScenes scene = HighLogic.LoadedScene;
             if (!active || cam.cameraType != CameraType.Game || cam.orthographic) return;
+            if (scene == GameScenes.MAINMENU) { PrepareMenu(cam); return; }
             if ((scene != GameScenes.FLIGHT && scene != GameScenes.SPACECENTER && scene != GameScenes.TRACKSTATION)
                 || Planetarium.fetch == null) return;
             bool scaled = scene == GameScenes.TRACKSTATION || (scene == GameScenes.FLIGHT && MapView.MapIsEnabled);

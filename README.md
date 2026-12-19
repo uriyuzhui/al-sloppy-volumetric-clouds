@@ -31,7 +31,7 @@ Look for `Earth weather available` and then `weather earth` in KSP.log. A short 
 ## Play
 
 1. Close KSP. Extract the contents of `asvc-win64.zip` beside `KSP_x64.exe`. The managed plugin should be at `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll`.
-2. Start a sandbox, visit the launchpad and look toward the horizon. Press **Alt+C** to toggle the effect. The main menu and editors do not show the clouds.
+2. Start a sandbox, visit the launchpad and look toward the horizon. Press **Alt+C** to toggle the effect. The main menu uses orbital clouds on the rotating Kerbin or Earth globe. Editors are excluded.
 3. Check map view with **M**. The sky at the space center can be hard to see at the default downward angle. Weather varies across the globe and with game time.
 
 To uninstall, close KSP and remove just `GameData/AlSloppyVolumetricClouds`. The plugin has no save data. Keep a copy of any custom settings before installing a new build.
@@ -55,6 +55,7 @@ Edit `home.cfg` for Kerbin or `rss.cfg` for Earth under `GameData/AlSloppyVolume
 | steps | 80 | Maximum primary steps per viewing ray. Long steps use multiple density samples. Nearby intervals get up to four samples at reduced resolution or eight at native resolution, with additional refinement on entering dense cloud. Try 56 on slower hardware or 120 for stills. |
 | flipY | 0 | Automatic orientation. If clouds appear below the horizon, try -1 for deferred or 1 for direct rendering. Use an ASCII minus sign in the file. |
 | diagnostics | 0 | 1 shows opacity, 2 shows depth, 3 shows shadows, 4 shows ray direction and 5 shows cloud density by longitude and altitude at the camera latitude. |
+| menuClouds | 1 | Render the procedural orbital layer on the main menu globe. |
 | restoreExhaust | 1 | Restore additive Waterfall emission over clouds in local flight. |
 | stage | 0 | Camera event. 0 after forward alpha, 1 before image effects, 2 after everything, 3 after skybox, 4 force after forward alpha. |
 
@@ -67,6 +68,8 @@ In low orbit the lower bank and high ice layer have separate heights and paralla
 At every resolution and divisor, procedural weather can trace one ray per 2×2 or 3×3 block of cloud pixels each frame and reconstruct the rest from the moving camera history. Fast camera changes and time jumps restore the full grid.
 
 RSS with Scatterer can overwrite clouds drawn before forward alpha. The default late composite preserves cloud visibility. For the active vessel, ASVC draws enabled Waterfall/Additive meshes into a temporary buffer against the camera depth. The final pass restores the fraction of emission lost behind clouds. Look for `plume` in the rendering log when the buffer is bound. This path skips forward MSAA cameras, distortion, smoke, and other transparent effects. Set `restoreExhaust = 0` to disable it.
+
+The title scene uses the main menu landscape camera and the active Kerbin or Earth mesh. The display globe uses procedural weather even with the Earth preview enabled. Look for `Menu globe` in the log. Set `menuClouds = 0` to disable this view.
 
 While flight is paused, a stationary local view at any divisor reuses its settled cloud and shadow image after twelve unchanged frames. The log reports `history paused`. Foreground depth and the final blend still update each frame. While flight is paused, ASVC also asks Unity to render every second frame if no other render interval is set. This affects the whole paused view including the menu and is restored on resume or disable. Add `reducePausedRendering = 0` to the profile to keep the usual menu refresh rate. ASVC leaves the game frame limit and VSync settings alone.
 
