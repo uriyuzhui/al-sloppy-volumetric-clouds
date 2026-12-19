@@ -33,6 +33,10 @@ float sceneZ(int2 pixel) {
 }
 
 float3 rayAt(float2 uv) {
+    // The D3D11 multisampled landscape pass uses an intermediate color
+    // target with inverted Y. Flip only the camera ray, never scene depth.
+    // Local flight and single-sample scaled cameras retain their own basis.
+    if (look.w==2 && target.z>1) uv.y=1-uv.y;
     return normalize(look.xyz + (2*uv.x-1)*dx.xyz + (1-2*uv.y)*dy.xyz);
 }
 

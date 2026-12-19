@@ -497,13 +497,17 @@ namespace asvc
             Put(0,basis*offset,metres);
             Put(4,basis*t.right*(tan*cam.aspect),cam.nearClipPlane*units);
             Put(8,basis*t.up*(tan*flip),cam.farClipPlane*units);
-            Put(12,basis*t.forward,1);
+            // Distinguish the landscape pass from scaled flight and map views.
+            Put(12,basis*t.forward,2);
             Put(16,basis*(menuSun == null ? offset.normalized : -menuSun.transform.forward),profile.shadows);
             SetWeather(Time.time,true,false);
             if (seen.Add(cam.GetInstanceID()))
-                Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius);
+                Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius
+                    +" stage "+CameraEvent.BeforeForwardAlpha);
             Native.Submit(++sequence,frame);
-            Attach(cam,false);
+            // The submenu labels are transparent meshes on this camera.
+            // Composite after opaque globe depth but before those labels.
+            Attach(cam,false,CameraEvent.BeforeForwardAlpha);
         }
 
         // Replay only additive emission against the same opaque depth.
@@ -623,7 +627,7 @@ namespace asvc
                 Native.SubmitEarth(sequence,frame,time,profile.seed,body.GetInstanceID(),axes);
             }
             else Native.Submit(sequence,frame);
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled);
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled,Stages[profile.stage]);
         }
 
         void SetWeather(double time,bool scaled,bool hold)
@@ -642,7 +646,7 @@ namespace asvc
             frame[33] = profile.shine;
         }
 
-        void Attach(Camera cam,bool flight)
+        void Attach(Camera cam,bool flight,CameraEvent drawStage)
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
@@ -650,7 +654,7 @@ namespace asvc
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
             if (exhaust) buffer.ReleaseTemporaryRT(Exhaust);
-            stage = Stages[profile.stage];
+            stage = drawStage;
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
         }
