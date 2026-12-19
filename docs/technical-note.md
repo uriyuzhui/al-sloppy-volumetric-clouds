@@ -2,7 +2,7 @@
 
 ## Build and install from source
 
-The source tree requires a build to compile the plugins and generate the 3D noise texture. Use 64-bit Python and the .NET Framework 4.x C# compiler on Windows. Close KSP and replace the example path with your game folder.
+The source-only archive (`asvc-source.zip`) requires a build to compile the plugins and generate the 3D noise texture. Use 64-bit Python and the .NET Framework 4.x C# compiler on Windows. Close KSP and replace the example path with your game folder.
 
 ```powershell
 python -m pip install -r requirements.txt

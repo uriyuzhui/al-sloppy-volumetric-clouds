@@ -14,10 +14,12 @@ An open-source project that adds volumetric clouds and other visual-only feature
 
 ## Installation
 
-ASVC runs on **64-bit Windows with Direct3D 11**. Choose one of three ways to install it.
+ASVC runs on **64-bit Windows with Direct3D 11**. Close KSP before installing.
 
-Option A. Download from [Releases](../../releases).
-Option B. Download or clone the repository. Extract the archive, merge the `GameData` folder with the one within your KSP installation.
+- **Release** — Download from [Releases](../../releases) and extract it.
+- **Repository** — Clone the repository or extract GitHub’s repository ZIP. The included `GameData` folder is ready to use.
+
+Merge `GameData` into your KSP folder. Check that `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll` is present.
 
 ## Compatibility
 

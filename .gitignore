@@ -21,3 +21,8 @@ __pycache__/
 *.pem
 *.pfx
 *.png
+
+# Installable ASVC release files only
+!/GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll
+!/GameData/AlSloppyVolumetricClouds/PluginData/asvc64.d3d11
+!/GameData/AlSloppyVolumetricClouds/PluginData/billow.raw

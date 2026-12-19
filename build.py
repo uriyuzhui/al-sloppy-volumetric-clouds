@@ -108,9 +108,14 @@ def build(args):
     for src,dst in files.items():
         dst.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(src,dst)
+    # Keep links usable when the README is installed outside the repository.
+    url = 'https://github.com/uriyuzhui/al-sloppy-volumetric-clouds'
+    readme = OUT/'README.md'
+    content = readme.read_text(encoding='utf8').replace('./preview.gif', url+'/raw/main/preview.gif')
+    readme.write_text(content.replace('](docs/', ']('+url+'/blob/main/docs/'),encoding='utf8',newline='\n')
     paths = [item.relative_to(ROOT/'dist') for item in files.values()]
     folder = ROOT/'dist'
-    name = 'asvc-win64.zip'
+    name = 'asvc.zip'
     with zipfile.ZipFile(ROOT/'dist'/name,'w',zipfile.ZIP_DEFLATED) as archive:
         for path in paths:
             archive.write(folder/path, path)
@@ -121,7 +126,7 @@ def build(args):
     sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                'src/asvc.cs','native/renderer.cpp','native/weather.h','native/earth.h','tools/bake.py',
-               'docs/weather.md','tools/weather/README.md','tools/weather/requirements.txt',
+               'docs/technical-note.md','tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
                'tools/weather/local.py','tools/weather/local.hlsl',
@@ -135,9 +140,15 @@ def build(args):
         for name in sources:
             archive.write(name,'asvc/'+name)
     with Path('dist/SHA256SUMS.txt').open('w', encoding='ascii', newline='\n') as sums:
-        for name in ('asvc-source.zip', 'asvc-win64.zip'):
+        for name in ('asvc-source.zip', 'asvc.zip'):
             digest = hashlib.sha256((ROOT/'dist'/name).read_bytes()).hexdigest()
             print(digest, name, sep='  ', file=sums)
+    if args.sync_gamedata:
+        for relative in paths:
+            target = ROOT/relative
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if not target.exists() or target.read_bytes() != (folder/relative).read_bytes():
+                shutil.copy2(folder/relative,target)
     if args.earth_preview:
         folder = earth_preview(files)
         paths.extend(DATA.relative_to(ROOT/'dist')/name for name in ('earth.bin','synoptic.hlsl'))
@@ -166,6 +177,7 @@ if __name__ == '__main__':
     parser.add_argument('--ksp',type=Path,default=Path(r'C:\Kerbal Space Program'))
     parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
     parser.add_argument('--earth-preview',action='store_true',help='build and optionally install a local RSS climate preview')
+    parser.add_argument('--sync-gamedata',action='store_true',help='refresh the repository GameData from the standard release')
     parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
     parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')
     parser.add_argument('--uhd',action='store_true',help='include tests and tiled 4K, 8K and 16K quality checks')
