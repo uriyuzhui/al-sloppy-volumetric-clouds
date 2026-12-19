@@ -94,9 +94,13 @@ LEVELS = np.array([-127,-94,-66,-44,-27,-14,-5,0,5,14,27,44,66,94,127])
 
 
 def regional_band(inputs, base, rows=180):
+    target = overlap(*(shrink(inputs[k], 2*rows) for k in ('low', 'mid', 'high')))
+    return encode_band(target, base, rows)
+
+
+def encode_band(target, base, rows):
     coarse = np.frombuffer(base, 'u1').reshape(2, rows, 2*rows, 4)[0]/255.
     predicted = overlap(*(upsample(coarse[..., i]) for i in range(3)))
-    target = overlap(*(shrink(inputs[k], 2*rows) for k in ('low', 'mid', 'high')))
     # Modest pre-emphasis for edges that bilinear filtering would attenuate.
     delta = target-predicted+.38*(target-smooth(target, .8))
     codes = np.searchsorted((LEVELS[:-1]+LEVELS[1:])*.5, delta*255).astype('u1').ravel()
@@ -178,7 +182,8 @@ def gallery(dest, stamp, views):
         label = ImageFont.truetype('arial.ttf', 19)
     except OSError:
         title, label = ImageFont.load_default(28), ImageFont.load_default(19)
-    draw.text((20, 12), 'ASVC   /   EARTH WEATHER                                      '+stamp.replace('T', '  ')+' UTC',
+    subtitle = stamp.replace('T', '  ')+' UTC' if stamp else 'Seasonal climate and individual weather'
+    draw.text((20, 12), 'ASVC   /   EARTH WEATHER                     '+subtitle,
               fill='#e9f4fb', font=title)
     for i, (key, caption, field) in enumerate(views):
         x, y = 20+740*(i%2), 60+411*(i//2)

@@ -1,6 +1,7 @@
 // Offline only. Use ASVC's shader compiler, constants and D3D11 target helpers.
 #include "../../native/renderer.cpp"
 #include <stdlib.h>
+#include "../../native/weather.h"
 
 // Timestamp only GPU draws. Readback and query waits are offline diagnostics.
 struct Timer {
@@ -31,8 +32,125 @@ struct Timer {
     }
 };
 
+static bool readback(ID3D11Device* device, ID3D11DeviceContext* ctx, Target& target,
+                     D3D11_TEXTURE2D_DESC tex, UINT w, UINT h) {
+    Ref<ID3D11Resource> result;
+    target.write->GetResource(&result.p);
+    tex.Width=w; tex.Height=h; tex.BindFlags=0;
+    tex.Usage=D3D11_USAGE_STAGING; tex.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    Ref<ID3D11Texture2D> read;
+    CHECK(device->CreateTexture2D(&tex,nullptr,&read.p));
+    ctx->CopyResource(read.p,result.p);
+    D3D11_MAPPED_SUBRESOURCE rgba;
+    CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&rgba));
+    for (UINT y=0;y<h;y++)
+        if (fwrite((char*)rgba.pData+y*rgba.RowPitch,4,w,stdout)!=w) return false;
+    ctx->Unmap(read.p,0);
+    return true;
+}
+
+// Drive the native scheduler in submission order and return the last pair.
+// A seek can replace a pending write. No readback occurs between strips.
+static bool timeline(ID3D11Device* device,ID3D11DeviceContext* ctx,D3D11_TEXTURE2D_DESC tex,
+                     int count,const uint8_t* atlas,ID3D11Buffer* constants) {
+    using namespace asvc_weather;
+    Target maps[4][2];
+    for (int i=0;i<4;i++) {
+        int h=i==Schedule::preview ? 90 : 360;
+        for (auto& map: maps[i]) if (!map.create(device,2*h,h,tex.Format)) return false;
+    }
+    Schedule schedule;
+    Schedule::Step step;
+    Frame records[4]={};
+    uint64_t priorSeed=0, priorVersion=0;
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    for (int i=0;i<count;i++) {
+        struct Request { double ut; uint64_t seed,version; } req;
+        if (fread(&req,1,sizeof(req),stdin)!=sizeof(req)) return false;
+        LARGE_INTEGER start,end;
+        QueryPerformanceCounter(&start);
+        if (req.seed!=priorSeed || req.version!=priorVersion) schedule=Schedule{};
+        priorSeed=req.seed;
+        priorVersion=req.version;
+        step=schedule.advance(req.ut,req.version);
+        if (step.first<0) return false;
+        if (step.write>=0 && !step.strip &&
+            !evaluate(records[step.write],atlas,atlasBytes,step.time,req.seed)) return false;
+        QueryPerformanceCounter(&end);
+        double us=1e6*(end.QuadPart-start.QuadPart)/freq.QuadPart;
+        fprintf(stderr,"%d %d %d %d %.9f %d %.6f\n",step.write,step.strip,step.first,
+                step.second,step.blend,int(step.reset),us);
+        if (step.write<0) continue;
+        ctx->UpdateSubresource(constants,0,nullptr,&records[step.write],0,0);
+        int h=step.write==Schedule::preview ? 90 : 360;
+        D3D11_VIEWPORT viewport={0,0,float(2*h),float(h),0,1};
+        D3D11_RECT rect={0,90*step.strip,2*h,90*(step.strip+1)};
+        ctx->RSSetViewports(1,&viewport);
+        ctx->RSSetScissorRects(1,&rect);
+        auto& pair=maps[step.write];
+        ID3D11RenderTargetView* outputs[]={pair[0].write.p,pair[1].write.p};
+        ctx->OMSetRenderTargets(2,outputs,nullptr);
+        ctx->Draw(3,0);
+    }
+    int indices[]={step.first,step.second};
+    for (int slot: indices) {
+        int h=slot==Schedule::preview ? 90 : 360;
+        for (auto& map: maps[slot]) if (!readback(device,ctx,map,tex,2*h,h)) return false;
+    }
+    return true;
+}
+
+// Two simultaneous half-degree outputs. The atlas stays resident across seeks.
+// Each record is three float4s followed by up to 24 storm frames of three float4s.
+static bool synthesize(ID3D11Device* device, ID3D11DeviceContext* ctx, D3D11_TEXTURE2D_DESC tex,
+                       int count, bool benchmark, int strips,const char* atlas) {
+    float params[3+24*3][4];
+    D3D11_BUFFER_DESC cb={};
+    cb.ByteWidth=sizeof(params); cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+    Ref<ID3D11Buffer> frame;
+    CHECK(device->CreateBuffer(&cb,nullptr,&frame.p));
+    ctx->PSSetConstantBuffers(1,1,&frame.p);
+    // Keep the full viewport so adjacent strips interpolate identical UVs.
+    D3D11_RASTERIZER_DESC desc={};
+    desc.FillMode=D3D11_FILL_SOLID; desc.CullMode=D3D11_CULL_NONE;
+    desc.ScissorEnable=TRUE; desc.DepthClipEnable=TRUE;
+    Ref<ID3D11RasterizerState> scissors;
+    CHECK(device->CreateRasterizerState(&desc,&scissors.p));
+    ctx->RSSetState(scissors.p);
+    if (atlas) return timeline(device,ctx,tex,count,(const uint8_t*)atlas,frame.p);
+    Target layers, wind;
+    if (!layers.create(device,720,360,tex.Format) || !wind.create(device,720,360,tex.Format)) return false;
+    ID3D11RenderTargetView* outputs[]={layers.write.p,wind.write.p};
+    ctx->OMSetRenderTargets(2,outputs,nullptr);
+    D3D11_VIEWPORT grid={0,0,720,360,0,1};
+    ctx->RSSetViewports(1,&grid);
+    Timer timer;
+    if (benchmark && !timer.create(device)) return false;
+    for (int i=0;i<count;i++) {
+        if (fread(params,1,sizeof(params),stdin)!=sizeof(params)) return false;
+        ctx->UpdateSubresource(frame.p,0,nullptr,params,0,0);
+        for (int strip=0;strip<strips;strip++) {
+            D3D11_RECT rect={0,360*strip/strips,720,360*(strip+1)/strips};
+            ctx->RSSetScissorRects(1,&rect);
+            if (benchmark) {
+                ctx->Begin(timer.rate.p);
+                ctx->End(timer.stamp[0].p);
+            }
+            ctx->Draw(3,0);
+            if (benchmark) {
+                for (int j=1;j<4;j++) ctx->End(timer.stamp[j].p);
+                ctx->End(timer.rate.p);
+                if (!timer.report(ctx,i,strip,false)) return false;
+            }
+        }
+        if (!readback(device,ctx,layers,tex,720,360) || !readback(device,ctx,wind,tex,720,360)) return false;
+    }
+    return true;
+}
+
 static bool run(int side, const char* source, const char* noise, const char* input,
-                bool software, bool band, int cameras, bool benchmark) {
+                bool software, bool band, int cameras, bool benchmark, int strips) {
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL level;
@@ -81,17 +199,18 @@ static bool run(int side, const char* source, const char* noise, const char* inp
     ctx->PSSetSamplers(0,1,&sampler.p);
 
     D3D11_TEXTURE2D_DESC tex={};
-    tex.Width=2*side; tex.Height=side;
+    tex.Width=2*side; tex.Height=strips ? 12*side : side;
     tex.ArraySize=tex.SampleDesc.Count=tex.MipLevels=1;
     tex.Format=volume.Format; tex.BindFlags=D3D11_BIND_SHADER_RESOURCE;
     Ref<ID3D11Texture2D> maps[2];
     Ref<ID3D11ShaderResourceView> views[2];
     for (int i=0;i<2;i++) {
-        data={input+i*side*side*8,tex.Width*4,0};
+        data={input+i*tex.Width*tex.Height*4,tex.Width*4,0};
         CHECK(device->CreateTexture2D(&tex,&data,&maps[i].p));
         CHECK(device->CreateShaderResourceView(maps[i].p,nullptr,&views[i].p));
         ctx->PSSetShaderResources(8+i,1,&views[i].p);
     }
+    if (strips) return synthesize(device.p,ctx.p,tex,cameras,benchmark,strips,strips<0 ? input : nullptr);
     Ref<ID3D11Texture2D> residual;
     Ref<ID3D11ShaderResourceView> detail;
     if (band) {
@@ -174,18 +293,7 @@ static bool run(int side, const char* source, const char* noise, const char* inp
             ctx->PSSetShaderResources(3,2,empty);
             ctx->PSSetShaderResources(11,1,empty);
             if (benchmark && trial<18) continue;
-            Ref<ID3D11Resource> result;
-            target.write->GetResource(&result.p);
-            tex.Width=w; tex.Height=h; tex.BindFlags=0;
-            tex.Usage=D3D11_USAGE_STAGING; tex.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-            Ref<ID3D11Texture2D> read;
-            CHECK(device->CreateTexture2D(&tex,nullptr,&read.p));
-            ctx->CopyResource(read.p,result.p);
-            D3D11_MAPPED_SUBRESOURCE rgba;
-            CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&rgba));
-            for (UINT y=0;y<h;y++)
-                if (fwrite((char*)rgba.pData+y*rgba.RowPitch,4,w,stdout)!=w) return false;
-            ctx->Unmap(read.p,0);
+            if (!readback(device.p,ctx.p,target,tex,w,h)) return false;
         }
     } while (--cameras>0);
     return true;
@@ -201,14 +309,19 @@ int main(int argc,char** argv) {
     _setmode(_fileno(stdin),_O_BINARY);
     _setmode(_fileno(stdout),_O_BINARY);
     bool band=atoi(argv[4])!=0;
-    size_t size=length+1+8388608+(band ? 24 : 16)*side*side;
+    int strips=0;
+    if (argc==7 && (!strcmp(argv[5],"--climate") || !strcmp(argv[5],"--profile"))) strips=1;
+    if (argc==7 && !strcmp(argv[5],"--strips")) strips=4;
+    if (argc==7 && !strcmp(argv[5],"--timeline")) strips=-1;
+    if (strips && (side!=120 || band)) return 2;
+    size_t size=length+1+8388608+(strips ? 192 : band ? 24 : 16)*side*side;
     char* src=(char*)malloc(size);
     if (!src || fread(src,1,size,stdin)!=size || src[length]) return 2;
     char* noise=src+length+1;
     int cameras=argc==7 ? atoi(argv[6]) : 0;
-    bool benchmark=argc==7 && !strcmp(argv[5],"--bench");
-    if (argc==7 && ((!benchmark && strcmp(argv[5],"--local")) || cameras<1 || cameras>64)) return 2;
-    bool ok=run(side,src,noise,noise+8388608,atoi(argv[3])!=0,band,cameras,benchmark);
+    bool benchmark=argc==7 && (strips==4 || !strcmp(argv[5],"--bench") || !strcmp(argv[5],"--profile"));
+    if (argc==7 && ((!strips && !benchmark && strcmp(argv[5],"--local")) || cameras<1 || cameras>64)) return 2;
+    bool ok=run(side,src,noise,noise+8388608,atoi(argv[3])!=0,band,cameras,benchmark,strips);
     free(src);
     if (!ok) fprintf(stderr,"%s\n",message);
     return !ok;

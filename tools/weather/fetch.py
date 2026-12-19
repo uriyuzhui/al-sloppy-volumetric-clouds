@@ -23,16 +23,18 @@ DATES = ['1951-01-05T21', '2017-09-08T12', '2022-12-07T09', '2022-12-07T15',
          '1985-04-15T00', '2012-07-15T06']
 
 
-def get(path):
-    dest = CACHE / path
+def get(path, *, cache=CACHE, base=BASE, limit=8_000_000):
+    dest = cache / path
     if dest.exists():
         return dest.read_bytes()
     dest.parent.mkdir(parents=True, exist_ok=True)
     for i in range(3):
         try:
-            with urlopen(BASE + path, timeout=40) as response:
-                data = response.read(8_000_001)
-            if not data or len(data) > 8_000_000:
+            with urlopen(base + path, timeout=90) as response:
+                data = response.read(limit+1)
+                if response.headers.get('Content-Length') and len(data) != int(response.headers['Content-Length']):
+                    raise OSError(f'Truncated response for {path}')
+            if not data or len(data) > limit:
                 raise ValueError(f'Unexpected response size for {path}')
             tmp = dest.with_suffix('.part')
             tmp.write_bytes(data)

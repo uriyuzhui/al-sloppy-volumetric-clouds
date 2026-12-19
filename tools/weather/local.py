@@ -19,6 +19,16 @@ VIEWS = {
     'overcast': (-81.5, -17.5, 8500, -38),
     'cape': (-80.5, 29.5, 9700, -33),
 }
+SYNTHETIC_VIEWS = {
+    **VIEWS,
+    # The default synthetic day is clear north of the Cape.
+    'cape': (-80.5, 26.5, 9700, -33),
+    'broken': (-20., -10.5, 8500, -38),
+    'growing': (-3.5, 6.5, 9700, -33),
+    'deck': (-3., -10.5, 8500, -38),
+    'nadir': (-3., -10.5, 11200, -90),
+    'deck_nadir': (-12., -10.5, 11200, -90),
+}
 BENCH_VIEWS = {**VIEWS, 'beneath': (-6.5, -12.5, 240, 35)}
 
 
@@ -112,7 +122,7 @@ def save(path, rgba):
     Image.fromarray(rgba[..., :3]).save(path)
 
 
-def quality(native, large):
+def quality(native, large, allow_clear=False):
     """Measure the same rays at two resolutions without a map or photo target."""
     h, w = native.shape[:2]
     # Box-filter in display space for this diagnostic. Never wrap opposite
@@ -124,6 +134,8 @@ def quality(native, large):
     rim = cloud & (opacity < .9)
     interior = gaussian_filter(opacity, 4) > .94
     if min(rim.sum(), interior.sum()) < 100:
+        if allow_clear:
+            return {'skipped': 'Insufficient visible edges or interiors'}
         raise ValueError('Need visible cloud edges and interiors in the test view')
 
     def detail(rgba):
@@ -138,34 +150,47 @@ def quality(native, large):
                 rim_contrast=float(b[rim].std()), interior_contrast=float(b[interior].std()))
 
 
-def report(folder, frames):
+def report(folder, frames, views=VIEWS, allow_clear=False):
     dest = folder/'local'
     dest.mkdir(exist_ok=True)
     results = {}
-    previews = Image.new('RGB', (864, ((len(VIEWS)+1)//2)*243))
+    previews = Image.new('RGB', (864, ((len(views)+1)//2)*243))
     for key, size, rgba in frames:
         save(dest/f'{key}-{size}.png', rgba)
         if size == 1920:
             native = rgba
         else:
-            metrics = quality(native, rgba)
+            metrics = quality(native, rgba, allow_clear=allow_clear)
             print(key, metrics, flush=True)
             results[key] = metrics
             preview = Image.fromarray(rgba[..., :3]).resize((432, 243), Image.Resampling.LANCZOS)
-            i = list(VIEWS).index(key)
+            i = list(views).index(key)
             previews.paste(preview, (432*(i%2), 243*(i//2)))
+            if key == 'deck_nadir':
+                crop = rgba[380:1240, 1080:2140]
+                save(dest/'deck-crop.png', crop)
+                # Fill the last space on the sheet with a native 4K excerpt.
+                excerpt = Image.fromarray(crop[275:518, 315:747, :3])
+                previews.paste(excerpt, (432, 243*(i//2)))
             if key == 'growing':
-                save(dest/'crown.png', rgba[260:746, 1030:1894])
+                crop = rgba[1270:1756, 800:1664] if views is SYNTHETIC_VIEWS else rgba[260:746, 1030:1894]
+                save(dest/'crown.png', crop)
     previews.save(dest/'overview.png')
     (dest/'quality.json').write_text(json.dumps(results, indent=2), encoding='utf8')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--bench', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--bench', action='store_true')
+    mode.add_argument('--synthetic', action='store_true', help='use the latest synoptic.py preview')
     args = parser.parse_args()
     folder = wx.WORK/SNAPSHOT
-    if args.bench:
+    if args.synthetic:
+        from synoptic import OUTPUT
+        views = SYNTHETIC_VIEWS
+        report(OUTPUT, render(OUTPUT, views, 1920, cached=True), views, allow_clear=True)
+    elif args.bench:
         timings_by_view = dict(render(folder, BENCH_VIEWS, 1920, benchmark=True))
         report_text = json.dumps(timings_by_view, indent=2)
         print(report_text)
