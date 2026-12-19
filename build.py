@@ -3,6 +3,7 @@ import argparse
 import ctypes
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -46,6 +47,33 @@ def validate():
         dll.Status(error, len(error))
         raise SystemExit(error.value.decode(errors='replace'))
     print('D3D11 shaders validated')
+
+
+def earth_preview(files):
+    """Create a separate local preview without putting climate data in release ZIPs."""
+    atlas = CACHE/'weather/climate/earth.bin'
+    if not atlas.is_file():
+        raise SystemExit('Generate the atlas with python tools/weather/climate.py --fetch first')
+    data = atlas.read_bytes()
+    manifest = json.loads(atlas.with_suffix('.json').read_text(encoding='utf8'))
+    if len(data) != 240*120*4*24 or hashlib.sha256(data).hexdigest() != manifest['sha256']:
+        raise SystemExit('Earth atlas verification failed')
+    preview = ROOT/'dist'/'earth-preview'
+    folder = preview/OUT.relative_to(ROOT/'dist')
+    for item in files.values():
+        target = folder/item.relative_to(OUT)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target)
+    plugin = folder/'PluginData'
+    shutil.copy2(atlas, plugin/'earth.bin')
+    shutil.copy2('tools/weather/synoptic.hlsl', plugin/'synoptic.hlsl')
+    profile = plugin/'rss.cfg'
+    source = profile.read_text(encoding='utf8')
+    if source.count('earthWeather = 0') != 1:
+        raise SystemExit('Expected disabled Earth provider in release profile')
+    profile.write_text(source.replace('earthWeather = 0', 'earthWeather = 1'), encoding='utf8')
+    print('Local RSS Earth preview built in dist/earth-preview/GameData')
+    return preview
 
 
 def build(args):
@@ -92,12 +120,15 @@ def build(args):
                 raise SystemExit(f'Package verification failed for {path}')
     sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
-               'src/asvc.cs','native/renderer.cpp','tools/bake.py',
+               'src/asvc.cs','native/renderer.cpp','native/weather.h','native/earth.h','tools/bake.py',
                'docs/weather.md','tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
                'tools/weather/local.py','tools/weather/local.hlsl',
-               'tests/render.cpp','tests/check.py','notices/Zig.txt','notices/MinGW-w64.txt',
+               'tools/weather/climate.py','tools/weather/synoptic.py','tools/weather/synoptic.hlsl',
+               'tools/weather/calibrate.py','tools/weather/spectrum.py','tests/climate.py',
+               'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py',
+               'notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
                'GameData/AlSloppyVolumetricClouds/PluginData/home.cfg']
     with zipfile.ZipFile('dist/asvc-source.zip','w',zipfile.ZIP_DEFLATED) as archive:
@@ -107,6 +138,14 @@ def build(args):
         for name in ('asvc-source.zip', 'asvc-win64.zip'):
             digest = hashlib.sha256((ROOT/'dist'/name).read_bytes()).hexdigest()
             print(digest, name, sep='  ', file=sums)
+    if args.earth_preview:
+        folder = earth_preview(files)
+        paths.extend(DATA.relative_to(ROOT/'dist')/name for name in ('earth.bin','synoptic.hlsl'))
+        if not args.assets_only or args.test or args.uhd:
+            test = CACHE/'earth.exe'
+            subprocess.run([*compiler(),'tests/earth.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
+            subprocess.run([test],check=True)
+            subprocess.run([sys.executable,'tests/check_earth.py'],check=True)
     if args.install:
         if not (args.ksp/'KSP_x64.exe').exists():
             raise SystemExit('Invalid KSP path')
@@ -126,6 +165,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--ksp',type=Path,default=Path(r'C:\Kerbal Space Program'))
     parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
+    parser.add_argument('--earth-preview',action='store_true',help='build and optionally install a local RSS climate preview')
     parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
     parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')
     parser.add_argument('--uhd',action='store_true',help='include tests and tiled 4K, 8K and 16K quality checks')

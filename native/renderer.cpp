@@ -6,6 +6,10 @@
 #include <stddef.h>
 #include <float.h>
 #include <math.h>
+#include <stdlib.h>
+
+// The plugin is built without the C++ standard library.
+inline void* operator new(size_t,void* storage) noexcept { return storage; }
 
 #define API extern "C" __declspec(dllexport)
 #define CHECK(call) do { HRESULT hr=(call); if(FAILED(hr)) { \
@@ -32,7 +36,7 @@ struct Params {
     float effects[4]; // shaft strength, ground reflection, tile offset XY
     float target[4]; // filled on the render thread
     float oldCamera[4], oldRight[4], oldUp[4], oldForward[4], temporal[4];
-    float orbit[4]; // flight blend, time interpolation, bake phase, bake height or map scale
+    float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -68,7 +72,20 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
     return true;
 }
 
+#include "earth.h"
+
 struct Renderer {
+    EarthProvider* earth=nullptr;
+    bool usingEarth=false, coarse=false;
+    void clearEarth() {
+        if (earth) {
+            earth->~EarthProvider();
+            free(earth);
+            earth=nullptr;
+        }
+        usingEarth=false;
+    }
+    ~Renderer() { clearEarth(); }
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> immediate, ctx;
     Ref<ID3D11Buffer> constants;
@@ -81,15 +98,21 @@ struct Renderer {
     Ref<ID3D11PixelShader> bake, orbit, direct;
     Target atlas[2], preview;
     int readyStrips[2]={};
-    int epoch[2]={-1,-1};
+    int64_t epoch[2]={INT64_MIN,INT64_MIN};
     float atlasKey[3]={};
     Target sunlight, color, meta, history[2], ranges[2];
-    UINT width=0, height=0, head=0, age=0, lastId=0;
+    UINT width=0, height=0, head=0, age=0, lastId=0, stillFrames=0;
     bool temporal=false;
     Params previous = {};
     D3D11_TEXTURE2D_DESC last = {};
 
-    bool shaders(const char* src) {
+    bool shaders(const char* src,EarthProvider* provider=nullptr) {
+        Ref<ID3D11PixelShader> generator;
+        if (provider) {
+            Ref<ID3DBlob> code;
+            if (!compile(src,"WeatherProbe","ps_5_0",code)) return false;
+            CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
+        }
         Ref<ID3DBlob> v, m, a, r, t, b, o, d;
         if (!compile(src,"Triangle","vs_5_0",v) || !compile(src,"March","ps_5_0",m)
             || !compile(src,"Transmission","ps_5_0",t)
@@ -110,12 +133,17 @@ struct Renderer {
         CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
         transmission.take(light); vertex.take(vs); march.take(ps); accumulate.take(ts); resolve.take(rs);
         bake.take(bs); orbit.take(os); direct.take(ds);
-        epoch[0]=epoch[1]=-1;
+        if (provider) {
+            provider->generate.take(generator);
+            provider->schedule={};
+            provider->detailReady=false;
+        }
+        epoch[0]=epoch[1]=INT64_MIN;
         age=0;
         return true;
     }
 
-    bool init(ID3D11Resource* anchor, const void* bytes, const char* src) {
+    bool init(ID3D11Resource* anchor, const void* bytes, const char* src, EarthProvider* provider) {
         anchor->GetDevice(&device.p);
         device->GetImmediateContext(&immediate.p);
         CHECK(device->CreateDeferredContext(0,&ctx.p));
@@ -144,7 +172,7 @@ struct Renderer {
         rt.RenderTargetWriteMask=7; // preserve Unity's alpha
         CHECK(device->CreateBlendState(&b,&blend.p));
         if (!sunlight.create(device.p,256,256,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
-        return shaders(src);
+        return shaders(src,provider);
     }
 
     bool prepareDepth(ID3D11DepthStencilView* dsv, UINT w, UINT h) {
@@ -216,33 +244,53 @@ struct Renderer {
         return true;
     }
 
-    // Two adjacent minutes of the six-hour weather cycle. Wind lives in
-    // the camera basis, so neither wind nor relighting invalidates the maps.
-    bool prepareWeather(Params& p) {
+    // The stock cycle repeats every six hours. Earth uses absolute minute
+    // keys, and each strip samples only its own complete geographic field.
+    bool prepareWeather(Params& p,const EarthRequest* request,const asvc_weather::Schedule::Step& step) {
+        if (request) {
+            // Reuse the weather pass for one periodic 1024 x 512 detail
+            // texture. Its coordinates are independent of clock and seed.
+            if (!earth->detailReady) {
+                if (!bakeStrip(p,earth->detail,512,0,1,-1)) return false;
+                earth->detailReady=true;
+            }
+            ctx->PSSetShaderResources(10,1,&earth->detail.read.p);
+        }
         const float key[]={p.camera[3],p.style[0],p.layer[2]};
         if (memcmp(key,atlasKey,sizeof key)) {
             memcpy(atlasKey,key,sizeof key);
-            epoch[0]=epoch[1]=-1;
+            epoch[0]=epoch[1]=INT64_MIN;
+        }
+        if (request && step.first==asvc_weather::Schedule::preview) {
+            p.orbit[3]=0; // sample the complete geographic preview directly
+            return true;
         }
         const float period=6.28318530718f;
         float minute=p.style[2]*(360.f/period);
-        int first=(int)floorf(minute);
+        int64_t first=request ? int64_t(floor(request->time/asvc_weather::interval)) : int64_t(floorf(minute));
         int current=first&1, next=1-current;
         const int strips=12;
         bool budget=true;
         for (int i=0;i<2;i++) {
-            int tick=(first+i)%360, slot=tick&1;
+            int64_t tick=request ? first+i : (first+i)%360;
+            int slot=tick&1;
+            if (request && i && step.first==step.second) break;
             if (epoch[slot]!=tick) {
                 epoch[slot]=tick;
                 readyStrips[slot]=0;
             }
             if (budget && readyStrips[slot]<strips) {
-                if (!bakeStrip(p,atlas[slot],1536,readyStrips[slot],strips,tick*(period/360))) return false;
+                float phase=request ? float(i) : float(tick)*(period/360);
+                if (!bakeStrip(p,atlas[slot],1536,readyStrips[slot],strips,phase)) return false;
                 ++readyStrips[slot];
                 budget=false;
             }
         }
         ID3D11ShaderResourceView* maps[2];
+        if (request && readyStrips[current]<strips) {
+            p.orbit[3]=0;
+            return true;
+        }
         if (readyStrips[current]<strips) {
             // On entry and during fast time warp use a complete, lower
             // resolution snapshot of the current sky, never stale tiles.
@@ -252,15 +300,44 @@ struct Renderer {
             p.orbit[3]=.25f;
         } else {
             maps[0]=atlas[current].read.p;
-            maps[1]=readyStrips[next]==strips ? atlas[next].read.p : maps[0];
-            p.orbit[1]=minute-first;
+            maps[1]=readyStrips[next]==strips && (!request || step.first!=step.second) ? atlas[next].read.p : maps[0];
+            p.orbit[1]=request ? step.blend : minute-float(first);
             p.orbit[3]=1;
         }
         ctx->PSSetShaderResources(8,2,maps);
         return true;
     }
 
-    bool draw(Params p, UINT id) {
+    // A negative event immediately precedes the camera event when Unity
+    // has drawn the additive Waterfall meshes into a temporary color target.
+    Ref<ID3D11ShaderResourceView> plume;
+    UINT plumeId=0, plumeWidth=0, plumeHeight=0;
+    void capturePlume(UINT id) {
+        plume.clear();
+        Ref<ID3D11RenderTargetView> view;
+        immediate->OMGetRenderTargets(1,&view.p,nullptr);
+        if (!view.p) return;
+        D3D11_RENDER_TARGET_VIEW_DESC rt;
+        view->GetDesc(&rt);
+        if (rt.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D ||
+            rt.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT) return;
+        Ref<ID3D11Resource> texture;
+        view->GetResource(&texture.p);
+        D3D11_TEXTURE2D_DESC desc;
+        ((ID3D11Texture2D*)texture.p)->GetDesc(&desc);
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv={};
+        srv.Format=rt.Format;
+        srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels=1;
+        if (FAILED(device->CreateShaderResourceView(texture.p,&srv,&plume.p))) return;
+        plumeId=id;
+        plumeWidth=desc.Width;
+        plumeHeight=desc.Height;
+    }
+
+    bool draw(Params p, UINT id,const EarthRequest* request) {
+        bool paused=p.options[0]<0;
+        if (paused) p.options[0]=-p.options[0];
         Ref<ID3D11RenderTargetView> screen;
         Ref<ID3D11DepthStencilView> dsv;
         immediate->OMGetRenderTargets(1,&screen.p,&dsv.p);
@@ -286,7 +363,7 @@ struct Renderer {
         p.orbit[0]=p.style[3]==5 ? 0 : p.forward[3]!=0 ? 1 : x*x*(3-2*x);
         bool orbital=p.orbit[0]>=1;
         bool single=orbital && div==1;
-        const bool filter=!orbital && div>1 && p.forward[3]==0 && p.style[3]==0;
+        const bool filter=!orbital && p.forward[3]==0 && p.style[3]==0;
         if (!filter) age=0;
         if (!single && (rw!=width || rh!=height || filter!=temporal)) {
             width=height=0;
@@ -317,6 +394,27 @@ struct Renderer {
         // Tall storms cast onto the lower deck independently of air and surface effects.
         bool lightMap=local && (p.effects[0]>0 || p.effects[1]>0 || p.options[3]>p.layer[1]);
         p.temporal[2]=lightMap ? 1.f : 0.f;
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vertex.p,nullptr,0);
+        ctx->PSSetConstantBuffers(0,1,&constants.p);
+        ctx->PSSetSamplers(0,1,&sampler.p);
+        ctx->PSSetShaderResources(0,1,&noise.p);
+        ctx->PSSetShaderResources(last.SampleDesc.Count>1 ? 2 : 1,1,&depthView.p);
+        asvc_weather::Schedule pending;
+        asvc_weather::Schedule::Step step;
+        if (request && earth) {
+            pending=earth->schedule;
+            if (!earth->record(ctx.p,*request,pending,step)) request=nullptr;
+        } else request=nullptr;
+        bool previewEarth=request && step.first==asvc_weather::Schedule::preview;
+        if (usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse) {
+            age=0;
+            epoch[0]=epoch[1]=INT64_MIN;
+        }
+        if (request) {
+            p.temporal[3]=previewEarth ? 90.f : 360.f;
+            p.orbit[1]=step.blend;
+        }
         if (!filter || !age || id!=lastId+1 || !continues(p)) age=0;
         if (age) {
             memcpy(p.oldCamera,previous.camera,sizeof p.oldCamera);
@@ -324,17 +422,44 @@ struct Renderer {
             memcpy(p.oldUp,previous.up,sizeof p.oldUp);
             memcpy(p.oldForward,previous.forward,sizeof p.oldForward);
             p.temporal[0]=(float)(age>9 ? 9 : age);
-            p.temporal[1]=(float)(age&255u);
+            p.temporal[1]=(float)(age%252u); // whole cycles of both 2x2 and 3x3
         }
-        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->VSSetShader(vertex.p,nullptr,0);
-        ctx->PSSetConstantBuffers(0,1,&constants.p);
-        ctx->PSSetSamplers(0,1,&sampler.p);
-        ctx->PSSetShaderResources(0,1,&noise.p);
-        ctx->PSSetShaderResources(last.SampleDesc.Count>1 ? 2 : 1,1,&depthView.p);
-        if (p.orbit[0]>0 && !prepareWeather(p)) return false;
+        if (p.orbit[0]>0 && !prepareWeather(p,request,step)) {
+            if (!request) return false;
+            p.orbit[3]=0; // resource pressure: use the condition maps without an orbital bake
+        }
+        // In steady flight render a rotating sub-grid, then reconstruct
+        // the normal history resolution. Keep full updates on cuts, warp,
+        // rapid motion and diagnostic views. Bake passes borrow orbit.z,
+        // so always set it again before tracing the blended flight image.
+        UINT stride=1;
+        bool slow=request ? !previewEarth && fabs(request->time-earth->schedule.previous)<.5 :
+            fabsf(p.style[2]-previous.style[2])<.00015f;
+        if (slow && filter && age>=2 &&
+            distanceSquared(p.camera,previous.camera)<10000 &&
+            distanceSquared(p.forward,previous.forward)<.0025f &&
+            distanceSquared(p.up,previous.up)<.0025f &&
+            distanceSquared(p.right,previous.right)<.0025f) {
+            // Reproject smooth climbs at every target size. Keep the denser grid for
+            // fast pans and the transition between volume and shells.
+            stride=age>=6 && p.orbit[0]==0 &&
+                distanceSquared(p.camera,previous.camera)<3600 &&
+                distanceSquared(p.forward,previous.forward)<.0004f &&
+                distanceSquared(p.up,previous.up)<.0004f &&
+                distanceSquared(p.right,previous.right)<.0004f ? 3 : 2;
+        }
+        p.orbit[2]=stride>1 ? float(stride) : 0.f;
+        // Pause still renders the game and its UI. Reuse a converged
+        // cloud image only for an unchanged local view and weather.
+        // Re-read scene depth and resolve every frame for foreground FX.
+        bool still=paused && filter && age &&
+            !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
+            (!request || (!previewEarth && request->time==earth->schedule.previous &&
+                          p.orbit[1]==previous.orbit[1]));
+        stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
+        bool reuse=stillFrames==12;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
-        if (lightMap) {
+        if (lightMap && !reuse) {
             D3D11_VIEWPORT tile={0,0,256,256,0,1};
             ctx->RSSetViewports(1,&tile);
             ctx->OMSetRenderTargets(1,&sunlight.write.p,nullptr);
@@ -343,13 +468,19 @@ struct Renderer {
         }
         D3D11_VIEWPORT viewport={0,0,(float)rw,(float)rh,0,1};
         ctx->RSSetViewports(1,&viewport);
-        if (!single) {
+        UINT output=reuse ? head : 1-head;
+        if (!single && !reuse) {
             ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
             ctx->OMSetRenderTargets(2,targets,nullptr);
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
+            if (stride>1) {
+                D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float((rh+stride-1)/stride),0,1};
+                ctx->RSSetViewports(1,&compact);
+            }
             ctx->PSSetShader(orbital ? orbit.p : march.p,nullptr,0);
             ctx->Draw(3,0);
             if (filter) {
+                if (stride>1) ctx->RSSetViewports(1,&viewport);
                 ID3D11RenderTargetView* next[]={history[1-head].write.p,ranges[1-head].write.p};
                 ctx->OMSetRenderTargets(2,next,nullptr);
                 ID3D11ShaderResourceView* inputs[]={color.read.p,meta.read.p,history[head].read.p,ranges[head].read.p};
@@ -362,50 +493,124 @@ struct Renderer {
         ctx->RSSetViewports(1,&viewport);
         ctx->OMSetRenderTargets(1,&screen.p,nullptr);
         ctx->OMSetBlendState(blend.p,nullptr,~0u);
-        ID3D11ShaderResourceView* results[]={filter ? history[1-head].read.p : color.read.p,
-                                            filter ? ranges[1-head].read.p : meta.read.p};
+        ID3D11ShaderResourceView* results[]={filter ? history[output].read.p : color.read.p,
+                                            filter ? ranges[output].read.p : meta.read.p};
         if (!single) ctx->PSSetShaderResources(3,2,results);
+        bool restore=plume.p && plumeId==id && plumeWidth==w && plumeHeight==h && !single;
+        if (restore) ctx->PSSetShaderResources(11,1,&plume.p);
         ctx->PSSetShader(single ? direct.p : resolve.p,nullptr,0);
         ctx->Draw(3,0);
         Ref<ID3D11CommandList> commands;
         CHECK(ctx->FinishCommandList(FALSE,&commands.p));
         immediate->ExecuteCommandList(commands.p,TRUE);
+        usingEarth=request!=nullptr;
+        coarse=previewEarth;
+        if (earth) {
+            earth->schedule=request ? pending : asvc_weather::Schedule{};
+            if (request) {
+                earth->body=request->body;
+                earth->seed=request->seed;
+            }
+        }
         if (filter) {
             previous=p;
             lastId=id;
-            head=1-head;
-            ++age;
+            head=output;
+            if (!reuse) ++age;
         }
-        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s",
+        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s",
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
-                 !filter ? "off" : age>1 ? "active" : "reset",
-                 orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume");
+                 reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
+                 orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
+                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,restore ? " plume" : "");
         return true;
     }
 };
 
 static Renderer renderer;
 static Params frames[32];
+static EarthRequest requests[32];
+static bool earthFrames[32];
 static int ids[32];
 static bool ready;
 
 static void __stdcall drawEvent(int id) {
     Guard lock;
-    if (ready && ids[id&31]==id) renderer.draw(frames[id&31],(UINT)id);
+    if (id<0) {
+        if (ready) renderer.capturePlume(0u-(UINT)id);
+        return;
+    }
+    int slot=id&31;
+    if (ready && ids[slot]==id && !renderer.draw(frames[slot],(UINT)id,earthFrames[slot] ? &requests[slot] : nullptr)) {
+        // A recording can fail after writing a strip. Discard all pending
+        // commands and never publish a partly updated schedule or atlas.
+        Ref<ID3D11CommandList> discard;
+        renderer.ctx->FinishCommandList(FALSE,&discard.p);
+        if (renderer.earth) {
+            renderer.earth->schedule={};
+            renderer.earth->detailReady=false;
+        }
+        renderer.epoch[0]=renderer.epoch[1]=INT64_MIN;
+        renderer.age=0;
+    }
+    renderer.plume.clear();
+}
+// Compile the requested shader set once on cold entry. The Earth shader
+// also contains the procedural path for bodies without an active provider.
+static bool setup(ID3D11Resource* anchor,const void* bytes,const char* src,EarthProvider* provider) {
+    Ref<ID3D11Device> device;
+    anchor->GetDevice(&device.p);
+    if (!ready || renderer.device.p!=device.p) {
+        renderer.~Renderer();
+        new (&renderer) Renderer();
+        memset(ids,0,sizeof ids);
+        ready=renderer.init(anchor,bytes,src,provider);
+        return ready;
+    }
+    return !provider || renderer.shaders(src,provider);
 }
 API void* Setup(ID3D11Resource* anchor, const void* bytes, const char* src) {
     Guard lock;
-    if (!ready) ready=renderer.init(anchor,bytes,src);
-    return ready ? (void*)drawEvent : nullptr;
+    return setup(anchor,bytes,src,nullptr) ? (void*)drawEvent : nullptr;
+}
+API void* SetupEarth(ID3D11Resource* anchor,const void* bytes,const char* src,const uint8_t* data,int size) {
+    Guard lock;
+    if (!src || !data || size!=asvc_weather::atlasBytes) return nullptr;
+    void* memory=malloc(sizeof(EarthProvider));
+    if (!memory) return nullptr;
+    auto* candidate=new (memory) EarthProvider;
+    Ref<ID3D11Device> device;
+    anchor->GetDevice(&device.p);
+    if (!candidate->init(device.p,data,size) || !setup(anchor,bytes,src,candidate)) {
+        candidate->~EarthProvider();
+        free(memory);
+        return nullptr;
+    }
+    renderer.clearEarth();
+    renderer.earth=candidate;
+    return (void*)drawEvent;
 }
 API int Reload(const char* src) {
     Guard lock;
-    return ready && renderer.shaders(src);
+    return ready && renderer.shaders(src,renderer.earth);
 }
 API void SubmitFrame(int id, const float* values) {
     Guard lock;
     memcpy(&frames[id&31],values,offsetof(Params,target));
+    earthFrames[id&31]=false;
     ids[id&31]=id;
+}
+API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {
+    Guard lock;
+    int slot=id&31;
+    memcpy(&frames[slot],values,offsetof(Params,target));
+    EarthRequest& request=requests[slot];
+    request.time=time;
+    request.seed=seed;
+    request.body=body;
+    memcpy(request.axes,axes,sizeof request.axes);
+    earthFrames[slot]=true;
+    ids[slot]=id;
 }
 API void Status(char* dst, int capacity) {
     Guard lock;

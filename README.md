@@ -22,6 +22,12 @@ With RSS and Environmental Visual Enhancements installed, ModuleManager applies 
 
 Use `dist/GameData` for either installation.
 
+### Optional seasonal weather for developers
+
+The normal release uses procedural weather. For a local RSS Earth preview, follow the [weather build guide](tools/weather/README.md#rss-renderer-preview) to generate the atlas and run `python build.py --earth-preview`. Use the separate `dist/earth-preview/GameData` folder. The preview enables `earthWeather = 1` in its own `PluginData/rss.cfg`. Set it to zero and restart to switch back. `weatherSeed` selects a repeatable sequence of systems. Game time drives the climate even with local wind set to zero. The climate replaces the global coverage setting.
+
+Look for `Earth weather available` and then `weather earth` in KSP.log. A short `weather earth-preview` period is expected during startup and time jumps. Startup compiles additional shaders. If the atlas or generator is missing, the game logs a warning and keeps procedural weather.
+
 ## Play
 
 1. Close KSP. Extract the contents of `asvc-win64.zip` beside `KSP_x64.exe`. The managed plugin should be at `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll`.
@@ -45,17 +51,26 @@ Edit `home.cfg` for Kerbin or `rss.cfg` for Earth under `GameData/AlSloppyVolume
 | shadows / haze | 0.38 / 0.85 | Ground shadow strength and lower-atmosphere haze from 0 to 1. |
 | sunShafts | 0.8 | Sunlight scattered through gaps below the cloud base, from 0 to 1. The RSS profile uses 0.45. |
 | planetShine | 0.65 | Diffuse sunlight reflected from the surface onto cloud bases, from 0 to 1. |
-| divisor / mapDivisor | 2 / 1 | Divide image width and height separately. Increase these to reduce GPU cost. |
+| divisor / mapDivisor | 1 / 1 | Divide image width and height separately. Increase these to reduce GPU cost. |
 | steps | 80 | Maximum primary steps per viewing ray. Long steps use multiple density samples. Nearby intervals get up to four samples at reduced resolution or eight at native resolution, with additional refinement on entering dense cloud. Try 56 on slower hardware or 120 for stills. |
 | flipY | 0 | Automatic orientation. If clouds appear below the horizon, try -1 for deferred or 1 for direct rendering. Use an ASCII minus sign in the file. |
 | diagnostics | 0 | 1 shows opacity, 2 shows depth, 3 shows shadows, 4 shows ray direction and 5 shows cloud density by longitude and altitude at the camera latitude. |
-| stage | 0 | Camera event. 0 after forward alpha, 1 before image effects, 2 after everything, 3 after skybox. |
+| restoreExhaust | 1 | Restore additive Waterfall emission over clouds in local flight. |
+| stage | 0 | Camera event. 0 after forward alpha, 1 before image effects, 2 after everything, 3 after skybox, 4 force after forward alpha. |
 
 ## Orbital rendering
 
 In flight the renderer crossfades from a 3D volume to two curved cloud layers. In the default profiles the transition runs from 40 to 70 km on Kerbin and 66 to 115.5 km on Earth. The map and Tracking Station always use the orbital path. The log reports `mode volume`, `mode transition` or `mode orbit`. Update the shader and native plugin together and restart KSP.
 
-In low orbit the lower bank and high ice layer have separate heights and parallax. The lower bank uses local noise and estimates relief from a sunward sample. The terrain shadow follows the sun. Individual towers and their full self-shadowing are approximated. As the camera moves from 0.085 to 0.31 body radii above sea level, this detail fades into filtered 2D weather textures. Large pixel footprints can switch earlier. By about 1,975 km on Earth or 186 km on Kerbin the cloud pass uses only the textures and current illumination, even at high zoom.
+In low orbit the lower bank and high ice layer have separate heights and parallax. The lower bank uses local noise and estimates relief from a sunward sample. The terrain shadow follows the sun. Individual towers and their full self-shadowing are approximated. The renderer keeps local detail while the projected globe diameter exceeds 82% of the frame height and fades to the regional map below 40%. A separate footprint filter suppresses subpixel lobes, particularly at the limb. Zooming in can therefore restore detail at the same altitude.
+
+At every resolution and divisor, procedural weather can trace one ray per 2×2 or 3×3 block of cloud pixels each frame and reconstruct the rest from the moving camera history. Fast camera changes and time jumps restore the full grid.
+
+RSS with Scatterer can overwrite clouds drawn before forward alpha. The default late composite preserves cloud visibility. For the active vessel, ASVC draws enabled Waterfall/Additive meshes into a temporary buffer against the camera depth. The final pass restores the fraction of emission lost behind clouds. Look for `plume` in the rendering log when the buffer is bound. This path skips forward MSAA cameras, distortion, smoke, and other transparent effects. Set `restoreExhaust = 0` to disable it.
+
+While flight is paused, a stationary local view at any divisor reuses its settled cloud and shadow image after twelve unchanged frames. The log reports `history paused`. Foreground depth and the final blend still update each frame. While flight is paused, ASVC also asks Unity to render every second frame if no other render interval is set. This affects the whole paused view including the menu and is restored on resume or disable. Add `reducePausedRendering = 0` to the profile to keep the usual menu refresh rate. ASVC leaves the game frame limit and VSync settings alone.
+
+The optional RSS Earth preview uses a GPU-generated atlas of low, middle and ice cloud patterns in orbit. Three curved shells give these layers independent parallax. The middle layer shades the low deck. At dawn and dusk, higher cloud tops stay lit longer and a sample toward the sun shades nearby slopes. In flight at any divisor, it spreads ray sampling over several frames when camera motion allows. The log reports the active spacing as `stride`. Setting `divisor = 1` reconstructs the native grid. This can be expensive at 4K. See [weather rendering](docs/weather.md#orbital-detail-and-flight-cost) for the sampling rules.
 
 ASVC generates its own weather maps on the GPU. Two overlapping hemispheres keep the poles clear of longitude stretching. Two snapshots a game minute apart share the moving weather coordinates of the flight shader. Each 3072×1536 snapshot takes twelve rendered frames to build in strips. A 768×384 preview keeps up with time warp and covers the initial load. Texture detail can change as the full map becomes ready. The cache uses about 50 MiB including mipmaps. Native resolution draws directly to the camera. Lower resolutions add a reconstruction pass, so increasing `mapDivisor` can cost more on a distant globe.
 
@@ -77,7 +92,7 @@ A regional humidity field controls how much of the sky fills with cloud. A secon
 
 Growing cumulus and tower walls have denser, more sharply defined edges. The transition to clear air widens in weak cells, along the base and in spreading anvil ice. Local variation follows the moving cloud field. Install the matching shader and noise volume together and restart KSP after updating.
 
-At reduced resolution, the renderer combines samples from successive frames. It tracks the distance to the visible cloud in the moving weather frame, then projects that point into the previous camera. A pixel that becomes visible behind a spacecraft starts fresh. The filter reduces grain inside opaque clouds while preserving sharp edges. The image settles over about ten frames. Full-resolution rendering, scaled space and diagnostics skip this pass.
+At all flight resolutions, the renderer combines samples from successive frames. It tracks the distance to the visible cloud in the moving weather frame, then projects that point into the previous camera. A pixel that becomes visible behind a spacecraft starts fresh. The filter reduces grain inside opaque clouds while preserving sharp edges. The image settles over about ten frames. Scaled space and diagnostics skip this pass.
 
 Low clouds mix two fixed size ranges. The broader one has about 2.4 times the wavelength of the smaller one. Humidity, stability and a slowly varying noise field control the mix. The aim is to vary the spacing and size of groups, inspired by [observations of organized trade-wind clouds](https://doi.org/10.1002/qj.3662).
 

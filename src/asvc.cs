@@ -23,10 +23,14 @@ namespace asvc
         internal delegate IntPtr SetupProc(IntPtr texture, byte[] noise, string shader);
         internal delegate int ReloadProc(string shader);
         internal delegate void SubmitProc(int id, float[] values);
+        internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
+        internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
         internal delegate void StatusProc(StringBuilder result, int length);
         internal static SetupProc Setup;
         internal static ReloadProc Reload;
         internal static SubmitProc Submit;
+        internal static SetupEarthProc SetupEarth;
+        internal static SubmitEarthProc SubmitEarth;
         internal static StatusProc Status;
 
         static T Bind<T>(IntPtr dll, string name) where T : class
@@ -41,6 +45,8 @@ namespace asvc
             Setup = Bind<SetupProc>(dll,"Setup");
             Reload = Bind<ReloadProc>(dll,"Reload");
             Submit = Bind<SubmitProc>(dll,"SubmitFrame");
+            SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
+            SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
             Status = Bind<StatusProc>(dll,"Status");
         }
 
@@ -57,10 +63,13 @@ namespace asvc
         public readonly float bottom, top, wind, cover, extinction, shadows, scale, divisor, steps, flip, diagnostics;
         public readonly int stage;
         public readonly float haze, mapDivisor, stormTop, shafts, shine;
+        public readonly bool earthWeather;
+        public readonly bool reducePausedRendering;
+        public readonly bool restoreExhaust;
+        public readonly ulong seed;
 
-        public Profile(string path)
+        public Profile(ConfigNode data)
         {
-            ConfigNode data = ConfigNode.Load(path).GetNode("ASVC");
             bottom = Read(data,"base",100,30000);
             top = Read(data,"top",bottom+200,50000);
             stormTop = data.HasValue("stormTop") ? Read(data,"stormTop",top,50000) : top;
@@ -77,7 +86,21 @@ namespace asvc
             shine = data.HasValue("planetShine") ? Read(data,"planetShine",0,1) : .65f;
             mapDivisor = Mathf.Round(Read(data,"mapDivisor",1,4));
             diagnostics = Read(data,"diagnostics",0,5);
-            stage = (int)Read(data,"stage",0,3);
+            stage = (int)Read(data,"stage",0,4);
+            foreach (string key in new[]{"divisor","mapDivisor","steps","flipY","diagnostics","stage",
+                "earthWeather","restoreExhaust","reducePausedRendering"}) {
+                if (!data.HasValue(key)) continue;
+                float value=Read(data,key,-1,192);
+                if (value!=Mathf.Round(value) || (key=="earthWeather" && (value<0 || value>1)) ||
+                    (key=="reducePausedRendering" && (value<0 || value>1)))
+                    throw new FormatException("Invalid "+key);
+            }
+            restoreExhaust = !data.HasValue("restoreExhaust") || Read(data,"restoreExhaust",0,1)==1;
+            earthWeather = data.HasValue("earthWeather") && Read(data,"earthWeather",0,1) == 1;
+            reducePausedRendering = !data.HasValue("reducePausedRendering") ||
+                Read(data,"reducePausedRendering",0,1) == 1;
+            seed = data.HasValue("weatherSeed") ?
+                ulong.Parse(data.GetValue("weatherSeed"),CultureInfo.InvariantCulture) : 73129UL;
         }
 
         static float Read(ConfigNode data, string key, float min, float max)
@@ -94,9 +117,14 @@ namespace asvc
     {
         const string Prefix = "[asvc] ";
         static readonly CameraEvent[] Stages = { CameraEvent.AfterForwardAlpha,
-            CameraEvent.BeforeImageEffects, CameraEvent.AfterEverything, CameraEvent.AfterSkybox };
+            CameraEvent.BeforeImageEffects, CameraEvent.AfterEverything, CameraEvent.AfterSkybox,
+            CameraEvent.AfterForwardAlpha };
         CameraEvent stage;
         readonly float[] frame = new float[36];
+        readonly float[] axes = new float[12];
+        bool earthReady;
+        string generatorPath;
+        DateTime generatorTime;
         readonly HashSet<int> seen = new HashSet<int>();
         string directory, shaderPath, configPath, status;
         DateTime shaderTime, configTime;
@@ -106,12 +134,19 @@ namespace asvc
         Camera attached;
         int sequence, lastFrame;
         bool active = true;
+        bool paused, ownsInterval;
         bool lastScaled;
         float nextPoll;
+        Vessel plumeVessel;
+        readonly List<MeshRenderer> meshes = new List<MeshRenderer>();
+        readonly List<MeshRenderer> plumes = new List<MeshRenderer>();
+        float nextPlumeSearch;
+        int Exhaust;
 
         void Start()
         {
             DontDestroyOnLoad(gameObject);
+            Exhaust = Shader.PropertyToID("_ASVCExhaust");
             try
             {
                 if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11 ||
@@ -130,11 +165,13 @@ namespace asvc
                 Debug.Log(Prefix + "Selected profile " + selected);
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
                 configTime = File.GetLastWriteTimeUtc(configPath);
-                profile = new Profile(configPath);
+                profile = new Profile(ConfigNode.Load(configPath).GetNode("ASVC"));
                 Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
-                render = Native.Setup(Texture2D.whiteTexture.GetNativeTexturePtr(), bytes, File.ReadAllText(shaderPath));
+                IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
+                if (selected == "Earth" && profile.earthWeather) SetupEarth(anchor,bytes);
+                if (!earthReady) render = Native.Setup(anchor,bytes,File.ReadAllText(shaderPath));
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
@@ -143,6 +180,53 @@ namespace asvc
             catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
         }
 
+        string EarthSource()
+        {
+            return "#define ASVC_EARTH 1\n" + File.ReadAllText(shaderPath) + "\n" + File.ReadAllText(generatorPath);
+        }
+
+        void SetupEarth(IntPtr anchor, byte[] noise)
+        {
+            try
+            {
+                generatorPath = Path.Combine(directory,"synoptic.hlsl");
+                generatorTime = File.GetLastWriteTimeUtc(generatorPath);
+                string path = Path.Combine(directory,"earth.bin");
+                if (new FileInfo(path).Length != 240*120*4*24)
+                    throw new InvalidDataException("Invalid Earth atlas size");
+                byte[] atlas = File.ReadAllBytes(path);
+                render = Native.SetupEarth(anchor,noise,EarthSource(),atlas,atlas.Length);
+                if (render == IntPtr.Zero)
+                    throw new InvalidOperationException(Native.Report());
+                earthReady = true;
+                Debug.Log(Prefix + "Earth weather available");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning(Prefix + "Using procedural weather. Earth provider unavailable. " + ex.Message);
+            }
+        }
+
+        void SetPausedRendering(bool value)
+        {
+            if (paused == value) return;
+            paused = value;
+            // Do not compete with another frame limiter or change VSync.
+            if (paused && OnDemandRendering.renderFrameInterval == 1)
+            {
+                OnDemandRendering.renderFrameInterval = 2;
+                ownsInterval = true;
+            }
+            else if (!paused && ownsInterval)
+            {
+                if (OnDemandRendering.renderFrameInterval == 2)
+                    OnDemandRendering.renderFrameInterval = 1;
+                ownsInterval = false;
+            }
+        }
+
+        void OnDisable() { SetPausedRendering(false); }
+
         void Update()
         {
             if ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.C))
@@ -150,6 +234,8 @@ namespace asvc
                 active = !active;
                 Debug.Log(Prefix + "Active " + active);
             }
+            SetPausedRendering(active && profile.reducePausedRendering &&
+                HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
             if (Time.realtimeSinceStartup < nextPoll) return;
             nextPoll = Time.realtimeSinceStartup + 1;
             try
@@ -158,14 +244,17 @@ namespace asvc
                 if (time != configTime)
                 {
                     configTime = time;
-                    profile = new Profile(configPath);
+                    profile = new Profile(ConfigNode.Load(configPath).GetNode("ASVC"));
                     Debug.Log(Prefix + "Updated home profile");
                 }
                 time = File.GetLastWriteTimeUtc(shaderPath);
-                if (time != shaderTime)
+                DateTime generator = earthReady ? File.GetLastWriteTimeUtc(generatorPath) : generatorTime;
+                if (time != shaderTime || generator != generatorTime)
                 {
                     shaderTime = time;
-                    if (Native.Reload(File.ReadAllText(shaderPath)) == 0) Debug.LogError(Prefix + Native.Report());
+                    generatorTime = generator;
+                    if (Native.Reload(earthReady ? EarthSource() : File.ReadAllText(shaderPath)) == 0)
+                        Debug.LogError(Prefix + Native.Report());
                     else Debug.Log(Prefix + "Updated shaders");
                 }
                 string current = Native.Report();
@@ -179,13 +268,70 @@ namespace asvc
             frame[i] = xyz.x; frame[i+1] = xyz.y; frame[i+2] = xyz.z; frame[i+3] = w;
         }
 
+        // KSP's relative surface vectors and world positions can differ by
+        // a rotation on RSS. Query the geographic coordinates of the three
+        // world-space frame directions, then transpose into shader rows.
+        void GeographicColumn(int i, CelestialBody body, Vector3 worldAxis)
+        {
+            Vector3d point = body.position + (Vector3d)worldAxis * body.Radius;
+            double lat = body.GetLatitude(point) * (Math.PI/180);
+            double lon = body.GetLongitude(point) * (Math.PI/180);
+            axes[i] = (float)(Math.Cos(lat)*Math.Cos(lon));
+            axes[i+4] = (float)Math.Sin(lat);
+            axes[i+8] = (float)(Math.Cos(lat)*Math.Sin(lon));
+        }
+
+        // Replay only additive emission against the same opaque depth.
+        // The normal Waterfall draws, distortion and material queues stay intact.
+        bool CaptureExhaust(Camera cam)
+        {
+            Vessel vessel = FlightGlobals.ActiveVessel;
+            if (vessel == null || !profile.restoreExhaust || profile.diagnostics != 0 ||
+                (cam.allowMSAA && QualitySettings.antiAliasing > 1 &&
+                 cam.actualRenderingPath != RenderingPath.DeferredShading)) return false;
+            if (vessel != plumeVessel || Time.realtimeSinceStartup >= nextPlumeSearch)
+            {
+                plumeVessel = vessel;
+                nextPlumeSearch = Time.realtimeSinceStartup+.5f;
+                plumes.Clear();
+                vessel.GetComponentsInChildren<MeshRenderer>(true,meshes);
+                foreach (MeshRenderer mesh in meshes)
+                {
+                    Material m = mesh.sharedMaterial;
+                    if (m != null && m.shader != null &&
+                        m.shader.name.StartsWith("Waterfall/Additive",StringComparison.Ordinal))
+                        plumes.Add(mesh);
+                }
+                meshes.Clear();
+            }
+            bool started = false;
+            foreach (MeshRenderer mesh in plumes)
+            {
+                if (mesh == null || !mesh.enabled || !mesh.gameObject.activeInHierarchy ||
+                    (cam.cullingMask & (1 << mesh.gameObject.layer)) == 0) continue;
+                Material m = mesh.sharedMaterial;
+                if (m == null || m.shader == null ||
+                    !m.shader.name.StartsWith("Waterfall/Additive",StringComparison.Ordinal)) continue;
+                if (!started)
+                {
+                    buffer.GetTemporaryRT(Exhaust,-1,-1,0,FilterMode.Point,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear);
+                    buffer.SetRenderTarget(new RenderTargetIdentifier(Exhaust),BuiltinRenderTextureType.CameraTarget);
+                    buffer.ClearRenderTarget(false,true,Color.clear);
+                    started = true;
+                }
+                buffer.DrawRenderer(mesh,m,0,0);
+            }
+            if (started) buffer.IssuePluginEvent(render,-sequence);
+            return started;
+        }
+
         void Prepare(Camera cam)
         {
             // Keep the buffer through all post-render events, including image effects.
             if (cam == attached) Detach(cam);
             GameScenes scene = HighLogic.LoadedScene;
-            if (!active || cam.cameraType != CameraType.Game || cam.orthographic ||
-                (scene != GameScenes.FLIGHT && scene != GameScenes.SPACECENTER && scene != GameScenes.TRACKSTATION)
+            if (!active || cam.cameraType != CameraType.Game || cam.orthographic) return;
+            if ((scene != GameScenes.FLIGHT && scene != GameScenes.SPACECENTER && scene != GameScenes.TRACKSTATION)
                 || Planetarium.fetch == null) return;
             bool scaled = scene == GameScenes.TRACKSTATION || (scene == GameScenes.FLIGHT && MapView.MapIsEnabled);
             bool first = seen.Add(cam.GetInstanceID());
@@ -218,31 +364,66 @@ namespace asvc
             Put(8, (basis * t.up) * (tan * flip), cam.farClipPlane * units);
             Put(12, basis * t.forward, scaled ? 1 : 0);
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
+            bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
+            SetWeather(time,scaled,hold);
+            if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
+                + " units " + units + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
+                    (Vector3)(star.position-body.position).normalized));
+            bool newView = first || sequence == 0 || scaled != lastScaled;
+            lastScaled = scaled;
+            // A gap in event IDs discards history after a scene change, a
+            // disabled effect, or a camera that did not render last frame.
+            int gap = Time.frameCount - lastFrame;
+            if (first || (gap != 1 && !(hold && gap == OnDemandRendering.renderFrameInterval))) ++sequence;
+            lastFrame = Time.frameCount;
+            ++sequence;
+            if (earthReady && profile.earthWeather && body.Radius > 6300000 && body.Radius < 6450000 &&
+                (body.bodyName == "Earth" || body.bodyName == "Kerbin"))
+            {
+                Quaternion world = Quaternion.Inverse(basis);
+                GeographicColumn(0,body,world * Vector3.right);
+                GeographicColumn(1,body,world * Vector3.up);
+                GeographicColumn(2,body,world * Vector3.forward);
+                if (newView)
+                {
+                    Vector3 n = new Vector3(frame[0],frame[1],frame[2]).normalized;
+                    double x = n.x*axes[0]+n.y*axes[1]+n.z*axes[2];
+                    double y = n.x*axes[4]+n.y*axes[5]+n.z*axes[6];
+                    double z = n.x*axes[8]+n.y*axes[9]+n.z*axes[10];
+                    Debug.Log(Prefix + "Earth weather latitude " + Math.Atan2(y,Math.Sqrt(x*x+z*z))*180/Math.PI
+                        + " longitude " + Math.Atan2(z,x)*180/Math.PI
+                        + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
+                }
+                Native.SubmitEarth(sequence,frame,time,profile.seed,body.GetInstanceID(),axes);
+            }
+            else Native.Submit(sequence,frame);
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled);
+        }
+
+        void SetWeather(double time,bool scaled,bool hold)
+        {
             frame[20] = profile.bottom; frame[21] = profile.top;
             frame[22] = profile.cover; frame[23] = profile.extinction;
             frame[24] = profile.scale; frame[25] = profile.steps;
-            // Periodic evolution follows game time independently of planet radius.
             frame[26] = profile.wind == 0 ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
             frame[27] = profile.diagnostics;
-            frame[28] = scaled ? profile.mapDivisor : profile.divisor;
+            // A negative divisor requests paused image reuse.
+            frame[28] = scaled ? profile.mapDivisor : hold ? -profile.divisor : profile.divisor;
             frame[29] = QualitySettings.activeColorSpace == ColorSpace.Linear ? 1 : 0;
             frame[30] = profile.haze;
             frame[31] = profile.stormTop;
             frame[32] = profile.shafts;
             frame[33] = profile.shine;
-            if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
-                + " units " + units + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
-                    (Vector3)(star.position-body.position).normalized));
-            lastScaled = scaled;
-            // A gap in event IDs discards history after a scene change, a
-            // disabled effect, or a camera that did not render last frame.
-            if (Time.frameCount != lastFrame + 1 || first) ++sequence;
-            lastFrame = Time.frameCount;
-            Native.Submit(++sequence, frame);
+        }
+
+        void Attach(Camera cam,bool flight)
+        {
             if (attached != null) Detach(attached);
             buffer.Clear();
+            bool exhaust = flight && CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
+            if (exhaust) buffer.ReleaseTemporaryRT(Exhaust);
             stage = Stages[profile.stage];
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
