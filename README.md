@@ -1,8 +1,8 @@
 # Al-Sloppy Volumetric Clouds (asvc)
 
-An open-source project that adds volumetric clouds and other visual-only features for Kerbal Space Program (KSP). Supports both stock and RO/RP-1 suite with no EVE, Scatterer, Kopernicus or RSS dependency.
-
 <img src="./preview.gif" alt="preview-gif" width="1024">
+
+An open-source project that adds volumetric clouds and other visual-only features for Kerbal Space Program (KSP). Supports both stock and RO/RP-1 suite with no EVE, Scatterer, Kopernicus or RSS dependency.
 
 ## Key features
 
