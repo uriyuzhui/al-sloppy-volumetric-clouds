@@ -38,7 +38,7 @@ To uninstall, close KSP and remove just `GameData/AlSloppyVolumetricClouds`. The
 
 ## Tune the sky
 
-Edit `home.cfg` for Kerbin or `rss.cfg` for Earth under `GameData/AlSloppyVolumetricClouds/PluginData`. The game checks this file and the HLSL once per second. An invalid edit leaves the previous settings or shader in place. Consult the lines beginning with `[asvc]` in the game log. Save again after fixing the file. Restart for any binary or noise volume change.
+Edit `home.cfg` for Kerbin or `rss.cfg` for Earth under `GameData/AlSloppyVolumetricClouds/PluginData`. Open the cloud icon on the stock toolbar. **Alt+C** toggles clouds and is the only shortcut. **Reload config** saves starred panel edits and reads the current file. Use **Discard edits** first to keep only external edits. Config changes wait for Reload or the next launch. Shader files are still checked once per second. An invalid edit leaves the previous settings or shader in place. Consult the lines beginning with `[asvc]` in the game log. Save again after fixing the file. Restart for any binary or noise volume change.
 
 | Parameter | Default | Effect |
 | --- | --- | --- |

@@ -6,6 +6,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
+using KSP.UI.Screens;
+using System.Text.RegularExpressions;
 
 [assembly: System.Reflection.AssemblyTitle("Al Sloppy Volumetric Clouds")]
 [assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
@@ -113,6 +115,63 @@ namespace asvc
         }
     }
 
+    // Pixel-aligned lettering below a supersampled weather symbol.
+    internal static class ToolbarBadge
+    {
+        static readonly string[] Word = {
+            ".##### ##.... .####. #####.",
+            "###### ##.... ###### ######",
+            "##.... ##.... ##..## ##..##",
+            "#####. ##.... ##..## ######",
+            ".##### ##.... ##..## #####.",
+            "....## ##.... ##..## ##....",
+            "###### ###### ###### ##....",
+            "#####. ###### .####. ##...."
+        };
+
+        static bool Disc(double x,double y,double radius)
+        {
+            return x*x+y*y<=radius*radius;
+        }
+
+        static bool Cloud(double x,double y)
+        {
+            return Disc(x-10,y-16,5.5) || Disc(x-17,y-12,9) ||
+                   Disc(x-26,y-15,6.5) || (x>=10 && x<=26 && y>=14 && y<=21.5);
+        }
+
+        static int Ink(double x,double y)
+        {
+            if (y>=24) {
+                int u=(int)x-3, v=(int)y-26;
+                if (u>=0 && u<31 && u%8<6 && v>=0 && v<8 && Word[v][u/8*7+u%8]=='#')
+                    return 0xffffff;
+                return 0x0a1a32;
+            }
+            if (Cloud(x,y)) return y>17 && !Cloud(x+1,y+2.5) ? 0xb8e4fa : 0xffffff;
+            if (Cloud(x,y-1)) return 0x143454;
+            if (Disc(x-27,y-9,6)) return 0xffc244;
+            if (y>=23) return 0x368eb2;
+            return 0x125084+(int)y*0x000303;
+        }
+
+        internal static byte[] Pixels()
+        {
+            var rgba=new byte[38*38*4];
+            for (int y=0;y<38;y++) for (int x=0;x<38;x++) {
+                int r=0,g=0,b=0;
+                for (int j=0;j<4;j++) for (int i=0;i<4;i++) {
+                    int c=Ink(x+(i+.5)/4,y+(j+.5)/4);
+                    r+=c>>16; g+=(c>>8)&255; b+=c&255;
+                }
+                int k=((37-y)*38+x)*4;
+                rgba[k]=(byte)(r/16); rgba[k+1]=(byte)(g/16);
+                rgba[k+2]=(byte)(b/16); rgba[k+3]=255;
+            }
+            return rgba;
+        }
+    }
+
     [KSPAddon(KSPAddon.Startup.MainMenu, true)]
     public sealed class Sky : MonoBehaviour
     {
@@ -128,7 +187,7 @@ namespace asvc
         DateTime generatorTime;
         readonly HashSet<int> seen = new HashSet<int>();
         string directory, shaderPath, configPath, status;
-        DateTime shaderTime, configTime;
+        DateTime shaderTime;
         Profile profile;
         IntPtr render;
         CommandBuffer buffer;
@@ -171,8 +230,7 @@ namespace asvc
                 Debug.Log(Prefix + "Selected profile " + selected);
                 rss = selected == "Earth";
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
-                configTime = File.GetLastWriteTimeUtc(configPath);
-                profile = new Profile(ConfigNode.Load(configPath).GetNode("ASVC"));
+                LoadPanel();
                 Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
@@ -243,18 +301,12 @@ namespace asvc
             }
             SetPausedRendering(active && profile.reducePausedRendering &&
                 HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
+            EnsureToolbar();
             if (Time.realtimeSinceStartup < nextPoll) return;
             nextPoll = Time.realtimeSinceStartup + 1;
             try
             {
-                DateTime time = File.GetLastWriteTimeUtc(configPath);
-                if (time != configTime)
-                {
-                    configTime = time;
-                    profile = new Profile(ConfigNode.Load(configPath).GetNode("ASVC"));
-                    Debug.Log(Prefix + "Updated home profile");
-                }
-                time = File.GetLastWriteTimeUtc(shaderPath);
+                DateTime time = File.GetLastWriteTimeUtc(shaderPath);
                 DateTime generator = earthReady ? File.GetLastWriteTimeUtc(generatorPath) : generatorTime;
                 if (time != shaderTime || generator != generatorTime)
                 {
@@ -268,6 +320,116 @@ namespace asvc
                 if (status != current) { status = current; Debug.Log(Prefix + current); }
             }
             catch (Exception ex) { Debug.LogError(Prefix + ex); }
+        }
+
+        ApplicationLauncherButton button;
+        Texture2D icon;
+        bool show;
+        Rect panel = new Rect(120,95,390,490);
+        Vector2 scroll;
+        string notice = "";
+        readonly string[] keys = {
+            "divisor","mapDivisor","steps","base","top","stormTop","wind","coverage",
+            "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
+            "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
+            "earthWeather","weatherSeed"
+        };
+        string[] values, original;
+
+        void LoadPanel()
+        {
+            ConfigNode node = ConfigNode.Load(configPath).GetNode("ASVC");
+            Profile next = new Profile(node);
+            var fields = new string[keys.Length];
+            for (int i=0;i<keys.Length;i++)
+            {
+                string k=keys[i];
+                fields[i]=node.GetValue(k) ?? (k=="weatherSeed" ? "73129" :
+                    k=="earthWeather" ? "0" : k=="stormTop" ? node.GetValue("top") :
+                    k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
+            }
+            original=fields;
+            values=(string[])fields.Clone();
+            profile=next;
+        }
+
+        void ReloadPanel()
+        {
+            try
+            {
+                // Merge only edited keys into the latest disk copy, retaining comments.
+                string disk=File.ReadAllText(configPath), text=disk;
+                ConfigNode node=ConfigNode.Load(configPath).GetNode("ASVC");
+                for (int i=0;i<keys.Length;i++)
+                {
+                    if (values[i]==original[i]) continue;
+                    string key=keys[i], value=values[i].Trim();
+                    if (!Regex.IsMatch(value,@"^[0-9.eE+\-]+$")) throw new FormatException("Invalid "+key);
+                    string pattern=@"(?m)^([ \t]*"+key+@"[ \t]*=[ \t]*)[^\s/]+";
+                    if (node.HasValue(key)) {
+                        var match=new Regex(pattern);
+                        if (!match.IsMatch(text)) throw new FormatException("Check "+key+" in file");
+                        text=match.Replace(text,"${1}"+value,1);
+                    } else text=text.Insert(text.LastIndexOf('}'),"    "+key+" = "+value+Environment.NewLine);
+                    node.SetValue(key,value,true);
+                }
+                new Profile(node);
+                if (text!=disk) {
+                    string temp=configPath+".tmp";
+                    File.WriteAllText(temp,text);
+                    File.Replace(temp,configPath,null);
+                }
+                LoadPanel();
+                notice=profile.earthWeather && !earthReady ? "Restart with Earth preview to enable weather." : "Profile reloaded.";
+                Debug.Log(Prefix+notice);
+            }
+            catch (Exception e) { notice="Reload failed. "+e.Message; }
+        }
+
+        void EnsureToolbar()
+        {
+            if (button!=null || !ApplicationLauncher.Ready || ApplicationLauncher.Instance==null) return;
+            if (icon==null) {
+                icon=new Texture2D(38,38,TextureFormat.RGBA32,false);
+                icon.filterMode=FilterMode.Point;
+                icon.LoadRawTextureData(ToolbarBadge.Pixels());
+                icon.Apply();
+            }
+            button=ApplicationLauncher.Instance.AddModApplication(
+                delegate { show=true; },delegate { show=false; },null,null,null,null,
+                ApplicationLauncher.AppScenes.FLIGHT | ApplicationLauncher.AppScenes.MAPVIEW |
+                ApplicationLauncher.AppScenes.SPACECENTER | ApplicationLauncher.AppScenes.TRACKSTATION,icon);
+        }
+
+        void OnGUI()
+        {
+            if (!show || button==null || values==null) return;
+            panel.height=Mathf.Min(530,Screen.height-20);
+            panel.x=Mathf.Clamp(panel.x,0,Mathf.Max(0,Screen.width-panel.width));
+            panel.y=Mathf.Clamp(panel.y,0,Mathf.Max(0,Screen.height-panel.height));
+            panel=GUILayout.Window(GetInstanceID(),panel,DrawPanel,"ASVC   /   "+Path.GetFileName(configPath));
+        }
+
+        void DrawPanel(int id)
+        {
+            GUILayout.Label("Alt+C   Toggle clouds");
+            active=GUILayout.Toggle(active,"Clouds enabled");
+            GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
+            scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(panel.height-210));
+            for (int i=0;i<keys.Length-(rss?0:2);i++) {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
+                values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndScrollView();
+            GUILayout.Label(notice=="" ? "Reload saves starred edits and reads the file." : notice);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Discard edits")) { values=(string[])original.Clone(); notice=""; }
+            if (GUILayout.Button("Reload config")) ReloadPanel();
+            if (GUILayout.Button("Close")) { show=false; button.SetFalse(false); }
+            GUILayout.EndHorizontal();
+            GUI.DragWindow(new Rect(0,0,panel.width,24));
         }
 
         void Put(int i, Vector3 xyz, float w)
@@ -502,6 +664,9 @@ namespace asvc
 
         void OnDestroy()
         {
+            if (button!=null && ApplicationLauncher.Instance!=null)
+                ApplicationLauncher.Instance.RemoveModApplication(button);
+            if (icon!=null) Destroy(icon);
             Camera.onPreCull -= Prepare;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
