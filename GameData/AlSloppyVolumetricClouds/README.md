@@ -9,7 +9,7 @@ An open-source project that adds volumetric clouds and other visual-only feature
 - Volumetric rendering in flight, with cloud shadows, sun shafts, and illumination from the planet below.
 - Procedural cloud generation calibrated on [ERA5 climate dataset](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview).
 - A separate orbital rendering mode for distant views and the main menu.
-- Independent flight and map resolution settings. Both default to full resolution. A divisor of `2` halves the width and height of the cloud pass.
+- Independent flight and map resolution settings. Flight defaults to half width and height (divisor `2`, 32 steps). Map view stays at full resolution.
 - In-game settings via the **SLOP** toolbar button. **Reload config** saves and applies edits. **Alt+C** toggles clouds.
 
 ## Installation
