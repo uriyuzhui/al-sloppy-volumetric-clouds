@@ -62,12 +62,16 @@ static bool seaDepth(ID3D11Device* device, ID3D11DeviceContext* ctx,
     return true;
 }
 
-enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge };
+enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb };
 
 static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene) {
     const bool sequence=scene!=Sequence::none;
-    const bool edge=scene==Sequence::edge;
-    const bool limb=sequence && scene!=Sequence::sky && !edge;
+    const bool transition=scene==Sequence::transition;
+    const bool climb=scene==Sequence::climb;
+    const bool zoom=scene==Sequence::zoom;
+    const bool edge=scene==Sequence::edge || zoom;
+    const bool shadow=scene==Sequence::shadow;
+    const bool limb=sequence && scene!=Sequence::sky && !edge && !shadow && !climb;
     const bool wind=scene==Sequence::wind;
     const bool closeView=scene==Sequence::nearBank;
     const bool grazing=scene==Sequence::grazing;
@@ -119,10 +123,16 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
         if (closeView) view={"near",32,48,24,800,3100,.12f,-.016f};
         if (grazing)   view={"grazing",0,24,12,388,3650,-.07f,.005f};
         if (edge)      view={"edge",22,24,8,320,1900,.075f,0};
-        const int steps[]={48,32,96};
+        if (zoom)      view={"zoom",22,23,10,790,1900,.075f,0};
+        // No wind or camera motion. Across a whole 4x4 refresh cycle
+        // the same rays should keep the same shadow on the water.
+        if (shadow)    view={"shadow",32,48,1,540,900,-.12f,0};
+        if (transition) view={"transition",24,54,4,80,81000,-.474f,.0008f};
+        if (climb)      view={"climb",22,23,12,644,7400,-.08f,0};
+        const int steps[]={32,48,96};
         for(int budget:steps) {
             if (closeView && budget!=32) continue;
-            if ((wind || grazing || edge) && budget==96) continue;
+            if ((wind || grazing || edge || transition || climb) && budget==96) continue;
             char name[80];
             snprintf(name,sizeof name,".build/%s%d.rgba",view.prefix,budget);
             FILE* file=fopen(name,"wb");
@@ -138,15 +148,36 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
                 const float sky[]={.16f,.31f,.45f,1};
                 const float daylight[]={.33f,.47f,.56f,1};
                 const float blueSky[]={.145f,.35f,.66f,1};
+                if (transition || climb) {
+                    p.layer[2]=.49f;
+                    p.sun[1]=.47f; p.sun[2]=sqrtf(.64f-.47f*.47f);
+                    if (climb) {
+                        int tick=k-view.warmup;
+                        float travel=1500.f*(tick<0 ? 0 : tick<=12 ? tick : 24-tick);
+                        for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*travel;
+                    }
+                }
+                if (shadow) {
+                    p.layer[2]=.49f;
+                    p.sun[1]=.38f; p.sun[2]=sqrtf(.64f-.38f*.38f); p.sun[3]=.5f;
+                    p.effects[0]=0;
+                }
                 if (edge) {
                     // A 1 m density scan at this height first detects the
                     // bank at x=452 m, 10 m to the left of the camera.
                     p.camera[0]=462; p.camera[2]=-443;
                     p.layer[2]=.56f;
-                    float yaw=-.5f+.003f*motion, ct=cosf(yaw), st=sinf(yaw);
+                    float yaw=-.5f+(zoom ? 0 : .003f*motion), ct=cosf(yaw), st=sinf(yaw);
                     p.right[0]=.96f*ct; p.right[2]=-.96f*st;
                     p.up[0]=-.54f*st*s; p.up[2]=-.54f*ct*s;
                     p.forward[0]=st*c; p.forward[2]=ct*c;
+                    if (zoom) {
+                        // Pull back from the bank, then return to exactly
+                        // the same position without changing the weather.
+                        int tick=k-view.warmup;
+                        float distance=35.f*(tick<0 ? 0 : tick<=10 ? tick : 20-tick);
+                        for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*distance;
+                    }
                 }
                 if (closeView || edge) {
                     p.sun[1]=.65f;
@@ -532,6 +563,10 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--near")) scene=Sequence::nearBank;
     if (!strcmp(mode,"--grazing")) scene=Sequence::grazing;
     if (!strcmp(mode,"--edge")) scene=Sequence::edge;
+    if (!strcmp(mode,"--shadow")) scene=Sequence::shadow;
+    if (!strcmp(mode,"--zoom")) scene=Sequence::zoom;
+    if (!strcmp(mode,"--transition")) scene=Sequence::transition;
+    if (!strcmp(mode,"--climb")) scene=Sequence::climb;
     bool sweep=argc==2 && !strcmp(argv[1],"--sweep");
     bool ok=run(argc==2 && !strcmp(argv[1],"--detail"), argc==2 && !strcmp(argv[1],"--uhd"),
                 scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark"),sweep,scene);

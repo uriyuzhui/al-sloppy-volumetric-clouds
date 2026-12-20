@@ -11,6 +11,60 @@ def edge(frame):
     return np.percentile(np.hypot(*np.gradient(gaussian_filter(frame, 1))), 99)
 
 
+def inspect_transition(path):
+    frames = np.memmap(path, np.uint8, 'r', shape=(38, 640, 1280, 4))
+    # Include the ice veil above the sea tangent, not just opaque banks.
+    band = frames[:30, 180:225, :, 0].astype('f')
+    flashes = np.count_nonzero(np.abs(np.diff(band, axis=0)) > 8) / 29
+    print(path, 'transition flashes/frame and contrast', round(flashes, 1), round(band.std(), 1))
+    assert band.std() > 25, 'Lost distant clouds in the orbital blend'
+    assert flashes < 100, 'Flickering cloud fringe above the limb'
+
+
+def inspect_climb(path):
+    frames = np.memmap(path, np.uint8, 'r', shape=(25, 640, 1280, 4))
+    red = frames[:, :, :, 0].astype('f')
+    # Every move exceeds the history cut. Compare the worst moving
+    # frame, since a good settled view can conceal an undersampled bank.
+    grain = np.diff(red[1:], n=2, axis=2).std(axis=(1, 2)).max()
+    contrast = red[1:].std(axis=(1, 2)).min()
+    print(path, 'peak zoom grain and minimum contrast', round(grain, 2), round(contrast, 1))
+    assert np.percentile(np.abs(red[12] - red[0]), 95) > 100, 'Camera did not cross the bank'
+    assert contrast > 50, 'Lost structure during long zoom'
+    assert grain < 2.5, 'Speckling during long zoom'
+
+
+def inspect_zoom(path):
+    frames = np.memmap(path, np.uint8, 'r', shape=(21, 640, 1280, 4))
+    red = frames[:, :, :, 0].astype('f')
+    # The first and last views coincide. Make sure the bank actually
+    # moved during the intervening frames before comparing the return.
+    travel = np.percentile(np.abs(red[10] - red[0]), 95)
+    error = np.percentile(np.abs(red[-1] - red[0]), 99)
+    # The old phase gradient produced a periodic comb near 18 screen
+    # pixels at stride 3. Compare its power with adjoining frequencies.
+    power = np.abs(np.fft.rfft(np.diff(red, n=2, axis=2), axis=2))**2
+    spectrum = power.mean(axis=(0, 1))
+    side = .5*(spectrum[58:64].mean() + spectrum[80:86].mean())
+    ratio = spectrum[67:75].mean() / max(side, 1e-6)
+    print(path, 'zoom travel, p99 return error and stripe power', travel, error, round(ratio, 2))
+    assert travel > 20, 'Zoom failed to move the bank'
+    assert error < 9, 'Stale cloud shape after zoom'
+    assert ratio < 1.25, 'Periodic stripes during zoom'
+
+
+def inspect_shadow(path):
+    frames = np.memmap(path, np.uint8, 'r', shape=(18, 640, 1280, 4))
+    # The central water strip is below the horizon and contains both
+    # lit water and deep shadows. No cloud hits to supply history here.
+    water = frames[:, 80:280, 80:1180, 2].astype('f')
+    jump = np.percentile(np.abs(np.diff(water, axis=0)), 99.9)
+    contrast = np.ptp(np.percentile(water[0], [5, 95]))
+    print(path, 'shadow contrast and p99.9 frame change', contrast, jump)
+    assert contrast > 35, 'Missing cloud shadows'
+    assert jump <= 1, 'Shadow changes with sparse update phase'
+
+
 def inspect_edge(path):
     # Profile the same bright crown as the camera turns. Smooth only
     # for measurement so isolated highlights cannot count as an edge.
@@ -134,13 +188,22 @@ def inspect(path):
 
 if __name__ == '__main__':
     for capture in sys.argv[1:] or ['.build']:
-        modes = ('sequence', 'limb', 'wind', 'near', 'grazing', 'edge')
+        modes = ('sequence', 'limb', 'wind', 'near', 'grazing', 'edge', 'shadow', 'zoom',
+                 'transition', 'climb')
         files = sorted(p for stem in modes for p in Path(capture).glob(stem + '*.rgba'))
         if not files:
             flags = ' or '.join('--' + mode for mode in modes)
             raise SystemExit(f'No sequence captures in {capture}. Run render.exe {flags} first.')
         for path in files:
-            if path.stem.startswith("edge"):
+            if path.stem.startswith("transition"):
+                inspect_transition(path)
+            elif path.stem.startswith("climb"):
+                inspect_climb(path)
+            elif path.stem.startswith("zoom"):
+                inspect_zoom(path)
+            elif path.stem.startswith("shadow"):
+                inspect_shadow(path)
+            elif path.stem.startswith("edge"):
                 inspect_edge(path)
             elif path.stem.startswith("grazing"):
                 inspect_grazing(path)

@@ -1288,11 +1288,23 @@ Result Volume(Raster r) {
     uint index = (pixel.x&1u) + 2*(pixel.y&1u);
     uint stratum = (index ^ (mix>>30));
     float jitter = (stratum+(bits >> 8)/16777216.0)*.25;
-    float phase = frac(52.982*frac(dot(position,float2(.06711,.005837))));
-    // Advance both quadrature offsets independently. Keep the camera ray
-    // fixed so silhouettes in Unity's depth buffer never jitter.
+    // The interleaved gradient repeats nearly every nine columns,
+    // aliasing into stripes when the march visits every third pixel.
+    // Use a separate avalanche for the within-interval position.
+    uint phaseBits = (bits ^ (bits >> 16))*0x9e3779b9u;
+    float phase = (phaseBits >> 8)/16777216.0;
+    // Descending from above the bank, concentrate samples toward
+    // the low deck. Keep the common horizon grid near the sea tangent.
+    float slope = dot(d,normalize(p));
+    float descent = smoothstep(layer.y*.72,layer.y,height)
+                  * (1-smoothstep(-.115,-.042,slope))
+                  * (1-smoothstep(ceiling(),2*ceiling(),height));
+    // Vary the quadrature offsets independently, keeping the camera ray
+    // fixed. Reduce displacement where the lower deck is thin.
     jitter = frac(jitter + temporal.y*.75487767);
     phase = frac(phase + temporal.y*.56984029);
+    jitter = lerp(jitter,.5,descent*.91);
+    phase = lerp(phase,.5,descent*.58);
     float span = end-start;
     float budget = lerp(style.y,max(12,style.y*.38),max(lod,orbit.x));
     float stepCount = min(budget,max(1,span/(style.x*lerp(42,156,lod))));
@@ -1317,6 +1329,11 @@ Result Volume(Raster r) {
     // Blend into cubic spacing over the first 120 scaled km, then
     // stretch only the last intervals to cover the rest of the shell.
     float grid = smoothstep(16000,48000,span/style.x)*(1-smoothstep(15000,32000,height/style.x));
+    // Above the deck, the lower cloud layer is at the far end of a
+    // descending ray. Avoid spending its budget on empty air near the eye.
+    grid *= 1-descent;
+    anchor *= 1-descent;
+    bias *= 1-descent;
     float horizon = sqrt(ceiling()*(2*eye.w+ceiling()));
     float radius = min(horizon,120000*style.x);
     float extent = lerp(span,radius,grid);
@@ -1331,7 +1348,7 @@ Result Volume(Raster r) {
     // warp fraction moves adjacent probes kilometres apart at the limb.
     warp *= lerp(1,.013,grid);
     float stable = inside*smoothstep(700,1700,span/style.x)*smoothstep(12,24,stepCount);
-    float slope = dot(d,normalize(p));
+    stable *= 1-descent;
     float t = start;
     float mu = dot(d,sun.xyz);
     float transmission = 1;
@@ -1346,10 +1363,12 @@ Result Volume(Raster r) {
     float3 radiance = 0;
     [loop] for(int i=0;i<(int)style.y && t<end;i++) {
         float u = rayFraction(i+1,stepCount,shift,bias,close,warp,anchor,nearRate);
+        u += .46*descent*u*(1-u);
         float next = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
         float stride = max(next-t,0);
         if ((i&3)==0) {
             float boundary = rayFraction(i+4,stepCount,shift,bias,close,warp,anchor,nearRate);
+            boundary += .46*descent*boundary*(1-boundary);
             ta = tb;
             wa = wb;
             tb = start + nearBoundary(i+4,extent*boundary + tail*pow(boundary,8),stable);
@@ -1368,6 +1387,9 @@ Result Volume(Raster r) {
         samples = max(samples,min(5,(int)ceil(grid*stride/(style.x*1050))));
         if (inside>0 && t<850*style.x)
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
+        // At low budgets a single probe can stand in for a kilometre
+        // of cloud. Split those intervals before deciding they are empty.
+        samples = max(samples,min(5,(int)ceil(descent*stride/(155*style.x))));
         float ds = stride/samples;
         float travel = 0, opacity = 0;
         [loop] for (int j=0;j<samples;j++) {
@@ -1487,6 +1509,24 @@ float4 sampleHistory(float2 uv,float2 size) {
     return max(0,sum/(m.x+m.y-m.x*m.y));
 }
 
+// The ground and the cloud above it have different parallax. Keep the
+// last measured shadow between sparse updates, even under clear sky.
+float previousShadow(float2 uv, float2 size, float depthZ, float fallback) {
+    float3 d = rayAt(uv);
+    float t = surfaceDistance(eye.xyz,d,depthZ);
+    if (t>=1e8) return 0;
+    float3 v = (eye.xyz-oldEye.xyz)+d*t;
+    float forward = dot(v,oldLook.xyz);
+    if (forward<=0) return fallback;
+    float2 ndc = float2(dot(v,oldDx.xyz)/dot(oldDx.xyz,oldDx.xyz),
+                        dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward;
+    if (any(abs(ndc)>1-1/size)) return fallback;
+    float2 old = ranges.SampleLevel(wrapLinear,ndc*float2(.5,-.5)+.5,0).xy;
+    // A missing depth sample still receives shadows on the planet sphere.
+    float expected = depthZ>=1e8 ? depthZ : forward;
+    return abs(old.x-expected)<.08*expected ? old.y : fallback;
+}
+
 Result Accumulate(Raster r) {
     int2 pixel = int2(r.pos.xy);
     float2 size = ceil(target.xy/options.x);
@@ -1565,12 +1605,27 @@ Result Accumulate(Raster r) {
             guide.y = guides.x/total;
             guide.z = rangeWeight>.0001 ? guides.y/rangeWeight : 0;
         }
+        if (sun.w>0 && orbit.x==0)
+            guide.y = previousShadow(r.uv,size,guide.x,guide.y);
         o.guide = guide;
     }
     o.light = current;
-    // An isolated miss is still an observation. For a sparse sky ray with
-    // no nearby cloud, use the previous range as a reprojection estimate.
-    bool sparse = orbit.z>=3;
+    // In the flight/orbit blend, the ice veil and filtered distant
+    // deck can be visible even where the volume has no density hit.
+    // Reproject them at the near shell, including clear observations
+    // just outside its tangent. Otherwise the rotating 2x2 grid is visible.
+    bool sparse = orbit.z>=3 || (orbit.z==2 && orbit.x>0);
+    if (orbit.x>0 && guide.z<=0 && guide.x>30000) {
+        float3 ray = rayAt(r.uv);
+        float nearShell = crossings(eye.xyz,ray,eye.w+iceHeight()).x;
+        float t = min(nearShell,-dot(eye.xyz,ray));
+        if (t>0 && t*dot(ray,look.xyz)<guide.x) {
+            guide.z=t;
+            o.guide.z=t;
+        }
+    }
+    // For a sparse sky ray with no nearby cloud, fall back to the
+    // previous range as a reprojection estimate.
     if (guide.z<=0) {
         if (sparse && (nearest>=1e10 || nearest*dot(rayAt(r.uv),look.xyz)>guide.x)) {
             float last = ranges.Load(int3(pixel,0)).z;
@@ -1605,6 +1660,12 @@ Result Accumulate(Raster r) {
     float mismatch = abs(old.z-length(v))/max(100,min(old.z,guide.z));
     float parallax = length(shift)*size.y/max(100,guide.z*length(dy.xyz));
     float confidence = 1-smoothstep(.12,.75,mismatch*saturate(parallax*.5));
+    // A single optical centroid cannot follow both the front and back
+    // of a translucent bank during a dolly. As their projections split,
+    // prefer this frame's observations. A pure rotation needs no penalty.
+    float separation = parallax * saturate(1-current.a*.75);
+    float refresh = smoothstep(1.5,12,separation);
+    confidence *= 1-.86*refresh;
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
     float motion = length((uv-r.uv)*size);
     [branch] if (sparse && motion>.005 && motion<3 && (old.z<.8*old.x || distant)) {
@@ -1627,7 +1688,7 @@ Result Accumulate(Raster r) {
         // Avoid integrating the spatial estimate as a fresh ray.
         weight = confidence;
         o.guide.w = old.w*confidence;
-        o.guide.y = sameSurface ? lerp(guide.y,old.y,confidence) : guide.y;
+        if (orbit.x>0 && sameSurface) o.guide.y = lerp(guide.y,old.y,confidence);
         o.guide.z = lerp(guide.z,max(0,old.z-dot(shift,rayAt(r.uv))),confidence);
     }
     o.light = lerp(current,prior,weight);
