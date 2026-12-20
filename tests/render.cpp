@@ -33,7 +33,7 @@ static void equator(Params& p, float longitude, float south=0) {
 // Populate reversed-Z sea depth for the RSS horizon test. Near the limb
 // even adjacent rays can see very different ground distances.
 static bool seaDepth(ID3D11Device* device, ID3D11DeviceContext* ctx,
-                     ID3D11Texture2D* z, float pitch, double height) {
+                     ID3D11Texture2D* z, float pitch, double height, double span=1.08) {
     D3D11_TEXTURE2D_DESC info;
     z->GetDesc(&info);
     const UINT w=info.Width,h=info.Height;
@@ -42,11 +42,11 @@ static bool seaDepth(ID3D11Device* device, ID3D11DeviceContext* ctx,
     float* data=(float*)calloc(w*h,sizeof(float));
     if (!data) return false;
     for(UINT y=0;y<h;y++) {
-        double v=(h*.5-(y+.5))*1.08/h;
+        double v=(h*.5-(y+.5))*span/h;
         double along=-(radius+height)*(s+v*c);
         if (along<=0) continue;
         for(UINT x=0;x<w;x++) {
-            double u=(x+.5-w*.5)*1.08/h;
+            double u=(x+.5-w*.5)*span/h;
             double disc=along*along-(1+u*u+v*v)*offset;
             if (disc<=0) continue;
             double depth=offset/(along+sqrt(disc));
@@ -62,12 +62,62 @@ static bool seaDepth(ID3D11Device* device, ID3D11DeviceContext* ctx,
     return true;
 }
 
-enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb };
+// Simulate Scatterer's 4x4 per-camera texture. The existing RGB
+// extinction is multiplied once, even if an event is repeated.
+static bool checkFlare(ID3D11Device* device,ID3D11DeviceContext* ctx) {
+    Target map;
+    if (!map.create(device,4,4,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        !renderer.history[0].create(device,16,16,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
+    Ref<ID3D11Resource> surface;
+    map.write->GetResource(&surface.p);
+    auto texture=(ID3D11Texture2D*)surface.p;
+    if (!BindFlare(texture)) return false;
+    D3D11_TEXTURE2D_DESC desc;
+    texture->GetDesc(&desc);
+    desc.Usage=D3D11_USAGE_STAGING; desc.BindFlags=0; desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    Ref<ID3D11Texture2D> read;
+    CHECK(device->CreateTexture2D(&desc,nullptr,&read.p));
+    Params p={};
+    p.right[0]=p.up[1]=p.forward[2]=p.sun[2]=p.options[0]=1;
+    p.target[0]=p.target[1]=16;
+    renderer.age=1;
+    renderer.previous=p;
+    for(int i=0;i<=2;i++) {
+        int id=9000+i;
+        renderer.lastId=id-1;
+        float sky[]={.8f,.6f,.4f,1}, bank[]={0,0,0,.5f*i};
+        ctx->ClearRenderTargetView(map.write.p,sky);
+        ctx->ClearRenderTargetView(renderer.history[0].write.p,bank);
+        SubmitFrame(id,(float*)&p);
+        drawEvent(~id); drawEvent(~id);
+        ctx->CopyResource(read.p,texture);
+        D3D11_MAPPED_SUBRESOURCE result;
+        CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&result));
+        bool ok=true;
+        for(int y=0;y<4;y++) for(int x=0;x<16;x++) {
+            int value=((unsigned char*)result.pData)[y*result.RowPitch+x];
+            float expected=255*sky[x%4]*(x%4==3 ? 1 : 1-bank[3]);
+            if (fabsf(value-expected)>1) ok=false;
+        }
+        ctx->Unmap(read.p,0);
+        if (!ok) { puts("Solar extinction mismatch"); return false; }
+    }
+    BindFlare(nullptr);
+    renderer.history[0].clear();
+    renderer.age=renderer.lastId=renderer.flareFrame=0;
+    puts("Verified clear, partial and opaque solar extinction");
+    return true;
+}
+
+enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb, highZoom, highLimb, handoff };
 
 static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene) {
     const bool sequence=scene!=Sequence::none;
     const bool transition=scene==Sequence::transition;
-    const bool climb=scene==Sequence::climb;
+    const bool highZoom=scene==Sequence::highZoom;
+    const bool handoff=scene==Sequence::handoff;
+    const bool highLimb=scene==Sequence::highLimb || handoff;
+    const bool climb=scene==Sequence::climb || highZoom;
     const bool zoom=scene==Sequence::zoom;
     const bool edge=scene==Sequence::edge || zoom;
     const bool shadow=scene==Sequence::shadow;
@@ -102,6 +152,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     char* src=readFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl");
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
+    if (!sequence && !benchmark && !checkFlare(device.p,ctx.p)) return false;
     Ref<ID3D11Query> clock;
     if (benchmark) {
         D3D11_QUERY_DESC q={D3D11_QUERY_TIMESTAMP_DISJOINT,0};
@@ -127,12 +178,17 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
         // No wind or camera motion. Across a whole 4x4 refresh cycle
         // the same rays should keep the same shadow on the water.
         if (shadow)    view={"shadow",32,48,1,540,900,-.12f,0};
-        if (transition) view={"transition",24,54,4,80,81000,-.474f,.0008f};
+        if (transition) view={"transition",24,54,4,80,175000,-.549f,.0008f};
         if (climb)      view={"climb",22,23,12,644,7400,-.08f,0};
+        if (highLimb) view={"highlimb",26,60,1,0,67000,-.47f,0};
+        // Just inside the blend, a missing volume hit used to push
+        // cloud ranges almost to zero. Include both ice and the sea.
+        if (handoff) view={"handoff",32,76,1,0,160200,-.640f,0};
+        if (highZoom) view={"highzoom",8,9,12,680,62000,-.47f,0};
         const int steps[]={32,48,96};
         for(int budget:steps) {
             if (closeView && budget!=32) continue;
-            if ((wind || grazing || edge || transition || climb) && budget==96) continue;
+            if ((wind || grazing || edge || transition || climb || highLimb) && budget==96) continue;
             char name[80];
             snprintf(name,sizeof name,".build/%s%d.rgba",view.prefix,budget);
             FILE* file=fopen(name,"wb");
@@ -148,12 +204,22 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
                 const float sky[]={.16f,.31f,.45f,1};
                 const float daylight[]={.33f,.47f,.56f,1};
                 const float blueSky[]={.145f,.35f,.66f,1};
-                if (transition || climb) {
+                if (transition || climb || highLimb) {
                     p.layer[2]=.49f;
                     p.sun[1]=.47f; p.sun[2]=sqrtf(.64f-.47f*.47f);
+                    if (highLimb || highZoom) {
+                        p.style[0]=2; p.layer[2]=highZoom ? .72f : .52f;
+                        p.sun[1]=highZoom ? .045f : .09f;
+                        p.sun[2]=sqrtf(.64f-p.sun[1]*p.sun[1]); p.sun[3]=.5f;
+                        p.camera[0]=.2f*k; p.style[2]=.000004f*k;
+                    }
+                    if (handoff) {
+                        p.right[0]=1.0264f; p.up[1]=.57735f*c; p.up[2]=-.57735f*s;
+                        p.sun[1]=.75f; p.sun[2]=sqrtf(.64f-.75f*.75f);
+                    }
                     if (climb) {
                         int tick=k-view.warmup;
-                        float travel=1500.f*(tick<0 ? 0 : tick<=12 ? tick : 24-tick);
+                        float travel=(highZoom ? 2400.f : 1500.f)*(tick<0 ? 0 : tick<=12 ? tick : 24-tick);
                         for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*travel;
                     }
                 }
@@ -195,7 +261,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
                 }
                 ctx->ClearRenderTargetView(target.p,edge ? blueSky : (wind || grazing) ? daylight : sky);
                 if (limb) {
-                    if ((k==0 || (k>view.tilt && k<=view.tilt+view.pan)) && !seaDepth(device.p,ctx.p,z.p,pitch,view.altitude)) return false;
+                    if ((k==0 || (k>view.tilt && k<=view.tilt+view.pan)) && !seaDepth(device.p,ctx.p,z.p,pitch,view.altitude,handoff ? 1.15470054 : 1.08)) return false;
                 } else ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
                 if(k>=view.warmup) ctx->Begin(clock.p);
                 int id=budget*1000+k;
@@ -212,7 +278,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
                    ctx->GetData(stamps[0].p,&a,sizeof a,0)!=S_OK ||
                    ctx->GetData(stamps[4].p,&b,sizeof b,0)!=S_OK) return false;
                 printf("%d %d %.4f\n",budget,k,1000.*(b-a)/data.Frequency);
-                for(int y=view.crop;y<view.crop+640;y++)
+                for(int y=view.crop;y<view.crop+(handoff ? 1440 : 640);y++)
                     if(fwrite((char*)map.pData+y*map.RowPitch+640*4,4,1280,file)!=1280) return false;
                 ctx->Unmap(read.p,0);
             }
@@ -399,7 +465,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
             // Matched equatorial flight/map, weather key changes, depth
             // occlusion, flight handoff and the texture-only altitude.
             bool scaled=frame>=91 && frame<=98;
-            float height=frame==99 ? 90000 : frame==100 ? 115480 : frame==101 ? 115520 :
+            float height=frame==99 ? 184000 : frame==100 ? 209480 : frame==101 ? 209520 :
                          frame==102 ? 2000000 : frame==103 ? 17000000 : 400000;
             Params orbit={{0,6371000+height,0,6371000},{.96f,0,0,scaled?1200.f:.1f},
                           {0,0,.54f,scaled?6e12f:3000000.f},{0,-1,0,scaled?1.f:0.f},
@@ -567,6 +633,9 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--zoom")) scene=Sequence::zoom;
     if (!strcmp(mode,"--transition")) scene=Sequence::transition;
     if (!strcmp(mode,"--climb")) scene=Sequence::climb;
+    if (!strcmp(mode,"--highzoom")) scene=Sequence::highZoom;
+    if (!strcmp(mode,"--highlimb")) scene=Sequence::highLimb;
+    if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
     bool sweep=argc==2 && !strcmp(argv[1],"--sweep");
     bool ok=run(argc==2 && !strcmp(argv[1],"--detail"), argc==2 && !strcmp(argv[1],"--uhd"),
                 scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark"),sweep,scene);

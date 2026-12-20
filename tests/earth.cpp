@@ -223,7 +223,7 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
         for (auto scene : scenes) {
             const bool map=scene[0]=='m';
             float climb=scene[0]=='a'?20.f:scene[0]=='i'?5.f:scene[0]=='b'||scene[0]=='o'?14.f:0.f;
-            float height=map?3700000:scene[0]=='p'?15:scene[0]=='h'?250:scene[0]=='i'?1500:scene[0]=='b'?3150:scene[0]=='o'?7550:climb?85000:12000;
+            float height=map?3700000:scene[0]=='p'?15:scene[0]=='h'?250:scene[0]=='i'?1500:scene[0]=='b'?3150:scene[0]=='o'?7550:climb?180000:12000;
             auto batch=[&](int count,const char* name=nullptr) {
                 bool ok=draw(height,map,count,name,true,cape,0,climb);
                 height+=climb*count;
@@ -312,12 +312,12 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
     EXPECT(draw(17000000,true,28,nullptr));
     EXPECT(draw(400000,true,1,"orbit"));
     EXPECT(draw(400000,false,1,"local-orbit"));
-    EXPECT(draw(90000,false,1,"handoff"));
+    EXPECT(draw(184000,false,1,"handoff"));
     EXPECT(strstr(message,"mode transition"));
     EXPECT(renderer.previous.orbit[2]==0);
-    EXPECT(draw(90020,false,5,"climbing",true,nullptr,0,20));
+    EXPECT(draw(184020,false,5,"climbing",true,nullptr,0,20));
     EXPECT(renderer.previous.orbit[2]==(2));
-    EXPECT(draw(90300,false,1,nullptr));
+    EXPECT(draw(184300,false,1,nullptr));
     EXPECT(renderer.previous.orbit[2]==0);
     EXPECT(draw(12000,false,7,"flight"));
     EXPECT(renderer.age==(7));

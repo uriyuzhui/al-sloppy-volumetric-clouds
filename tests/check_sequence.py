@@ -11,6 +11,33 @@ def edge(frame):
     return np.percentile(np.hypot(*np.gradient(gaussian_filter(frame, 1))), 99)
 
 
+def inspect_handoff(path):
+    frames = np.memmap(path, np.uint8, 'r').reshape(46, 1440, 1280, 4)
+    for name, start, stop, limit in [('limb', 125, 245, 100), ('lower', 780, 1330, 10)]:
+        band = frames[:, start:stop, :, 0].astype('i2')
+        delta = np.abs(np.diff(band, axis=0))
+        flashes = np.count_nonzero(delta > 8) / len(delta)
+        print(path, name, 'flashes/frame and peak', round(flashes, 1), delta.max())
+        assert band.std() > 2, 'Lost cloud contrast in handoff'
+        assert flashes < limit and delta.max() < 40, 'Unstable handoff at low blend weight'
+
+
+def inspect_high(path):
+    frames = np.memmap(path, np.uint8, 'r').reshape(-1, 640, 1280, 4)
+    if path.stem.startswith('highlimb'):
+        assert len(frames) == 36
+        band = frames[:, 130:340, :, 0].astype('f')
+        flashes = np.count_nonzero(np.abs(np.diff(band, axis=0)) > 8) / 35
+        print(path, 'high limb flashes/frame', round(flashes, 1))
+        assert band.std() > 12 and flashes < 100
+    else:
+        assert len(frames) == 25
+        red = frames[1:, :, :, 0].astype('f')
+        grain = np.diff(red, n=2, axis=2).std(axis=(1, 2))
+        print(path, 'low sun zoom grain', round(grain.mean(), 2), round(grain.max(), 2))
+        assert red.std() > 32 and grain.mean() < 2.9 and grain.max() < 3.05
+
+
 def inspect_transition(path):
     frames = np.memmap(path, np.uint8, 'r', shape=(38, 640, 1280, 4))
     # Include the ice veil above the sea tangent, not just opaque banks.
@@ -189,13 +216,17 @@ def inspect(path):
 if __name__ == '__main__':
     for capture in sys.argv[1:] or ['.build']:
         modes = ('sequence', 'limb', 'wind', 'near', 'grazing', 'edge', 'shadow', 'zoom',
-                 'transition', 'climb')
+                 'transition', 'climb', 'highlimb', 'highzoom', 'handoff')
         files = sorted(p for stem in modes for p in Path(capture).glob(stem + '*.rgba'))
         if not files:
             flags = ' or '.join('--' + mode for mode in modes)
             raise SystemExit(f'No sequence captures in {capture}. Run render.exe {flags} first.')
         for path in files:
-            if path.stem.startswith("transition"):
+            if path.stem.startswith("handoff"):
+                inspect_handoff(path)
+            elif path.stem.startswith("high"):
+                inspect_high(path)
+            elif path.stem.startswith("transition"):
                 inspect_transition(path)
             elif path.stem.startswith("climb"):
                 inspect_climb(path)

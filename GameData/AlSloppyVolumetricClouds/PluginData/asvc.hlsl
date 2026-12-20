@@ -1267,7 +1267,16 @@ Result Volume(Raster r) {
     float farBlend = smoothstep(180,1050,footprint/style.x);
     float4 distant = 0;
     if (farBlend>0) {
-        distant = distantDeck(p+d*lerp(start,end,.66),d,footprint);
+        // A tangent ray can traverse both sides of the shell. Keep
+        // the projected bank on the near chord even when the ray just
+        // clears sea level. Limit unresolved coverage to the deck.
+        float mid = layer.x+.36*(layer.y-layer.x);
+        float2 bank = crossings(p,d,eye.w+mid);
+        float closest = -dot(p,d);
+        float t = min(bank.x,closest);
+        float tangent = length(p+d*closest)-eye.w;
+        float visible = 1-smoothstep(mid,layer.y,tangent);
+        distant = distantDeck(p+d*clamp(t,start,end),d,footprint)*visible;
         if (farBlend>=1) {
             distant += air*(1-distant.a);
             o.light = ice + distant*(1-ice.a);
@@ -1303,8 +1312,14 @@ Result Volume(Raster r) {
     // fixed. Reduce displacement where the lower deck is thin.
     jitter = frac(jitter + temporal.y*.75487767);
     phase = frac(phase + temporal.y*.56984029);
+    // Once the camera is above the entire shell, the endpoints already
+    // bracket the layer. Randomly moving the interval grid also moves
+    // its weather anchors by kilometres during a zoom without history.
+    float overhead = smoothstep(ceiling(),2*ceiling(),height);
     jitter = lerp(jitter,.5,descent*.91);
     phase = lerp(phase,.5,descent*.58);
+    jitter = lerp(jitter,.5,.965*overhead);
+    phase = lerp(phase,.5,.86*overhead);
     float span = end-start;
     float budget = lerp(style.y,max(12,style.y*.38),max(lod,orbit.x));
     float stepCount = min(budget,max(1,span/(style.x*lerp(42,156,lod))));
@@ -1400,13 +1415,17 @@ Result Volume(Raster r) {
             float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
             float rho = density(q,flightHeight(q,sampleT,slope,height),w,sampleT<70000,cell);
             // Refine visible, optically thick intervals before extinction saturates.
-            if (transmission>.25 && ds>105*style.x && rho*ds*layer.w>.105 && sampleT<38000*style.x) {
+            // During high zoom the visible cloud top can lie beyond
+            // the local refinement radius. Resolve that first hit too,
+            // until the distant coverage model takes over.
+            if (transmission>.25 && ds>105*style.x && rho*ds*layer.w>.105 &&
+                (sampleT<38000*style.x || (overhead>.5 && lod<.65))) {
                 int count = ds<250*style.x ? 2 : 3;
                 float sub = ds/count;
                 [loop] for (int k=0;k<count;k++) {
                     float pos = t+j*ds+(k+.25+.5*phase)*sub;
                     float3 x = p+d*pos;
-                    float local = density(x,flightHeight(x,pos,slope,height),w,true,cell);
+                    float local = density(x,flightHeight(x,pos,slope,height),w,sampleT<70000 || overhead<.5,cell);
                     float weight = (1-opacity)*(1-exp(-local*sub*layer.w));
                     travel += pos*weight;
                     opacity += weight;
@@ -1431,7 +1450,7 @@ Result Volume(Raster r) {
             // In the deck the first lit sample can be much brighter than
             // the adjacent interior. Reusing it biases the entire ray.
             if (orbit.z<2 || inside>0 || hit-lastLit>style.x*lerp(75,235,1-transmission)) {
-                radiance = lighting(q,h,w,mu,airPath,cell,frac(jitter+phase));
+                radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,overhead));
                 lastLit = hit;
             }
             light += radiance*(transmission*opacity);
@@ -1483,7 +1502,12 @@ Result March(Raster r) {
     [branch] if (orbit.x>0) {
         Result shell = Orbit(r);
         v.light = lerp(v.light,shell.light,orbit.x);
-        v.guide.yz = lerp(v.guide.yz,shell.guide.yz,orbit.x);
+        v.guide.y = lerp(v.guide.y,shell.guide.y,orbit.x);
+        // Zero is a missing hit, not a point at the eye. Interpolating
+        // it would pull kilometre-scale ranges down to metres at either
+        // end of the blend, invalidating history even in light wind.
+        v.guide.z = v.guide.z>0 && shell.guide.z>0
+            ? lerp(v.guide.z,shell.guide.z,orbit.x) : max(v.guide.z,shell.guide.z);
     }
     return v;
 }
@@ -1553,7 +1577,9 @@ Result Accumulate(Raster r) {
     float2 guides=0;
     float rangeWeight=0;
     float total=0;
-    if (!fresh) guide.x=flightDepth(int2(r.uv*target.xy));
+    // Match March's centre calculation exactly. Interpolated UVs
+    // round to opposite sides of an integer texel at even divisors.
+    if (!fresh) guide.x=flightDepth(int2(((float2(pixel)+.5)/size)*target.xy));
     // A thin cloud may fall between samples on one frame. Use only its
     // neighbours' range to reproject that miss, never their radiance.
     float4 lo=current, hi=current;
@@ -1610,16 +1636,18 @@ Result Accumulate(Raster r) {
         o.guide = guide;
     }
     o.light = current;
-    // In the flight/orbit blend, the ice veil and filtered distant
+    // Above the shell and in the flight/orbit blend, the ice veil and distant
     // deck can be visible even where the volume has no density hit.
     // Reproject them at the near shell, including clear observations
-    // just outside its tangent. Otherwise the rotating 2x2 grid is visible.
+    // just outside its tangent. Otherwise the rotating grid is visible.
     bool sparse = orbit.z>=3 || (orbit.z==2 && orbit.x>0);
-    if (orbit.x>0 && guide.z<=0 && guide.x>30000) {
+    if ((orbit.x>0 || (sparse && length(eye.xyz)>eye.w+iceHeight())) && guide.x>30000) {
         float3 ray = rayAt(r.uv);
         float nearShell = crossings(eye.xyz,ray,eye.w+iceHeight()).x;
         float t = min(nearShell,-dot(eye.xyz,ray));
-        if (t>0 && t*dot(ray,look.xyz)<guide.x) {
+        // The near shell also bounds interpolated ranges on sparse
+        // pixels that straddle the silhouette.
+        if (t>0 && t*dot(ray,look.xyz)<guide.x && guide.z<t) {
             guide.z=t;
             o.guide.z=t;
         }
@@ -1704,6 +1732,13 @@ float4 composite(float4 sum,float shade,float z,float2 uv) {
     // limb. Integrate only the last few kilometres of dense lower atmosphere.
     float3 d = rayAt(uv);
     float t = surfaceDistance(eye.xyz,d,z);
+    // A long grazing path through the lower atmosphere obscures the
+    // surface contrast. Fade the volume shadow only, preserving the
+    // orbital pass and the opacity of the cloud in front of the sky.
+    if (shade>0 && t>150000 && orbit.x<1 && length(eye.xyz)>eye.w+ceiling()) {
+        float cosine = saturate(-dot(normalize(eye.xyz+d*t),d));
+        shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*smoothstep(150000,480000,t));
+    }
     // Continue haze above the limb along the tangent to avoid a hard cutoff.
     float closest = max(0,-dot(eye.xyz,d));
     float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
@@ -1833,4 +1868,23 @@ float4 Resolve(Raster r) : SV_Target {
     if (style.w==0 && look.w==0 && result.a>0)
         result.rgb += result.a*exhaust.Load(int3(int2(r.pos.xy),0)).rgb;
     return result;
+}
+
+// Scatterer draws its additive flare before the cloud resolve. Attenuate
+// its extinction texture first, independently of opaque vessel depth.
+// The prior flight image traced through nearby vessels. Sample the solar
+// disc in that image's own projection, without a GPU readback.
+float4 Flare(Raster r) : SV_Target {
+    float facing = dot(sun.xyz,look.xyz);
+    if (facing<=0) return 0;
+    float2 scale = float2(dot(dx.xyz,dx.xyz),dot(dy.xyz,dy.xyz));
+    float2 center = float2(dot(sun.xyz,dx.xyz),dot(sun.xyz,dy.xyz))/(scale*facing);
+    float2 uv = .5 + center*float2(.5,-.5);
+    if (any(uv<0) || any(uv>1)) return 0;
+    float2 edge = .5*options.x/target.xy;
+    float2 disk = .00165*rsqrt(scale)/facing;
+    float opacity = 0;
+    [unroll] for(int i=-1;i<=1;i++) [unroll] for(int j=-1;j<=1;j++)
+        opacity += cloud.SampleLevel(wrapLinear,clamp(uv+float2(i,j)*disk,edge,1-edge),0).a;
+    return float4(0,0,0,saturate(opacity/9));
 }

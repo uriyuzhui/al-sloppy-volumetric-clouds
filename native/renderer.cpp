@@ -102,7 +102,7 @@ struct Renderer {
     Ref<ID3D11Texture2D> depth;
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
-    Ref<ID3D11PixelShader> transmission, march, accumulate, resolve;
+    Ref<ID3D11PixelShader> transmission, march, accumulate, resolve, flare;
     Ref<ID3D11PixelShader> bake, orbit, direct;
     Target atlas[2], preview;
     int readyStrips[2]={};
@@ -121,16 +121,18 @@ struct Renderer {
             if (!compile(src,"WeatherProbe","ps_5_0",code)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
-        Ref<ID3DBlob> v, m, a, r, t, b, o, d;
+        Ref<ID3DBlob> v, m, a, r, t, b, o, d, f;
         if (!compile(src,"Triangle","vs_5_0",v) || !compile(src,"March","ps_5_0",m)
             || !compile(src,"Transmission","ps_5_0",t)
             || !compile(src,"Accumulate","ps_5_0",a)
             || !compile(src,"BakeWeather","ps_5_0",b)
             || !compile(src,"Orbit","ps_5_0",o)
             || !compile(src,"DirectOrbit","ps_5_0",d)
+            || !compile(src,"Flare","ps_5_0",f)
             || !compile(src,"Resolve","ps_5_0",r)) return false;
         Ref<ID3D11VertexShader> vs;
-        Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds;
+        Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds, fs;
+        CHECK(device->CreatePixelShader(f->GetBufferPointer(),f->GetBufferSize(),nullptr,&fs.p));
         CHECK(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&bs.p));
         CHECK(device->CreatePixelShader(o->GetBufferPointer(),o->GetBufferSize(),nullptr,&os.p));
         CHECK(device->CreatePixelShader(d->GetBufferPointer(),d->GetBufferSize(),nullptr,&ds.p));
@@ -140,7 +142,7 @@ struct Renderer {
         CHECK(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ts.p));
         CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
         transmission.take(light); vertex.take(vs); march.take(ps); accumulate.take(ts); resolve.take(rs);
-        bake.take(bs); orbit.take(os); direct.take(ds);
+        flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds);
         if (provider) {
             provider->generate.take(generator);
             provider->schedule={};
@@ -346,6 +348,46 @@ struct Renderer {
         return true;
     }
 
+    Ref<ID3D11RenderTargetView> extinction;
+    UINT flareFrame=0;
+    bool bindFlare(ID3D11Texture2D* texture) {
+        extinction.clear();
+        if (!texture) return true;
+        D3D11_TEXTURE2D_DESC desc;
+        texture->GetDesc(&desc);
+        if (desc.Width!=4 || desc.Height!=4 || desc.SampleDesc.Count!=1 ||
+            !(desc.BindFlags&D3D11_BIND_RENDER_TARGET)) return false;
+        D3D11_RENDER_TARGET_VIEW_DESC view={};
+        view.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+        view.Format=desc.Format;
+        if (view.Format==DXGI_FORMAT_R8G8B8A8_TYPELESS) view.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (view.Format==DXGI_FORMAT_B8G8R8A8_TYPELESS) view.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        return SUCCEEDED(device->CreateRenderTargetView(texture,&view,&extinction.p));
+    }
+
+    void attenuateFlare(UINT id,const Params& frame) {
+        if (!extinction.p || !age || lastId+1!=id || flareFrame==id ||
+            distanceSquared(previous.camera,frame.camera)>1000*1000 ||
+            distanceSquared(previous.sun,frame.sun)>.0001f) return;
+        D3D11_VIEWPORT viewport={0,0,4,4,0,1};
+        ctx->RSSetViewports(1,&viewport);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vertex.p,nullptr,0);
+        ctx->UpdateSubresource(constants.p,0,nullptr,&previous,0,0);
+        ctx->PSSetConstantBuffers(0,1,&constants.p);
+        ctx->PSSetSamplers(0,1,&sampler.p);
+        ctx->PSSetShaderResources(3,1,&history[head].read.p);
+        ctx->PSSetShader(flare.p,nullptr,0);
+        ctx->OMSetRenderTargets(1,&extinction.p,nullptr);
+        ctx->OMSetBlendState(blend.p,nullptr,~0u);
+        ctx->Draw(3,0);
+        Ref<ID3D11CommandList> commands;
+        if (SUCCEEDED(ctx->FinishCommandList(FALSE,&commands.p))) {
+            immediate->ExecuteCommandList(commands.p,TRUE);
+            flareFrame=id;
+        }
+    }
+
     bool draw(Params p, UINT id,const EarthRequest* request) {
         bool paused=p.options[0]<0;
         if (paused) p.options[0]=-p.options[0];
@@ -370,6 +412,9 @@ struct Renderer {
         float altitude=sqrtf(eye[0]*eye[0]+eye[1]*eye[1]+eye[2]*eye[2])-eye[3];
         float ceiling=fmaxf(p.options[3],p.layer[1]+.46f*(p.layer[1]-p.layer[0]));
         float start=fmaxf(40000*p.style[0],ceiling+10000);
+        // Keep the full ground-based zoom range in volume on Earth.
+        // Scale the floor down on smaller worlds, including stock Kerbin.
+        start=fmaxf(start,fminf(160000.f,eye[3]*.026f));
         float x=fminf(1,fmaxf(0,(altitude-start)/(30000*p.style[0])));
         p.orbit[0]=p.style[3]==5 ? 0 : p.forward[3]!=0 ? 1 : x*x*(3-2*x);
         bool orbital=p.orbit[0]>=1;
@@ -544,11 +589,11 @@ struct Renderer {
             head=output;
             if (!reuse) ++age;
         }
-        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s",
+        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s%s",
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
                  orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
-                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,restore ? " plume" : "");
+                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,restore ? " plume" : "",flareFrame==id ? " flare" : "");
         return true;
     }
 };
@@ -562,7 +607,11 @@ static bool ready;
 
 static void __stdcall drawEvent(int id) {
     Guard lock;
-    if (id<0) return;
+    if (id<0) {
+        int frame=~id;
+        if (ready && ids[frame&31]==frame) renderer.attenuateFlare(frame,frames[frame&31]);
+        return;
+    }
     int slot=id&31;
     if (ready && ids[slot]==id && !renderer.draw(frames[slot],(UINT)id,earthFrames[slot] ? &requests[slot] : nullptr)) {
         // A recording can fail after writing a strip. Discard all pending
@@ -617,6 +666,10 @@ API int Reload(const char* src) {
     Guard lock;
     return ready && renderer.shaders(src,renderer.earth);
 }
+API int BindFlare(ID3D11Texture2D* texture) {
+    Guard lock;
+    return ready && renderer.bindFlare(texture);
+}
 API int SubmitExhaust(int id, ID3D11Texture2D* texture) {
     Guard lock;
     return ready && (!texture || (id>0 && ids[id&31]==id)) && renderer.bindPlume(id,texture);
@@ -644,12 +697,13 @@ API void Status(char* dst, int capacity) {
     snprintf(dst,capacity,"%s",message);
 }
 API int Validate(const char* src) {
-    Ref<ID3DBlob> a,b,c,d,e,f,g,h;
+    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i;
     return compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
            compile(src,"Accumulate","ps_5_0",d) &&
            compile(src,"Transmission","ps_5_0",e) &&
            compile(src,"BakeWeather","ps_5_0",f) &&
            compile(src,"Orbit","ps_5_0",g) &&
            compile(src,"DirectOrbit","ps_5_0",h) &&
+           compile(src,"Flare","ps_5_0",i) &&
            compile(src,"Resolve","ps_5_0",c);
 }

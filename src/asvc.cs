@@ -23,6 +23,8 @@ namespace asvc
         static extern IntPtr GetProcAddress(IntPtr module, string name);
 
         internal delegate IntPtr SetupProc(IntPtr texture, byte[] noise, string shader);
+        internal delegate int FlareProc(IntPtr texture);
+        internal static FlareProc BindFlare;
         internal delegate int ExhaustProc(int id, IntPtr texture);
         internal static ExhaustProc SubmitExhaust;
         internal delegate int ReloadProc(string shader);
@@ -48,6 +50,7 @@ namespace asvc
             if (dll == IntPtr.Zero) throw new IOException("Could not load " + path);
             Setup = Bind<SetupProc>(dll,"Setup");
             Reload = Bind<ReloadProc>(dll,"Reload");
+            BindFlare = Bind<FlareProc>(dll,"BindFlare");
             SubmitExhaust = Bind<ExhaustProc>(dll,"SubmitExhaust");
             Submit = Bind<SubmitProc>(dll,"SubmitFrame");
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
@@ -753,10 +756,63 @@ namespace asvc
             frame[33] = profile.shine;
         }
 
+        CommandBuffer flarePass;
+        RenderTexture extinction;
+        Camera flareCamera;
+        float nextFlareSearch;
+        bool flareAttached;
+
+        // Scatterer clears this per-camera target after rendering. Its
+        // public hook is optional, so stock games need no Scatterer DLL.
+        void PrepareFlare(Camera cam)
+        {
+            if (flareCamera!=cam || Time.realtimeSinceStartup>=nextFlareSearch)
+            {
+                flareCamera=cam;
+                nextFlareSearch=Time.realtimeSinceStartup+2;
+                RenderTexture found=null;
+                foreach (MonoBehaviour hook in cam.GetComponents<MonoBehaviour>())
+                {
+                    if (hook==null || !hook.isActiveAndEnabled ||
+                        hook.GetType().FullName!="Scatterer.SunflareCameraHook") continue;
+                    var field=hook.GetType().GetField("flare");
+                    var flare=field==null ? null : field.GetValue(hook) as MonoBehaviour;
+                    if (flare==null) continue;
+                    var source=flare.GetType().GetField("source");
+                    var map=flare.GetType().GetField("extinctionTexture");
+                    if (source==null || map==null ||
+                        (source.GetValue(flare) as CelestialBody)!=Planetarium.fetch.Sun) continue;
+                    found=map.GetValue(flare) as RenderTexture;
+                    break;
+                }
+                if (!ReferenceEquals(found,extinction))
+                {
+                    ReleaseFlare();
+                    if (found!=null && found.width==4 && found.height==4 && found.IsCreated() &&
+                        Native.BindFlare(found.GetNativeTexturePtr())!=0) extinction=found;
+                }
+            }
+            if (extinction==null || !extinction.IsCreated()) return;
+            if (flarePass==null) flarePass=new CommandBuffer { name="ASVC / solar extinction" };
+            flarePass.Clear();
+            flarePass.IssuePluginEvent(render,~sequence);
+            cam.AddCommandBuffer(CameraEvent.BeforeForwardAlpha,flarePass);
+            flareAttached=true;
+        }
+
+        void ReleaseFlare()
+        {
+            if (!ReferenceEquals(extinction,null)) Native.BindFlare(IntPtr.Zero);
+            extinction=null;
+        }
+
         void Attach(Camera cam,bool flight,CameraEvent drawStage)
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
+            if (flight && profile.diagnostics==0 && drawStage!=CameraEvent.AfterSkybox)
+                PrepareFlare(cam);
+            else ReleaseFlare();
             if (flight) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
@@ -769,6 +825,8 @@ namespace asvc
         {
             if (attached != cam) return;
             if (cam != null) cam.RemoveCommandBuffer(stage, buffer);
+            if (flareAttached && cam!=null) cam.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha,flarePass);
+            flareAttached=false;
             attached = null;
         }
 
@@ -780,6 +838,8 @@ namespace asvc
             Camera.onPreCull -= Prepare;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
+            if (flarePass!=null) flarePass.Release();
+            ReleaseFlare();
             ReleaseExhaust();
         }
     }
