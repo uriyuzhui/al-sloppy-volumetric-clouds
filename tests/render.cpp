@@ -179,7 +179,7 @@ static bool checkParticles(ID3D11Device* device,ID3D11DeviceContext* ctx,
 
 enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb, highZoom, highLimb, handoff };
 
-static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene) {
+static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1) {
     const bool sequence=scene!=Sequence::none;
     const bool transition=scene==Sequence::transition;
     const bool highZoom=scene==Sequence::highZoom;
@@ -219,6 +219,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     char* noise=readFile(".build/billow.raw");
     char* src=readFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl");
     if(!Setup(color.p,noise,src)) return false;
+    if(flags>=0) Configure(flags);
     free(noise);free(src);
     if (!sequence && !benchmark && !checkFlare(device.p,ctx.p)) return false;
     Ref<ID3D11Query> clock;
@@ -371,7 +372,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     // Revisit the close-up at the shipped resolution. Settle, pitch up
     // twelve screen pixels, cover the camera, then skip one render event.
     const int budgets[]={0,8,16,32,48,128};
-    if (benchmark) puts("override divisor view sun_ms trace_ms history_ms composite_ms");
+    if (benchmark) puts("override divisor view sun_ms trace_ms history_ms composite_ms light_ms field_ms");
     for(int bi=0;bi<(sweep ? 6 : 1);bi++)
     for(int div=1;div<=(benchmark && !sweep ? 4 : 1);div++)
     for(int frame=0;frame<stills+76;frame++) {
@@ -663,13 +664,15 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
             if(benchmark) {
                 if(mode) {
                     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
-                    UINT64 t[5];
+                    UINT64 t[7];
                     if(ctx->GetData(clock.p,&data,sizeof data,0)!=S_OK || data.Disjoint) return false;
-                    for(int k=0;k<5;k++)
+                    for(int k=0;k<7;k++)
                         if(ctx->GetData(stamps[k].p,&t[k],sizeof(UINT64),0)!=S_OK) return false;
                     if(mode>=10) {
                         printf("%d %d %d",budget,div,frame);
-                        for(int k=1;k<5;k++) printf(" %.5f",1000.*(t[k]-t[k-1])/data.Frequency);
+                        // sun | trace | history | composite | light | field
+                        const int a[6]={1,2,3,4,6,5}, b[6]={6,1,2,3,5,0};
+                        for(int k=0;k<6;k++) printf(" %.5f",1000.*(t[a[k]]-t[b[k]])/data.Frequency);
                         puts("");
                     }
                 }
@@ -691,7 +694,12 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     return true;
 }
 int main(int argc, char** argv) {
-    const char* mode=argc==2 ? argv[1] : "";
+    int flags=-1;
+    const char* mode="";
+    for(int i=1;i<argc;i++) {
+        if(!strcmp(argv[i],"--flags") && i+1<argc) { flags=atoi(argv[++i]); continue; }
+        mode=argv[i];
+    }
     Sequence scene=Sequence::none;
     if (!strcmp(mode,"--sequence")) scene=Sequence::sky;
     if (!strcmp(mode,"--limb")) scene=Sequence::limb;
@@ -706,9 +714,9 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--highzoom")) scene=Sequence::highZoom;
     if (!strcmp(mode,"--highlimb")) scene=Sequence::highLimb;
     if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
-    bool sweep=argc==2 && !strcmp(argv[1],"--sweep");
-    bool ok=run(argc==2 && !strcmp(argv[1],"--detail"), argc==2 && !strcmp(argv[1],"--uhd"),
-                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark"),sweep,scene);
+    bool sweep=!strcmp(mode,"--sweep");
+    bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
+                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark"),sweep,scene,flags);
     puts(message);
     return !ok;
 }

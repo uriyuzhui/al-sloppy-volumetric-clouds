@@ -1,6 +1,6 @@
 # Renderer stored-field refactor plan
 
-**Status:** Draft for review · **Branch:** `refactor/renderer-stored-field` · **Base:** `d7a652b` (same commit as `main` and `ds`)
+**Status:** Stage 1 shipped · **Branch:** `refactor/renderer-stored-field` (rebased onto `8411f64`, v0.1.1) · **Line references** are against `d7a652b` unless stated otherwise
 
 **Source analysis:** Hermes conversation `local-a9897abe176b92d480ab0f57b1c5593a4610e4622bac288265c50c6df73b8b56` — *"Evaluate superior reconstruction architecture"* (2026-12-20), including the NVIDIA STBN follow-up. The analysis read the source worktree, which carried uncommitted work (including an untracked `docs/performance.md`) on top of `d7a652b`; line references below are against `d7a652b` unless stated otherwise.
 
@@ -9,6 +9,11 @@
 **Architecture in one sentence:** evaluate the existing cloud model into camera-centred 3D grids, light the grids in their own pass, and let the view passes read stored density and lighting through ordinary texture lookups.
 
 **Tech stack:** Direct3D 11, shader model 5 pixel-shader passes only (no compute shaders, no new runtime dependencies), the single `asvc.hlsl` file, the standard-library-free C++ in `native/renderer.cpp`, and the existing offscreen harness in `tests/render.cpp`.
+
+> **Implementation status (2026-12-21, this branch).** Stage 0 is in place (`Configure(flags)` + `--flags N`, 7 profile stamps, archived baseline corpus).
+> Stage 1 shipped and is the default: a 128³ RG16F lighting volume (32 km extent, 250 m voxels, 16 slices/frame, double-buffered, key/drift/history-reset invalidation) replaces the 15-probe `optical()` march in `lighting()`; sky-occlusion probes stay procedural and hits nearer than 2.5–5 km keep the procedural march. Measured on the offscreen harness: mean GPU frame time −11.6%, p95 −3.2%, trace −13.0%, dense-cloud frames −40…−44% (all-divisor panel summary −14.8% mean, −16.3% p95); `tests/check.py` and `tests/check_sequence.py` pass unchanged.
+> Stage 2 (stored density cascades) and Stage 3 (fixed-resolution full grid) were prototyped behind bits 1 and 2 and **rejected by the gates**: full-grid procedural density costs 10.1× the settled sparse path (8.2× with the lighting volume), and the near-field fixtures (0.3 m/px edges, 22 px edge-width limit, 1080p wall grain) require sub-voxel procedural density that a feasible cascade cannot store. Both stay off by default. Stages 4–5 remain future work.
+> **Rebased onto v0.1.1 (`8411f64`) and re-verified.** The volume moved to SRV slot **t17** (main's `fxOnWhite` now owns t16), the frame constants follow `foregroundFX`, and the 7-stamp benchmark merged with the new zoom/high-limb/handoff sequences. On that base, all-divisor benchmark mean 9.52 → 8.24 ms (−13.4%, p95 25.58 → 20.27 ms; divisor 1 −11.4%, divisor 2 −18.9%); the dense Earth-deck view drops 26.95 → 16.02 ms at divisor 1 (−40.6%). `--flags 0` stills are byte-identical to `main`, and `tests/check.py` and `tests/check_sequence.py` exit 0. A cold rebuild bakes 128 slices over 8 frames at roughly 0.4–0.9 ms/frame, then the volume pays back at the steady rates above.
 
 ---
 
