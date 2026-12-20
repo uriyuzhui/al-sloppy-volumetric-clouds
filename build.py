@@ -60,7 +60,7 @@ def earth_preview(files):
         raise SystemExit('Earth atlas verification failed')
     preview = ROOT/'dist'/'earth-preview'
     folder = preview/OUT.relative_to(ROOT/'dist')
-    for item in files.values():
+    for item in files:
         target = folder/item.relative_to(OUT)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, target)
@@ -108,12 +108,17 @@ def build(args):
     for src,dst in files.items():
         dst.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(src,dst)
+    # Snapshot the shipped profiles before any local preview overrides.
+    files = list(files.values())
+    for active, reference in [('home.cfg', 'home_default.cfg'), ('rss.cfg', 'rss_default.config')]:
+        shutil.copy2(DATA/active, DATA/reference)
+        files.append(DATA/reference)
     # Keep links usable when the README is installed outside the repository.
     url = 'https://github.com/uriyuzhui/al-sloppy-volumetric-clouds'
     readme = OUT/'README.md'
     content = readme.read_text(encoding='utf8').replace('./preview.gif', url+'/raw/main/preview.gif')
     readme.write_text(content.replace('](docs/', ']('+url+'/blob/main/docs/'),encoding='utf8',newline='\n')
-    paths = [item.relative_to(ROOT/'dist') for item in files.values()]
+    paths = [item.relative_to(ROOT/'dist') for item in files]
     folder = ROOT/'dist'
     name = 'asvc.zip'
     with zipfile.ZipFile(ROOT/'dist'/name,'w',zipfile.ZIP_DEFLATED) as archive:

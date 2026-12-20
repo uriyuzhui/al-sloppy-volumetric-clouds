@@ -10,7 +10,7 @@ An open-source project that adds volumetric clouds and other visual-only feature
 - Procedural cloud generation calibrated on [ERA5 climate dataset](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview).
 - A separate orbital rendering mode for distant views and the main menu.
 - Independent flight and map resolution settings. Flight defaults to half width and height (divisor `2`, 32 steps). Map view stays at full resolution.
-- In-game settings via the **SLOP** toolbar button. **Reload config** saves and applies edits. **Alt+C** toggles clouds.
+- In-game settings via the **SLOP** toolbar button. **Reload config** saves and applies edits. **Alt+C** toggles clouds. To restore defaults with KSP closed, copy `PluginData/home_default.cfg` over `home.cfg` or `PluginData/rss_default.config` over `rss.cfg` in the same folder.
 
 ## Installation
 
