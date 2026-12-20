@@ -25,6 +25,14 @@ template<class T> struct Ref {
     void take(Ref& r) { clear(); p=r.p; r.p=nullptr; }
 };
 
+// Only the offscreen harness records pass boundaries. No runtime queries.
+#ifdef ASVC_PROFILE
+static Ref<ID3D11Query> stamps[5];
+#define ASVC_STAMP(i) do { if (stamps[i].p) ctx->End(stamps[i].p); } while(0)
+#else
+#define ASVC_STAMP(i) ((void)0)
+#endif
+
 static SRWLOCK mutex = SRWLOCK_INIT;
 struct Guard {
     Guard() { AcquireSRWLockExclusive(&mutex); }
@@ -422,7 +430,7 @@ struct Renderer {
             memcpy(p.oldUp,previous.up,sizeof p.oldUp);
             memcpy(p.oldForward,previous.forward,sizeof p.oldForward);
             p.temporal[0]=(float)(age>9 ? 9 : age);
-            p.temporal[1]=(float)(age%252u); // whole cycles of both 2x2 and 3x3
+            p.temporal[1]=(float)(age%1008u); // whole 2x2, 3x3 and 4x4 cycles
         }
         if (p.orbit[0]>0 && !prepareWeather(p,request,step)) {
             if (!request) return false;
@@ -451,6 +459,15 @@ struct Renderer {
         p.orbit[2]=stride>1 ? float(stride) : 0.f;
         // Pause still renders the game and its UI. Reuse a converged
         // cloud image only for an unchanged local view and weather.
+        // On settled views with enough spatial support, spread a refresh
+        // over 16 frames. Keep denser updates on motion and while settling
+        // the paused image (the pause cache only waits twelve frames).
+        if (stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
+            distanceSquared(p.camera,previous.camera)<64 &&
+            distanceSquared(p.forward,previous.forward)<.000004f &&
+            distanceSquared(p.up,previous.up)<.000004f &&
+            distanceSquared(p.right,previous.right)<.000004f)
+            stride=4;
         // Re-read scene depth and resolve every frame for foreground FX.
         bool still=paused && filter && age &&
             !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
@@ -462,6 +479,7 @@ struct Renderer {
         if (lightMap && !reuse) {
             D3D11_VIEWPORT tile={0,0,256,256,0,1};
             ctx->RSSetViewports(1,&tile);
+        ASVC_STAMP(0);
             ctx->OMSetRenderTargets(1,&sunlight.write.p,nullptr);
             ctx->PSSetShader(transmission.p,nullptr,0);
             ctx->Draw(3,0);
@@ -470,6 +488,7 @@ struct Renderer {
         ctx->RSSetViewports(1,&viewport);
         UINT output=reuse ? head : 1-head;
         if (!single && !reuse) {
+        ASVC_STAMP(1);
             ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
             ctx->OMSetRenderTargets(2,targets,nullptr);
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
@@ -482,6 +501,7 @@ struct Renderer {
             if (filter) {
                 if (stride>1) ctx->RSSetViewports(1,&viewport);
                 ID3D11RenderTargetView* next[]={history[1-head].write.p,ranges[1-head].write.p};
+            ASVC_STAMP(2);
                 ctx->OMSetRenderTargets(2,next,nullptr);
                 ID3D11ShaderResourceView* inputs[]={color.read.p,meta.read.p,history[head].read.p,ranges[head].read.p};
                 ctx->PSSetShaderResources(3,4,inputs);
@@ -493,6 +513,8 @@ struct Renderer {
         ctx->RSSetViewports(1,&viewport);
         ctx->OMSetRenderTargets(1,&screen.p,nullptr);
         ctx->OMSetBlendState(blend.p,nullptr,~0u);
+        if (single || reuse) ASVC_STAMP(2);
+        ASVC_STAMP(3);
         ID3D11ShaderResourceView* results[]={filter ? history[output].read.p : color.read.p,
                                             filter ? ranges[output].read.p : meta.read.p};
         if (!single) ctx->PSSetShaderResources(3,2,results);
@@ -504,6 +526,7 @@ struct Renderer {
         CHECK(ctx->FinishCommandList(FALSE,&commands.p));
         immediate->ExecuteCommandList(commands.p,TRUE);
         usingEarth=request!=nullptr;
+        ASVC_STAMP(4);
         coarse=previewEarth;
         if (earth) {
             earth->schedule=request ? pending : asvc_weather::Schedule{};

@@ -76,6 +76,10 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
                     EXPECT(renderer.width==(size[0]+d-1)/d && renderer.height==(size[1]+d-1)/d);
                     EXPECT(framesFor(2) && renderer.previous.orbit[2]==2);
                     EXPECT(framesFor(4) && renderer.previous.orbit[2]==3);
+                    const bool large=renderer.width>=1280 && renderer.height>=720;
+                    EXPECT(framesFor(6) && renderer.previous.orbit[2]==(large ? 4 : 3));
+                    p.camera[0]+=25;
+                    EXPECT(framesFor(1) && renderer.previous.orbit[2]==3);
                     p.options[0]*=-1;
                     EXPECT(framesFor(13) && strstr(message,"history paused"));
                     printf("divisor %u: %s\n",d,message); fflush(stdout);
@@ -263,8 +267,7 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
                 EXPECT(draw(750000,true,1,"dawn",true,cape,0,0,1));
                 EXPECT(draw(750000,true,1,"dusk",true,cape,0,0,-1));
             }
-            if (!map && !climb) EXPECT(renderer.previous.orbit[2]==3);
-            if (climb && height<60000) EXPECT(renderer.previous.orbit[2]==3);
+            if (!map && height<60000) EXPECT(renderer.previous.orbit[2]==(climb<8 ? 4 : 3));
             if (climb && height>=60000) EXPECT(strstr(message,"mode transition") && renderer.previous.orbit[2]==2);
             if (rss && !strcmp(scene,"overcast")) {
                 climb=0;

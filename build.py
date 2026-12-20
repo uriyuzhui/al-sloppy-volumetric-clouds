@@ -132,7 +132,7 @@ def build(args):
                'tools/weather/local.py','tools/weather/local.hlsl',
                'tools/weather/climate.py','tools/weather/synoptic.py','tools/weather/synoptic.hlsl',
                'tools/weather/calibrate.py','tools/weather/spectrum.py','tests/climate.py',
-               'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py',
+               'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py','tests/check_sequence.py',
                'notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
                'GameData/AlSloppyVolumetricClouds/PluginData/home.cfg']

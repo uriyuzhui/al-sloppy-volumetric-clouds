@@ -1,4 +1,5 @@
 // Exercise the production render callback without Unity. Run from project root.
+#define ASVC_PROFILE
 #include "../native/renderer.cpp"
 #include <math.h>
 #include <stdlib.h>
@@ -29,14 +30,47 @@ static void equator(Params& p, float longitude, float south=0) {
     }
 }
 
-static bool run(bool detail, bool uhd, bool benchmark) {
+// Populate reversed-Z sea depth for the RSS horizon test. Near the limb
+// even adjacent rays can see very different ground distances.
+static bool seaDepth(ID3D11Device* device, ID3D11DeviceContext* ctx,
+                     ID3D11Texture2D* z, float pitch, double height) {
+    D3D11_TEXTURE2D_DESC info;
+    z->GetDesc(&info);
+    const UINT w=info.Width,h=info.Height;
+    const double radius=6371000, c=cos(pitch), s=sin(pitch);
+    const double offset=height*(2*radius+height);
+    float* data=(float*)calloc(w*h,sizeof(float));
+    if (!data) return false;
+    for(UINT y=0;y<h;y++) {
+        double v=(h*.5-(y+.5))*1.08/h;
+        double along=-(radius+height)*(s+v*c);
+        if (along<=0) continue;
+        for(UINT x=0;x<w;x++) {
+            double u=(x+.5-w*.5)*1.08/h;
+            double disc=along*along-(1+u*u+v*v)*offset;
+            if (disc<=0) continue;
+            double depth=offset/(along+sqrt(disc));
+            data[y*w+x]=float((.1/depth-.1/3000000)/(1-.1/3000000));
+        }
+    }
+    D3D11_SUBRESOURCE_DATA initial={data,UINT(w*sizeof(float)),0};
+    Ref<ID3D11Texture2D> sea;
+    HRESULT created=device->CreateTexture2D(&info,&initial,&sea.p);
+    free(data);
+    CHECK(created);
+    ctx->CopyResource(z,sea.p);
+    return true;
+}
+
+static bool run(bool detail, bool uhd, bool benchmark, bool sweep, bool sequence, bool limb, bool wind) {
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL level;
     CHECK(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
                             &device.p,&level,&ctx.p));
     // Two extra pixels per edge cover the native 5x5 resolve.
-    const int w=uhd ? 1924 : (detail || benchmark) ? 1920 : 960, h=uhd ? 1084 : (detail || benchmark) ? 1080 : 540;
+    const int w=sequence ? 2560 : uhd ? 1924 : (detail || benchmark) ? 1920 : 960;
+    const int h=sequence ? 1440 : uhd ? 1084 : (detail || benchmark) ? 1080 : 540;
     D3D11_TEXTURE2D_DESC info={};
     info.Width=w;info.Height=h;info.MipLevels=info.ArraySize=info.SampleDesc.Count=1;
     info.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -49,14 +83,75 @@ static bool run(bool detail, bool uhd, bool benchmark) {
     info.Usage=D3D11_USAGE_STAGING; info.BindFlags=0; info.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     CHECK(device->CreateTexture2D(&info,nullptr,&read.p));
     info.Usage=D3D11_USAGE_DEFAULT; info.CPUAccessFlags=0;
-    info.Format=DXGI_FORMAT_D24_UNORM_S8_UINT; info.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+    info.Format=limb ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D24_UNORM_S8_UINT; info.BindFlags=D3D11_BIND_DEPTH_STENCIL;
     CHECK(device->CreateTexture2D(&info,nullptr,&z.p));
     CHECK(device->CreateDepthStencilView(z.p,nullptr,&dsv.p));
     char* noise=readFile(".build/billow.raw");
     char* src=readFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl");
     if(!Setup(color.p,noise,src)) return false;
     free(noise);free(src);
+    Ref<ID3D11Query> clock;
+    if (benchmark) {
+        D3D11_QUERY_DESC q={D3D11_QUERY_TIMESTAMP_DISJOINT,0};
+        CHECK(device->CreateQuery(&q,&clock.p));
+        q.Query=D3D11_QUERY_TIMESTAMP;
+        for(auto& t:stamps) CHECK(device->CreateQuery(&q,&t.p));
+    }
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
+    if (sequence) {
+        // Include a slow tilt after settling. The lower view also moves in
+        // the weather frame at 16 m/s with a simulated 50 Hz update.
+        const int tilt=wind ? 144 : 80;
+        const int crop=wind ? 336 : 480;
+        const float altitude=wind ? 5200.f : 11000.f;
+        const int steps[]={48,32,96};
+        for(int budget:steps) {
+            if (wind && budget==96) continue;
+            char name[80];
+            snprintf(name,sizeof name,".build/%s%d.rgba",wind ? "wind" : limb ? "limb" : "sequence",budget);
+            FILE* file=fopen(name,"wb");
+            if (!file) return false;
+            int div=budget==96 ? 1 : 2;
+            for(int k=0;k<tilt+48;k++) {
+                float pitch=(wind ? -.233f : -.115f)+.0008f*(k<tilt ? 0 : k<tilt+24 ? k-tilt : 24);
+                float c=cosf(pitch),s=sinf(pitch);
+                Params p={{0,6371000+altitude,0,6371000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,3000000},
+                    {0,s,c,0},{.6f,.09f,sqrtf(.64f-.09f*.09f),.25f},
+                    {1350,6900,.36f,.0017f},{1.65f,float(budget),0,0},{float(div),0,0,12500},{.45f,.65f}};
+                const float sky[]={.16f,.31f,.45f,1};
+                const float daylight[]={.33f,.47f,.56f,1};
+                if (wind) {
+                    p.camera[0]=.32f*k;
+                    p.style[2]=.00000582f*k;
+                }
+                ctx->ClearRenderTargetView(target.p,wind ? daylight : sky);
+                if (limb) {
+                    if ((k==0 || (k>tilt && k<=tilt+24)) && !seaDepth(device.p,ctx.p,z.p,pitch,altitude)) return false;
+                } else ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
+                if(k>=32) ctx->Begin(clock.p);
+                int id=budget*1000+k;
+                SubmitFrame(id,(float*)&p); drawEvent(id);
+                if(strncmp(message,"Rendering",9)) return false;
+                if(k>=32) ctx->End(clock.p);
+                if(k<32) continue;
+                ctx->CopyResource(read.p,color.p);
+                D3D11_MAPPED_SUBRESOURCE map;
+                CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
+                UINT64 a,b;
+                if(ctx->GetData(clock.p,&data,sizeof data,0)!=S_OK || data.Disjoint ||
+                   ctx->GetData(stamps[0].p,&a,sizeof a,0)!=S_OK ||
+                   ctx->GetData(stamps[4].p,&b,sizeof b,0)!=S_OK) return false;
+                printf("%d %d %.4f\n",budget,k,1000.*(b-a)/data.Frequency);
+                for(int y=crop;y<crop+640;y++)
+                    if(fwrite((char*)map.pData+y*map.RowPitch+640*4,4,1280,file)!=1280) return false;
+                ctx->Unmap(read.p,0);
+            }
+            fclose(file);
+            puts(message); fflush(stdout);
+        }
+        return true;
+    }
     struct View { float height, pitch; };
     const View views[]={
         {80,.33f},{2600,.04f},{7150,-.32f},{120000,-.78f},{1400000,-1.5708f},{180,.25f},{80,.33f},
@@ -70,8 +165,15 @@ static bool run(bool detail, bool uhd, bool benchmark) {
     const int stills=int(sizeof views/sizeof views[0]);
     // Revisit the close-up at the shipped resolution. Settle, pitch up
     // twelve screen pixels, cover the camera, then skip one render event.
+    const int budgets[]={0,8,16,32,48,128};
+    if (benchmark) puts("override divisor view sun_ms trace_ms history_ms composite_ms");
+    for(int bi=0;bi<(sweep ? 6 : 1);bi++)
+    for(int div=1;div<=(benchmark && !sweep ? 4 : 1);div++)
     for(int frame=0;frame<stills+76;frame++) {
-        if (benchmark && frame!=2 && frame!=3 && frame!=4 && frame!=8 && frame!=9 && frame!=10 && frame!=91) continue;
+        int budget=budgets[bi];
+        if (sweep && frame==91) continue;
+        if (benchmark && frame!=0 && frame!=2 && frame!=5 && frame!=8 && frame!=19 && frame!=26 && frame!=89 && frame!=91 && frame!=27) continue;
+        if (div>1 && frame!=0 && frame!=8 && frame!=26 && frame!=89) continue;
         if (uhd && frame!=26 && frame!=27 && frame!=53 && frame!=79 && frame!=88 && frame!=89) continue;
         if (detail && frame!=19 && frame!=22 && frame!=26 && frame!=27 && frame!=53 && frame!=79 && frame!=88 && frame!=89) continue;
         const int j=frame-stills;
@@ -305,9 +407,11 @@ static bool run(bool detail, bool uhd, bool benchmark) {
             continue;
         }
         const char* modes[]={"default","native","fine"};
-        LARGE_INTEGER freq,begin,end;
-        if(benchmark) QueryPerformanceFrequency(&freq);
-        const int runs=benchmark ? 12 : detail ? 3 : 1;
+        if(benchmark) {
+            p.options[0]=float(div);
+            p.style[3]=0;
+        }
+        const int runs=benchmark ? 28 : detail ? 3 : 1;
         for(int mode=0; mode<runs; mode++) {
             // Settle both weather textures before comparing individual
             // frames. Leave the time warp frame cold to test the preview.
@@ -323,8 +427,14 @@ static bool run(bool detail, bool uhd, bool benchmark) {
             }
             if(benchmark) {
                 count=mode==0 ? 24 : 1;
-                id=frame*100+mode;
-                QueryPerformanceCounter(&begin);
+                id=frame*100+(mode ? 23+mode : 0);
+                if (frame==27) {
+                    // Constant translation across a nearby cloud bank.
+                    p.camera[0]+=25;
+                    p.style[1]=80;
+                }
+                if (budget) p.style[1]=float(budget);
+                if (mode) ctx->Begin(clock.p);
             }
             for(int k=0;k<count;k++) {
                 ctx->ClearRenderTargetView(target.p,sky);
@@ -332,6 +442,7 @@ static bool run(bool detail, bool uhd, bool benchmark) {
                 SubmitFrame(id+k,(float*)&p); drawEvent(id+k);
                 if(strncmp(message,"Rendering",9)) return false;
             }
+            if(benchmark && mode) ctx->End(clock.p);
             if(frame>=90 && !strstr(message,frame==99 || frame==100 ? "mode transition" : "mode orbit")) {
                 strcpy(message,"Incorrect orbital handoff"); return false;
             }
@@ -343,14 +454,26 @@ static bool run(bool detail, bool uhd, bool benchmark) {
             ctx->CopyResource(read.p,color.p);
             D3D11_MAPPED_SUBRESOURCE map;
             CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
-            // Synchronize with GPU completion before stopping the clock.
+            // Map above waits for GPU completion. Timestamps exclude readback.
             if(benchmark) {
-                QueryPerformanceCounter(&end);
-                if(mode>=4) printf("Frame %d %.3f ms\n",frame,1000.*(end.QuadPart-begin.QuadPart)/freq.QuadPart);
+                if(mode) {
+                    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
+                    UINT64 t[5];
+                    if(ctx->GetData(clock.p,&data,sizeof data,0)!=S_OK || data.Disjoint) return false;
+                    for(int k=0;k<5;k++)
+                        if(ctx->GetData(stamps[k].p,&t[k],sizeof(UINT64),0)!=S_OK) return false;
+                    if(mode>=10) {
+                        printf("%d %d %d",budget,div,frame);
+                        for(int k=1;k<5;k++) printf(" %.5f",1000.*(t[k]-t[k-1])/data.Frequency);
+                        puts("");
+                    }
+                }
+                if(mode+1==runs) { puts(message); fflush(stdout); }
                 if(mode+1<runs) { ctx->Unmap(read.p,0); continue; }
             }
             char path[80];
-            if(benchmark) snprintf(path,sizeof path,".build/bench%d.rgba",frame);
+            if(sweep) snprintf(path,sizeof path,".build/steps%d-%d.rgba",budget,frame);
+            else if(benchmark) snprintf(path,sizeof path,".build/bench%d-%d.rgba",div,frame);
             else if(detail) snprintf(path,sizeof path,".build/detail%d-%s.rgba",frame,modes[mode]);
             else snprintf(path,sizeof path,".build/view%d.rgba",frame);
             FILE* out=fopen(path,"wb");
@@ -363,8 +486,12 @@ static bool run(bool detail, bool uhd, bool benchmark) {
     return true;
 }
 int main(int argc, char** argv) {
+    bool wind=argc==2 && !strcmp(argv[1],"--wind");
+    bool limb=wind || (argc==2 && !strcmp(argv[1],"--limb"));
+    bool sequence=limb || (argc==2 && !strcmp(argv[1],"--sequence"));
+    bool sweep=argc==2 && !strcmp(argv[1],"--sweep");
     bool ok=run(argc==2 && !strcmp(argv[1],"--detail"), argc==2 && !strcmp(argv[1],"--uhd"),
-                argc==2 && !strcmp(argv[1],"--benchmark"));
+                sequence || sweep || (argc==2 && !strcmp(argv[1],"--benchmark")),sweep,sequence,limb,wind);
     puts(message);
     return !ok;
 }

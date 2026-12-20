@@ -371,7 +371,8 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
                     *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
     }
     h -= w.z;
-    if (h<=0 || h>=1.17 || w.x<.035) return tower;
+    // Outside these hard base/crown bounds taper is identically zero.
+    if (h<=.005 || h>=1.16 || w.x<.035) return tower;
     // Pull some of a cumulus crown down into its supporting stem.
     float stem = (1-w.y)*smoothstep(.23,.63,w.x);
     float3 up = normalize(p);
@@ -421,7 +422,7 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
         crown -= span*.57*stable*margin;
     }
 #endif
-    if (crown<=bottom+.025) return tower;
+    if (h<=bottom || h>=crown || crown<=bottom+.025) return tower;
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
     float mass = n.r + .36*(n.g-.48) + .66*(w.x-.5) - .506;
     mass += .083*organized*(group.a-.5)+.028*quiet;
@@ -490,7 +491,9 @@ float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
 float2 optical(float3 p, float4 w, Cell cell, float lod, float phase) {
-    float total=0, remote=0, dist=0, stride=lerp(33,141,lod)*style.x;
+    // Space shadow probes more widely as the footprint grows. Retain
+    // the full path budget for grazing rays and refresh weather sooner.
+    float total=0, remote=0, dist=0, stride=lerp(57,141,lod)*style.x;
     [loop] for (int i=0; i<15; ++i) {
         // Stagger the long shadow steps across pixels and history. Fixed
         // distances turn smooth cloud boundaries into nested contours.
@@ -499,10 +502,10 @@ float2 optical(float3 p, float4 w, Cell cell, float lod, float phase) {
         float h = altitude(q);
         if (h>=shellHeight() && dot(q,sun.xyz)>0) break;
         // A distant bank may have different coverage than the receiver.
-        if (i>=5 && (i&1)==1) w = weather(q);
+        if (i>=3 && (i&1)==1) w = weather(q);
         // Long strides sample a broad patch of cloud. Limit how much a
         // single unresolved tuft can darken the entire light path.
-        float rho = density(q,h,w,i<3,cell);
+        float rho = density(q,h,w,i<2,cell);
         float unresolved = smoothstep(160,1300,stride/style.x);
         float mass = rho*stride/(1+unresolved*.69*rho*stride*layer.w);
         // Fade the contribution of remote occluders behind a dense
@@ -511,7 +514,7 @@ float2 optical(float3 p, float4 w, Cell cell, float lod, float phase) {
         total += mass;
         if (total*layer.w>5) break;
         dist += stride;
-        stride = min(stride*1.79,1700*style.x);
+        stride = min(stride*2.18,2400*style.x);
     }
     // The last interval can overshoot the cutoff by several optical
     // depths. Bound the bounce term continuously at the same cutoff.
@@ -1283,10 +1286,10 @@ Result Volume(Raster r) {
         // lighting point on the first cloud even if a second bank is denser.
         float invSpan = rcp(max(.01,tb-ta));
         // Subdivide nearby long intervals before testing for a hit.
-        // Native rendering needs more samples because it has no history.
-        int samples = stride>90*style.x && jitter>smoothstep(.58,.86,lod) ? 2 : 1;
+        // Cap work near walls independently of output resolution.
+        int samples = stride>150*style.x && jitter>smoothstep(.58,.86,lod) ? 2 : 1;
         if (t<16000*style.x && inside>.1)
-            samples = min(options.x==1 ? 8 : 4,1+(int)(stride/((options.x==1 ? 45 : 66)*style.x)));
+            samples = min(4,1+(int)(stride/(72*style.x)));
         float ds = stride/samples;
         float travel = 0, opacity = 0;
         [loop] for (int j=0;j<samples;j++) {
@@ -1295,9 +1298,9 @@ Result Volume(Raster r) {
             float3 q = p+d*sampleT;
             float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
             float rho = density(q,altitude(q),w,sampleT<70000,cell);
-            // Refine only when the coarse step hits an opaque wall.
-            if (transmission>.14 && ds>69*style.x && rho*ds*layer.w>.105 && sampleT<38000*style.x) {
-                int count = ds<160*style.x ? 2 : 4;
+            // Refine visible, optically thick intervals before extinction saturates.
+            if (transmission>.25 && ds>105*style.x && rho*ds*layer.w>.105 && sampleT<38000*style.x) {
+                int count = ds<250*style.x ? 2 : 3;
                 float sub = ds/count;
                 [loop] for (int k=0;k<count;k++) {
                     float pos = t+j*ds+(k+.25+.5*phase)*sub;
@@ -1358,6 +1361,12 @@ Result Volume(Raster r) {
 // After baking, orbit.z selects the grid for both parts of the blend.
 int2 updateOffset(int stride) {
     int phase = int(temporal.y) % (stride*stride);
+    if (stride==4) {
+        // Each run of four samples covers all quadrants.
+        int2 quad = int2(phase&1,(phase^(phase>>1))&1);
+        int2 sub = int2((phase>>2)&1,(phase>>3)&1);
+        return quad*2+(sub^quad.yx);
+    }
     int y = phase/stride;
     return int2((phase+y)%stride,stride==3 ? (phase+2*y)%3 : y);
 }
@@ -1376,6 +1385,27 @@ Result March(Raster r) {
         v.guide.yz = lerp(v.guide.yz,shell.guide.yz,orbit.x);
     }
     return v;
+}
+
+// Bilinear reprojection applied repeatedly softens silhouettes during
+// slow pans. Approximate separable Catmull-Rom with the centre and four
+// side lobes, normalizing the five weights to preserve uniform colours.
+float4 sampleHistory(float2 uv,float2 size) {
+    float2 p=uv*size-.5;
+    float2 b=floor(p);
+    float2 f=p-b;
+    float2 a=-.5*f*(1-f)*(1-f);
+    float2 c=-.5*f*f*(1-f);
+    float2 m=1-a-c;
+    float2 u=(b+.5+f*(.5+f*(2-1.5*f))/m)/size;
+    float2 l=max(.5,b-.5)/size;
+    float2 h=min(size-.5,b+2.5)/size;
+    float4 sum=history.SampleLevel(wrapLinear,u,0)*(m.x*m.y);
+    sum+=history.SampleLevel(wrapLinear,float2(l.x,u.y),0)*(a.x*m.y);
+    sum+=history.SampleLevel(wrapLinear,float2(h.x,u.y),0)*(c.x*m.y);
+    sum+=history.SampleLevel(wrapLinear,float2(u.x,l.y),0)*(a.y*m.x);
+    sum+=history.SampleLevel(wrapLinear,float2(u.x,h.y),0)*(c.y*m.x);
+    return max(0,sum/(m.x+m.y-m.x*m.y));
 }
 
 Result Accumulate(Raster r) {
@@ -1402,6 +1432,7 @@ Result Accumulate(Raster r) {
     if (temporal.x==0) return o;
     float4 estimate=0;
     float2 guides=0;
+    float rangeWeight=0;
     float total=0;
     if (!fresh) guide.x=flightDepth(int2(r.uv*target.xy));
     // A thin cloud may fall between samples on one frame. Use only its
@@ -1435,24 +1466,38 @@ Result Accumulate(Raster r) {
         if (!inFront && abs(sampleGuide.x-guide.x)>.08*min(sampleGuide.x,guide.x)) k=0;
         estimate += k*c;
         guides += k*sampleGuide.yz;
+        if (range>0) rangeWeight+=k;
         total += k;
         if (range>0) nearest=min(nearest,range);
     }
     current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
     if (!fresh) {
         if (total<.0001) {
-            // No ray in the block has a bank in front of this depth
-            // island. Never borrow a shadow from the surface behind it.
-            o.light=0;
-            o.guide=float4(guide.x,0,0,0);
-            return o;
+            // A steep depth gradient at the limb can reject every sparse
+            // neighbour. Leave the fallback empty but still check history.
+            current=0;
+            guide.yz=0;
+            nearest=1e10;
+        } else {
+            current = estimate/total;
+            // A miss has zero opacity but no measured distance. Counting
+            // its weight in the range average puts distant wisps next to
+            // the camera and triggers a false parallax rejection in wind.
+            guide.y = guides.x/total;
+            guide.z = rangeWeight>.0001 ? guides.y/rangeWeight : 0;
         }
-        current = estimate/total;
-        guide.yz = guides/max(total,.0001);
         o.guide = guide;
     }
     o.light = current;
+    // An isolated miss is still an observation. For a sparse sky ray with
+    // no nearby cloud, use the previous range as a reprojection estimate.
+    bool sparse = orbit.z>=3;
     if (guide.z<=0) {
+        if (sparse && (nearest>=1e10 || nearest*dot(rayAt(r.uv),look.xyz)>guide.x)) {
+            float last = ranges.Load(int3(pixel,0)).z;
+            if (last<=0) return o;
+            nearest = last;
+        }
         if (nearest>=1e10 || nearest*dot(rayAt(r.uv),look.xyz)>guide.x) return o;
         guide.z=nearest;
         o.guide.z=nearest;
@@ -1470,15 +1515,32 @@ Result Accumulate(Raster r) {
     if (any(abs(ndc)>=1-1/size)) return o;
     float4 old = ranges.Load(int3(int2(uv*size),0));
     // Never reuse sky through a spacecraft or a newly uncovered surface.
-    if (old.z<=0 || abs(old.x-guide.x)>.08*min(old.x,guide.x)) return o;
+    if (old.z<=0) return o;
+    bool sameSurface = abs(old.x-guide.x)<=.08*min(old.x,guide.x);
+    // As the limb moves behind a bank, scene depth can jump between
+    // sky and ocean. Keep the bank only if it clears both surfaces.
+    float zNear = min(old.x,guide.x);
+    bool distant = zNear>30000;
+    if (!sameSurface && !(sparse && distant &&
+        max(old.z,guide.z)*dot(rayAt(r.uv),look.xyz)<.95*zNear)) return o;
     float mismatch = abs(old.z-length(v))/max(100,min(old.z,guide.z));
     float parallax = length(shift)*size.y/max(100,guide.z*length(dy.xyz));
     float confidence = 1-smoothstep(.12,.75,mismatch*saturate(parallax*.5));
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
+    float motion = length((uv-r.uv)*size);
+    [branch] if (sparse && motion>.005 && motion<3 && (old.z<.8*old.x || distant)) {
+        float4 cubic = sampleHistory(uv,size);
+        // Limit ringing and keep empty pixels transparent.
+        prior += clamp(cubic-prior,-.035,.035);
+        prior = prior.a>0 ? prior/max(1,prior.a) : 0;
+    }
 
     // Bound the old sample by today's neighbourhood when a foreground lobe
     // moves independently of the more distant cloud visible behind it.
-    prior = clamp(prior,lo-.025,hi+.025);
+    // A sparse neighbourhood rarely bounds thin wisps. Tighten the
+    // clamp only as motion increases, keeping the depth checks above.
+    float trust = sparse ? 1-smoothstep(.25,3,motion) : 0;
+    prior = lerp(clamp(prior,lo-.025,hi+.025),prior,trust);
     o.guide.w = min(temporal.x,old.w+1)*confidence;
     float weight = o.guide.w/(o.guide.w+1);
     if (!fresh) {
@@ -1486,7 +1548,7 @@ Result Accumulate(Raster r) {
         // Avoid integrating the spatial estimate as a fresh ray.
         weight = confidence;
         o.guide.w = old.w*confidence;
-        o.guide.y = lerp(guide.y,old.y,confidence);
+        o.guide.y = sameSurface ? lerp(guide.y,old.y,confidence) : guide.y;
         o.guide.z = lerp(guide.z,max(0,old.z-dot(shift,rayAt(r.uv))),confidence);
     }
     o.light = lerp(current,prior,weight);
@@ -1590,6 +1652,9 @@ float4 Resolve(Raster r) : SV_Target {
         float4 sampleCloud = cloud.Load(int3(pix,0));
         float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
         radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
+        // Widen the existing footprint for noisy, thin wisps only.
+        float lowBudget = (orbit.z>=3 && options.x>1) ? 1-smoothstep(48,80,style.y) : 0;
+        radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
         float k = exp2(-(options.x==1 ? full : radius)*dot(filter,filter));
         k /= 1+min(delta,1000)*24;
         if (options.x==1) {
