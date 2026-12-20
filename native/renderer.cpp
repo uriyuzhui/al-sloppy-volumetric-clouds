@@ -316,31 +316,34 @@ struct Renderer {
         return true;
     }
 
-    // A negative event immediately precedes the camera event when Unity
-    // has drawn the additive Waterfall meshes into a temporary color target.
+    // Unity supplies the actual emission texture. The active render target
+    // during a plugin event may already have switched back to camera color.
     Ref<ID3D11ShaderResourceView> plume;
-    UINT plumeId=0, plumeWidth=0, plumeHeight=0;
-    void capturePlume(UINT id) {
-        plume.clear();
-        Ref<ID3D11RenderTargetView> view;
-        immediate->OMGetRenderTargets(1,&view.p,nullptr);
-        if (!view.p) return;
-        D3D11_RENDER_TARGET_VIEW_DESC rt;
-        view->GetDesc(&rt);
-        if (rt.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D ||
-            rt.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT) return;
-        Ref<ID3D11Resource> texture;
-        view->GetResource(&texture.p);
-        D3D11_TEXTURE2D_DESC desc;
-        ((ID3D11Texture2D*)texture.p)->GetDesc(&desc);
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv={};
-        srv.Format=rt.Format;
-        srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels=1;
-        if (FAILED(device->CreateShaderResourceView(texture.p,&srv,&plume.p))) return;
-        plumeId=id;
-        plumeWidth=desc.Width;
-        plumeHeight=desc.Height;
+    ID3D11Texture2D* plumeTexture=nullptr; // held by the SRV
+    UINT plumeWidth=0, plumeHeight=0;
+    int plumeIds[32]={};
+    bool bindPlume(int id, ID3D11Texture2D* texture) {
+        if (texture!=plumeTexture) {
+            plume.clear();
+            plumeTexture=nullptr;
+            memset(plumeIds,0,sizeof plumeIds);
+            if (!texture) return true;
+            D3D11_TEXTURE2D_DESC desc;
+            texture->GetDesc(&desc);
+            if (desc.SampleDesc.Count!=1 ||
+                (desc.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                 desc.Format!=DXGI_FORMAT_R16G16B16A16_TYPELESS)) return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv={};
+            srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+            srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels=1;
+            if (FAILED(device->CreateShaderResourceView(texture,&srv,&plume.p))) return false;
+            plumeTexture=texture;
+            plumeWidth=desc.Width;
+            plumeHeight=desc.Height;
+        }
+        if (texture) plumeIds[id&31]=id;
+        return true;
     }
 
     bool draw(Params p, UINT id,const EarthRequest* request) {
@@ -456,9 +459,6 @@ struct Renderer {
                 distanceSquared(p.up,previous.up)<.0004f &&
                 distanceSquared(p.right,previous.right)<.0004f ? 3 : 2;
         }
-        p.orbit[2]=stride>1 ? float(stride) : 0.f;
-        // Pause still renders the game and its UI. Reuse a converged
-        // cloud image only for an unchanged local view and weather.
         // On settled views with enough spatial support, spread a refresh
         // over 16 frames. Keep denser updates on motion and while settling
         // the paused image (the pause cache only waits twelve frames).
@@ -468,6 +468,9 @@ struct Renderer {
             distanceSquared(p.up,previous.up)<.000004f &&
             distanceSquared(p.right,previous.right)<.000004f)
             stride=4;
+        p.orbit[2]=stride>1 ? float(stride) : 0.f;
+        // Pause still renders the game and its UI. Reuse a converged
+        // cloud image only for an unchanged local view and weather.
         // Re-read scene depth and resolve every frame for foreground FX.
         bool still=paused && filter && age &&
             !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
@@ -476,19 +479,19 @@ struct Renderer {
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
         bool reuse=stillFrames==12;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+        ASVC_STAMP(0);
         if (lightMap && !reuse) {
             D3D11_VIEWPORT tile={0,0,256,256,0,1};
             ctx->RSSetViewports(1,&tile);
-        ASVC_STAMP(0);
             ctx->OMSetRenderTargets(1,&sunlight.write.p,nullptr);
             ctx->PSSetShader(transmission.p,nullptr,0);
             ctx->Draw(3,0);
         }
         D3D11_VIEWPORT viewport={0,0,(float)rw,(float)rh,0,1};
+        ASVC_STAMP(1);
         ctx->RSSetViewports(1,&viewport);
         UINT output=reuse ? head : 1-head;
         if (!single && !reuse) {
-        ASVC_STAMP(1);
             ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
             ctx->OMSetRenderTargets(2,targets,nullptr);
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
@@ -498,10 +501,10 @@ struct Renderer {
             }
             ctx->PSSetShader(orbital ? orbit.p : march.p,nullptr,0);
             ctx->Draw(3,0);
+            ASVC_STAMP(2);
             if (filter) {
                 if (stride>1) ctx->RSSetViewports(1,&viewport);
                 ID3D11RenderTargetView* next[]={history[1-head].write.p,ranges[1-head].write.p};
-            ASVC_STAMP(2);
                 ctx->OMSetRenderTargets(2,next,nullptr);
                 ID3D11ShaderResourceView* inputs[]={color.read.p,meta.read.p,history[head].read.p,ranges[head].read.p};
                 ctx->PSSetShaderResources(3,4,inputs);
@@ -510,23 +513,23 @@ struct Renderer {
             }
         }
         viewport.Width=(float)w; viewport.Height=(float)h;
+        if (single || reuse) ASVC_STAMP(2);
+        ASVC_STAMP(3);
         ctx->RSSetViewports(1,&viewport);
         ctx->OMSetRenderTargets(1,&screen.p,nullptr);
         ctx->OMSetBlendState(blend.p,nullptr,~0u);
-        if (single || reuse) ASVC_STAMP(2);
-        ASVC_STAMP(3);
         ID3D11ShaderResourceView* results[]={filter ? history[output].read.p : color.read.p,
                                             filter ? ranges[output].read.p : meta.read.p};
         if (!single) ctx->PSSetShaderResources(3,2,results);
-        bool restore=plume.p && plumeId==id && plumeWidth==w && plumeHeight==h && !single;
+        bool restore=plume.p && plumeIds[id&31]==int(id) && plumeWidth==w && plumeHeight==h && !single;
         if (restore) ctx->PSSetShaderResources(11,1,&plume.p);
         ctx->PSSetShader(single ? direct.p : resolve.p,nullptr,0);
         ctx->Draw(3,0);
         Ref<ID3D11CommandList> commands;
+        ASVC_STAMP(4);
         CHECK(ctx->FinishCommandList(FALSE,&commands.p));
         immediate->ExecuteCommandList(commands.p,TRUE);
         usingEarth=request!=nullptr;
-        ASVC_STAMP(4);
         coarse=previewEarth;
         if (earth) {
             earth->schedule=request ? pending : asvc_weather::Schedule{};
@@ -559,10 +562,7 @@ static bool ready;
 
 static void __stdcall drawEvent(int id) {
     Guard lock;
-    if (id<0) {
-        if (ready) renderer.capturePlume(0u-(UINT)id);
-        return;
-    }
+    if (id<0) return;
     int slot=id&31;
     if (ready && ids[slot]==id && !renderer.draw(frames[slot],(UINT)id,earthFrames[slot] ? &requests[slot] : nullptr)) {
         // A recording can fail after writing a strip. Discard all pending
@@ -576,7 +576,7 @@ static void __stdcall drawEvent(int id) {
         renderer.epoch[0]=renderer.epoch[1]=INT64_MIN;
         renderer.age=0;
     }
-    renderer.plume.clear();
+    if (ids[slot]==id) renderer.plumeIds[slot]=0;
 }
 // Compile the requested shader set once on cold entry. The Earth shader
 // also contains the procedural path for bodies without an active provider.
@@ -616,6 +616,10 @@ API void* SetupEarth(ID3D11Resource* anchor,const void* bytes,const char* src,co
 API int Reload(const char* src) {
     Guard lock;
     return ready && renderer.shaders(src,renderer.earth);
+}
+API int SubmitExhaust(int id, ID3D11Texture2D* texture) {
+    Guard lock;
+    return ready && (!texture || (id>0 && ids[id&31]==id)) && renderer.bindPlume(id,texture);
 }
 API void SubmitFrame(int id, const float* values) {
     Guard lock;

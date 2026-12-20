@@ -23,6 +23,8 @@ namespace asvc
         static extern IntPtr GetProcAddress(IntPtr module, string name);
 
         internal delegate IntPtr SetupProc(IntPtr texture, byte[] noise, string shader);
+        internal delegate int ExhaustProc(int id, IntPtr texture);
+        internal static ExhaustProc SubmitExhaust;
         internal delegate int ReloadProc(string shader);
         internal delegate void SubmitProc(int id, float[] values);
         internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
@@ -46,6 +48,7 @@ namespace asvc
             if (dll == IntPtr.Zero) throw new IOException("Could not load " + path);
             Setup = Bind<SetupProc>(dll,"Setup");
             Reload = Bind<ReloadProc>(dll,"Reload");
+            SubmitExhaust = Bind<ExhaustProc>(dll,"SubmitExhaust");
             Submit = Bind<SubmitProc>(dll,"SubmitFrame");
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
@@ -203,15 +206,17 @@ namespace asvc
         float nextMenuSearch;
         bool rss;
         Vessel plumeVessel;
-        readonly List<MeshRenderer> meshes = new List<MeshRenderer>();
-        readonly List<MeshRenderer> plumes = new List<MeshRenderer>();
-        float nextPlumeSearch;
-        int Exhaust;
+        readonly List<Renderer> meshes = new List<Renderer>();
+        readonly List<Renderer> plumes = new List<Renderer>();
+        readonly List<Material> materials = new List<Material>();
+        float nextPlumeSearch, lastExhaust;
+        RenderTexture emission;
+        IntPtr emissionPtr;
+        string exhaustStatus;
 
         void Start()
         {
             DontDestroyOnLoad(gameObject);
-            Exhaust = Shader.PropertyToID("_ASVCExhaust");
             try
             {
                 if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11 ||
@@ -301,6 +306,7 @@ namespace asvc
             }
             SetPausedRendering(active && profile.reducePausedRendering &&
                 HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
+            if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
             EnsureToolbar();
             if (Time.realtimeSinceStartup < nextPoll) return;
             nextPoll = Time.realtimeSinceStartup + 1;
@@ -510,48 +516,109 @@ namespace asvc
             Attach(cam,false,CameraEvent.BeforeForwardAlpha);
         }
 
+        static bool IsEmission(Material material)
+        {
+            if (material == null || material.shader == null) return false;
+            string name = material.shader.name;
+            return name.StartsWith("Waterfall/Additive",StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("Waterfall/Billboard (Additive",StringComparison.OrdinalIgnoreCase);
+        }
+
+        void FindPlumes(Component root)
+        {
+            root.GetComponentsInChildren<Renderer>(true,meshes);
+            foreach (Renderer mesh in meshes)
+            {
+                if (mesh == null) continue;
+                mesh.GetSharedMaterials(materials);
+                foreach (Material material in materials)
+                {
+                    if (!IsEmission(material)) continue;
+                    if (!plumes.Contains(mesh)) plumes.Add(mesh);
+                    break;
+                }
+            }
+            materials.Clear();
+            meshes.Clear();
+        }
+
+        void ReleaseExhaust()
+        {
+            if (emission == null) return;
+            Native.SubmitExhaust(0,IntPtr.Zero);
+            Destroy(emission);
+            emission = null;
+            emissionPtr = IntPtr.Zero;
+        }
+
+        bool BindExhaust(Camera cam)
+        {
+            int w=cam.pixelWidth, h=cam.pixelHeight;
+            if (w<=0 || h<=0) return false;
+            if (emission == null || !emission.IsCreated() || emission.width!=w || emission.height!=h)
+            {
+                ReleaseExhaust();
+                emission = new RenderTexture(w,h,0,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear);
+                emission.name = "ASVC Waterfall emission";
+                if (!emission.Create()) return false;
+                emissionPtr = emission.GetNativeTexturePtr();
+            }
+            lastExhaust=Time.realtimeSinceStartup;
+            return emissionPtr!=IntPtr.Zero && Native.SubmitExhaust(sequence,emissionPtr)!=0;
+        }
+
+        void ReportExhaust(string state)
+        {
+            if (state==exhaustStatus) return;
+            exhaustStatus=state;
+            Debug.Log(Prefix+"Waterfall "+state+", additive renderers "+plumes.Count);
+        }
+
         // Replay only additive emission against the same opaque depth.
-        // The normal Waterfall draws, distortion and material queues stay intact.
-        bool CaptureExhaust(Camera cam)
+        // Leave distortion, alpha effects and Waterfall's own queues intact.
+        void CaptureExhaust(Camera cam)
         {
             Vessel vessel = FlightGlobals.ActiveVessel;
-            if (vessel == null || !profile.restoreExhaust || profile.diagnostics != 0 ||
-                (cam.allowMSAA && QualitySettings.antiAliasing > 1 &&
-                 cam.actualRenderingPath != RenderingPath.DeferredShading)) return false;
+            if (vessel == null || !profile.restoreExhaust || profile.diagnostics != 0) return;
+            if (cam.allowMSAA && QualitySettings.antiAliasing > 1 &&
+                cam.actualRenderingPath != RenderingPath.DeferredShading)
+            {
+                ReportExhaust("skipped for multisampled depth");
+                return;
+            }
             if (vessel != plumeVessel || Time.realtimeSinceStartup >= nextPlumeSearch)
             {
                 plumeVessel = vessel;
                 nextPlumeSearch = Time.realtimeSinceStartup+.5f;
                 plumes.Clear();
-                vessel.GetComponentsInChildren<MeshRenderer>(true,meshes);
-                foreach (MeshRenderer mesh in meshes)
-                {
-                    Material m = mesh.sharedMaterial;
-                    if (m != null && m.shader != null &&
-                        m.shader.name.StartsWith("Waterfall/Additive",StringComparison.Ordinal))
-                        plumes.Add(mesh);
-                }
-                meshes.Clear();
+                FindPlumes(vessel);
+                // Physics can put individual parts outside the vessel hierarchy.
+                foreach (Part part in vessel.parts)
+                    if (part!=null && !part.transform.IsChildOf(vessel.transform) &&
+                        part.Modules.Contains("ModuleWaterfallFX")) FindPlumes(part);
             }
             bool started = false;
-            foreach (MeshRenderer mesh in plumes)
+            foreach (Renderer mesh in plumes)
             {
                 if (mesh == null || !mesh.enabled || !mesh.gameObject.activeInHierarchy ||
                     (cam.cullingMask & (1 << mesh.gameObject.layer)) == 0) continue;
-                Material m = mesh.sharedMaterial;
-                if (m == null || m.shader == null ||
-                    !m.shader.name.StartsWith("Waterfall/Additive",StringComparison.Ordinal)) continue;
-                if (!started)
+                mesh.GetSharedMaterials(materials);
+                for (int index=0;index<materials.Count;index++)
                 {
-                    buffer.GetTemporaryRT(Exhaust,-1,-1,0,FilterMode.Point,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear);
-                    buffer.SetRenderTarget(new RenderTargetIdentifier(Exhaust),BuiltinRenderTextureType.CameraTarget);
-                    buffer.ClearRenderTarget(false,true,Color.clear);
-                    started = true;
+                    Material material=materials[index];
+                    if (!IsEmission(material)) continue;
+                    if (!started)
+                    {
+                        if (!BindExhaust(cam)) { ReportExhaust("texture binding failed"); return; }
+                        buffer.SetRenderTarget(new RenderTargetIdentifier(emission),BuiltinRenderTextureType.CameraTarget);
+                        buffer.ClearRenderTarget(false,true,Color.clear);
+                        started = true;
+                    }
+                    buffer.DrawRenderer(mesh,material,index,0);
                 }
-                buffer.DrawRenderer(mesh,m,0,0);
             }
-            if (started) buffer.IssuePluginEvent(render,-sequence);
-            return started;
+            materials.Clear();
+            ReportExhaust(started ? "capturing" : "no active meshes");
         }
 
         void Prepare(Camera cam)
@@ -650,10 +717,9 @@ namespace asvc
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
-            bool exhaust = flight && CaptureExhaust(cam);
+            if (flight) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
-            if (exhaust) buffer.ReleaseTemporaryRT(Exhaust);
             stage = drawStage;
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
@@ -674,6 +740,7 @@ namespace asvc
             Camera.onPreCull -= Prepare;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
+            ReleaseExhaust();
         }
     }
 }

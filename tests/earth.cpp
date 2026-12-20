@@ -171,7 +171,9 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
                 const float red[]={.125f,0,0,0};
                 ctx->OMSetRenderTargets(1,&emission.write.p,dsv.p);
                 ctx->ClearRenderTargetView(emission.write.p,red);
-                drawEvent(-id);
+                Ref<ID3D11Resource> texture;
+                emission.write->GetResource(&texture.p);
+                EXPECT(SubmitExhaust(id,(ID3D11Texture2D*)texture.p));
                 ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
             }
             drawEvent(id);
@@ -374,6 +376,7 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
         withPlume=false;
         ++id;
         EXPECT(draw(12000,false,1,"engine-off",false) && hash==baseline);
+        EXPECT(SubmitExhaust(0,nullptr) && !renderer.plume.p);
         for (int divisor=1;divisor<=4;divisor++) {
             testDiv=divisor;
             EXPECT(draw(12000,false,1,nullptr,false));
