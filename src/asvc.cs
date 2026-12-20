@@ -323,9 +323,42 @@ namespace asvc
                     else Debug.Log(Prefix + "Updated shaders");
                 }
                 string current = Native.Report();
+                if (show) RefreshStats(current);
                 if (status != current) { status = current; Debug.Log(Prefix + current); }
             }
             catch (Exception ex) { Debug.LogError(Prefix + ex); }
+        }
+
+        string stats;
+        float statsTime;
+        int statsFrames;
+        double cameraAltitude;
+        float cameraFov;
+
+        // Use the existing one-second poll. IMGUI only draws the cached text.
+        void RefreshStats(string report)
+        {
+            float now = Time.realtimeSinceStartup;
+            int frames = Time.renderedFrameCount;
+            float elapsed = now-statsTime;
+            string fps = elapsed > .1f ? ((frames-statsFrames)/elapsed).ToString("F1") : "--";
+            statsTime = now;
+            statsFrames = frames;
+            stats = "Renderer   " + fps + " FPS";
+            if (!active || sequence == 0 || Time.frameCount-lastFrame > OnDemandRendering.renderFrameInterval+1)
+            {
+                stats += active ? "   Waiting for camera" : "   Clouds disabled";
+                return;
+            }
+            stats += String.Format(CultureInfo.InvariantCulture,
+                "   {0:F2} km   FOV {1:F1} deg   {2} steps", cameraAltitude*.001, cameraFov, frame[25]);
+            if (!report.StartsWith("Rendering ", StringComparison.Ordinal))
+            {
+                stats += "\n" + report.Substring(0, Math.Min(100, report.Length));
+                return;
+            }
+            stats += "\n" + report.Replace(" color ", "\nColor ").Replace(" history ", "\nHistory ")
+                                  .Replace(" weather ", "\nWeather ");
         }
 
         ApplicationLauncherButton button;
@@ -402,7 +435,12 @@ namespace asvc
                 icon.Apply();
             }
             button=ApplicationLauncher.Instance.AddModApplication(
-                delegate { show=true; },delegate { show=false; },null,null,null,null,
+                delegate {
+                    statsTime=Time.realtimeSinceStartup;
+                    statsFrames=Time.renderedFrameCount;
+                    stats="Renderer   Sampling...";
+                    show=true;
+                },delegate { show=false; },null,null,null,null,
                 ApplicationLauncher.AppScenes.FLIGHT | ApplicationLauncher.AppScenes.MAPVIEW |
                 ApplicationLauncher.AppScenes.SPACECENTER | ApplicationLauncher.AppScenes.TRACKSTATION,icon);
         }
@@ -410,7 +448,7 @@ namespace asvc
         void OnGUI()
         {
             if (!show || button==null || values==null) return;
-            panel.height=Mathf.Min(530,Screen.height-20);
+            panel.height=Mathf.Min(620,Screen.height-20);
             panel.x=Mathf.Clamp(panel.x,0,Mathf.Max(0,Screen.width-panel.width));
             panel.y=Mathf.Clamp(panel.y,0,Mathf.Max(0,Screen.height-panel.height));
             panel=GUILayout.Window(GetInstanceID(),panel,DrawPanel,"ASVC   /   "+Path.GetFileName(configPath));
@@ -421,7 +459,7 @@ namespace asvc
             GUILayout.Label("Alt+C   Toggle clouds");
             active=GUILayout.Toggle(active,"Clouds enabled");
             GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(panel.height-210));
+            scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-300)));
             for (int i=0;i<keys.Length-(rss?0:2);i++) {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
@@ -435,6 +473,7 @@ namespace asvc
             if (GUILayout.Button("Reload config")) ReloadPanel();
             if (GUILayout.Button("Close")) { show=false; button.SetFalse(false); }
             GUILayout.EndHorizontal();
+            GUILayout.Box(stats, GUILayout.Width(370), GUILayout.Height(100));
             GUI.DragWindow(new Rect(0,0,panel.width,24));
         }
 
@@ -672,6 +711,7 @@ namespace asvc
             // disabled effect, or a camera that did not render last frame.
             int gap = Time.frameCount - lastFrame;
             if (first || (gap != 1 && !(hold && gap == OnDemandRendering.renderFrameInterval))) ++sequence;
+            if (show) { cameraAltitude=offset.magnitude-body.Radius; cameraFov=cam.fieldOfView; }
             lastFrame = Time.frameCount;
             ++sequence;
             if (earthReady && profile.earthWeather && body.Radius > 6300000 && body.Radius < 6450000 &&
