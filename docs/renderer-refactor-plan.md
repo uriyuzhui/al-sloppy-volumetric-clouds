@@ -10,6 +10,10 @@
 
 **Tech stack:** Direct3D 11, shader model 5 pixel-shader passes only (no compute shaders, no new runtime dependencies), the single `asvc.hlsl` file, the standard-library-free C++ in `native/renderer.cpp`, and the existing offscreen harness in `tests/render.cpp`.
 
+> **Implementation status (2026-12-21, this branch).** Stage 0 is in place (`Configure(flags)` + `--flags N`, 7 profile stamps, archived baseline corpus).
+> Stage 1 shipped and is the default: a 128³ RG16F lighting volume (32 km extent, 250 m voxels, 16 slices/frame, double-buffered, key/drift/history-reset invalidation) replaces the 15-probe `optical()` march in `lighting()`; sky-occlusion probes stay procedural and hits nearer than 2.5–5 km keep the procedural march. Measured on the offscreen harness: mean GPU frame time −11.6%, p95 −3.2%, trace −13.0%, dense-cloud frames −40…−44% (all-divisor panel summary −14.8% mean, −16.3% p95); `tests/check.py` and `tests/check_sequence.py` pass unchanged.
+> Stage 2 (stored density cascades) and Stage 3 (fixed-resolution full grid) were prototyped behind bits 1 and 2 and **rejected by the gates**: full-grid procedural density costs 10.1× the settled sparse path (8.2× with the lighting volume), and the near-field fixtures (0.3 m/px edges, 22 px edge-width limit, 1080p wall grain) require sub-voxel procedural density that a feasible cascade cannot store. Both stay off by default. Stages 4–5 remain future work.
+
 ---
 
 ## 1. Why this refactor

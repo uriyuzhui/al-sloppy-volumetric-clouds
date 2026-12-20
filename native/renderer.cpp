@@ -27,7 +27,7 @@ template<class T> struct Ref {
 
 // Only the offscreen harness records pass boundaries. No runtime queries.
 #ifdef ASVC_PROFILE
-static Ref<ID3D11Query> stamps[5];
+static Ref<ID3D11Query> stamps[7];
 #define ASVC_STAMP(i) do { if (stamps[i].p) ctx->End(stamps[i].p); } while(0)
 #else
 #define ASVC_STAMP(i) ((void)0)
@@ -39,12 +39,19 @@ struct Guard {
     ~Guard() { ReleaseSRWLockExclusive(&mutex); }
 };
 static char message[4096] = "Waiting for camera";
+// Development switch (Configure): bit0 lighting volume, bit1 density field,
+// bit2 fixed-resolution integration, bit3 shell unification, bit4 STBN.
+// Default: the lighting volume (stage 1), which passed its gates.
+static int experiment = 1;
 struct Params {
     float camera[4], right[4], up[4], forward[4], sun[4], layer[4], style[4], options[4];
     float effects[4]; // shaft strength, ground reflection, tile offset XY
     float target[4]; // filled on the render thread
     float oldCamera[4], oldRight[4], oldUp[4], oldForward[4], temporal[4];
     float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
+    // Stored-field volumes, written on the render thread only (C# never submits these).
+    float lightGrid[4], lightInfo[4];        // lighting volume origin+extent, slice/valid state
+    float grid0[4], grid1[4], fieldInfo[4];  // density cascades (reserved for the field stage)
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -67,6 +74,42 @@ struct Target {
         CHECK(device->CreateShaderResourceView(texture.p,nullptr,&read.p));
         return true;
     }
+};
+
+// 3D storage for the stored-field passes (lighting volume, density cascades).
+struct Volume {
+    Ref<ID3D11Texture3D> texture;
+    Ref<ID3D11ShaderResourceView> read;
+    void clear() { read.clear(); texture.clear(); }
+    bool create(ID3D11Device* device, UINT n, DXGI_FORMAT format, UINT mips=1) {
+        D3D11_TEXTURE3D_DESC info = {};
+        info.Width=info.Height=info.Depth=n;
+        info.MipLevels=mips; info.Format=format;
+        info.Usage=D3D11_USAGE_DEFAULT;
+        info.BindFlags=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        CHECK(device->CreateTexture3D(&info,nullptr,&texture.p));
+        read.clear();
+        CHECK(device->CreateShaderResourceView(texture.p,nullptr,&read.p));
+        return true;
+    }
+    // Render target for one Z slice of the given mip level.
+    bool slice(ID3D11Device* device, DXGI_FORMAT format, UINT mip, UINT z, Ref<ID3D11RenderTargetView>& view) {
+        D3D11_RENDER_TARGET_VIEW_DESC r = {};
+        r.Format=format;
+        r.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE3D;
+        r.Texture3D.MipSlice=mip; r.Texture3D.FirstWSlice=z; r.Texture3D.WSize=1;
+        CHECK(device->CreateRenderTargetView(texture.p,&r,&view.p));
+        return true;
+    }
+};
+
+// Camera-anchored lighting grid state. A rebuild writes the inactive buffer
+// and is published only after the command list that filled it has executed.
+struct LightState {
+    bool bound = false;
+    int active = 0, build = -1, slices = 0;
+    float origin[3] = {};
+    float phase = 0, blend = 0, sun[3] = {}, cover = 0, scale = 0, radius = 0, earth = 0;
 };
 
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob) {
@@ -103,16 +146,24 @@ struct Renderer {
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
     Ref<ID3D11PixelShader> transmission, march, accumulate, resolve;
-    Ref<ID3D11PixelShader> bake, orbit, direct;
+    Ref<ID3D11PixelShader> bake, orbit, direct, lightFill;
     Target atlas[2], preview;
     int readyStrips[2]={};
     int64_t epoch[2]={INT64_MIN,INT64_MIN};
     float atlasKey[3]={};
     Target sunlight, color, meta, history[2], ranges[2];
+    Volume lightVolume[2];
+    LightState lights;
     UINT width=0, height=0, head=0, age=0, lastId=0, stillFrames=0;
     bool temporal=false;
     Params previous = {};
     D3D11_TEXTURE2D_DESC last = {};
+    void resetHistory() {
+        age=0;
+        epoch[0]=epoch[1]=INT64_MIN;
+        stillFrames=0;
+        lights=LightState{};
+    }
 
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
         Ref<ID3D11PixelShader> generator;
@@ -121,16 +172,17 @@ struct Renderer {
             if (!compile(src,"WeatherProbe","ps_5_0",code)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
-        Ref<ID3DBlob> v, m, a, r, t, b, o, d;
+        Ref<ID3DBlob> v, m, a, r, t, b, o, d, l;
         if (!compile(src,"Triangle","vs_5_0",v) || !compile(src,"March","ps_5_0",m)
             || !compile(src,"Transmission","ps_5_0",t)
             || !compile(src,"Accumulate","ps_5_0",a)
             || !compile(src,"BakeWeather","ps_5_0",b)
             || !compile(src,"Orbit","ps_5_0",o)
             || !compile(src,"DirectOrbit","ps_5_0",d)
+            || !compile(src,"LightSlice","ps_5_0",l)
             || !compile(src,"Resolve","ps_5_0",r)) return false;
         Ref<ID3D11VertexShader> vs;
-        Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds;
+        Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds, ls;
         CHECK(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&bs.p));
         CHECK(device->CreatePixelShader(o->GetBufferPointer(),o->GetBufferSize(),nullptr,&os.p));
         CHECK(device->CreatePixelShader(d->GetBufferPointer(),d->GetBufferSize(),nullptr,&ds.p));
@@ -139,8 +191,9 @@ struct Renderer {
         CHECK(device->CreatePixelShader(m->GetBufferPointer(),m->GetBufferSize(),nullptr,&ps.p));
         CHECK(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ts.p));
         CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
+        CHECK(device->CreatePixelShader(l->GetBufferPointer(),l->GetBufferSize(),nullptr,&ls.p));
         transmission.take(light); vertex.take(vs); march.take(ps); accumulate.take(ts); resolve.take(rs);
-        bake.take(bs); orbit.take(os); direct.take(ds);
+        bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
         if (provider) {
             provider->generate.take(generator);
             provider->schedule={};
@@ -148,6 +201,7 @@ struct Renderer {
         }
         epoch[0]=epoch[1]=INT64_MIN;
         age=0;
+        lights=LightState{};
         return true;
     }
 
@@ -426,7 +480,8 @@ struct Renderer {
             p.temporal[3]=previewEarth ? 90.f : 360.f;
             p.orbit[1]=step.blend;
         }
-        if (!filter || !age || id!=lastId+1 || !continues(p)) age=0;
+        bool historyReset = !filter || !age || id!=lastId+1 || !continues(p);
+        if (historyReset) age=0;
         if (age) {
             memcpy(p.oldCamera,previous.camera,sizeof p.oldCamera);
             memcpy(p.oldRight,previous.right,sizeof p.oldRight);
@@ -444,9 +499,11 @@ struct Renderer {
         // rapid motion and diagnostic views. Bake passes borrow orbit.z,
         // so always set it again before tracing the blended flight image.
         UINT stride=1;
+        // Stored-field stages retire the moving sub-grid; the legacy sparse
+        // path stays available through Configure(0) for A/B captures.
         bool slow=request ? !previewEarth && fabs(request->time-earth->schedule.previous)<.5 :
             fabsf(p.style[2]-previous.style[2])<.00015f;
-        if (slow && filter && age>=2 &&
+        if (!(experiment & 4) && slow && filter && age>=2 &&
             distanceSquared(p.camera,previous.camera)<10000 &&
             distanceSquared(p.forward,previous.forward)<.0025f &&
             distanceSquared(p.up,previous.up)<.0025f &&
@@ -462,7 +519,7 @@ struct Renderer {
         // On settled views with enough spatial support, spread a refresh
         // over 16 frames. Keep denser updates on motion and while settling
         // the paused image (the pause cache only waits twelve frames).
-        if (stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
+        if (!(experiment & 4) && stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
             distanceSquared(p.camera,previous.camera)<64 &&
             distanceSquared(p.forward,previous.forward)<.000004f &&
             distanceSquared(p.up,previous.up)<.000004f &&
@@ -478,8 +535,83 @@ struct Renderer {
                           p.orbit[1]==previous.orbit[1]));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
         bool reuse=stillFrames==12;
-        ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+        // Lighting volume: a 64^3 camera-anchored grid evaluated once per
+        // voxel (LightSlice) instead of a 15-probe sun march per lit sample.
+        // Rebuilds write the inactive buffer a few slices per frame and are
+        // published only after the command list executes.
+        LightState next=lights;
+        // A history discontinuity (cut, warp, skipped event) must render the
+        // same procedural frame it always did: drop the published volume and
+        // abandon any half-built one, then rebuild from the new camera.
+        if (historyReset) { next.bound=false; next.build=-1; next.slices=0; }
+        const float lightExtent=32000.f;
+        const int lightN=128, lightBudget=16;
+        bool lightFilling=false;
+        if ((experiment & 1) && !single && !reuse && p.orbit[0] < 1.f) {
+            const float pitch=lightExtent*(1.f/lightN), half=lightExtent*.5f;
+            bool restart=historyReset;
+            if (historyReset) {
+                for (int i=0;i<3;i++)
+                    next.origin[i]=floorf(p.camera[i]/pitch+.5f)*pitch-half;
+            } else if (next.build < 0 && !next.bound) {
+                for (int i=0;i<3;i++)
+                    next.origin[i]=floorf(p.camera[i]/pitch+.5f)*pitch-half;
+                restart=true;
+            } else {
+                for (int i=0;i<3;i++)
+                    if (fabsf(p.camera[i]-(next.origin[i]+half)) > .18f*lightExtent) restart=true;
+                float ds=(p.sun[0]-next.sun[0])*(p.sun[0]-next.sun[0])
+                        +(p.sun[1]-next.sun[1])*(p.sun[1]-next.sun[1])
+                        +(p.sun[2]-next.sun[2])*(p.sun[2]-next.sun[2]);
+                if (!restart)
+                    restart=fabsf(p.style[2]-next.phase) > .015f || ds > 1e-4f ||
+                            fabsf(p.orbit[1]-next.blend) > .02f ||
+                            p.layer[2] != next.cover || p.style[0] != next.scale ||
+                            p.camera[3] != next.radius || p.temporal[3] != next.earth;
+                if (restart)
+                    for (int i=0;i<3;i++)
+                        if (fabsf(p.camera[i]-(next.origin[i]+half)) > .18f*lightExtent)
+                            next.origin[i]=floorf(p.camera[i]/pitch+.5f)*pitch-half;
+            }
+            if (restart) {
+                next.phase=p.style[2]; next.blend=p.orbit[1];
+                next.sun[0]=p.sun[0]; next.sun[1]=p.sun[1]; next.sun[2]=p.sun[2];
+                next.cover=p.layer[2]; next.scale=p.style[0];
+                next.radius=p.camera[3]; next.earth=p.temporal[3];
+                next.build=1-next.active; next.slices=0; next.bound=false;
+            }
+            lightFilling=next.build >= 0;
+        }
+        if (lightFilling && !lightVolume[0].read.p) {
+            for (int i=0;i<2;i++)
+                if (!lightVolume[i].create(device.p,lightN,DXGI_FORMAT_R16G16_FLOAT)) return false;
+        }
         ASVC_STAMP(0);
+        ASVC_STAMP(5);
+        if (lightFilling) {
+            D3D11_VIEWPORT tile={0,0,(float)lightN,(float)lightN,0,1};
+            ctx->RSSetViewports(1,&tile);
+            ctx->PSSetShader(lightFill.p,nullptr,0);
+            for (int k=0;k<lightBudget && next.slices<lightN;k++) {
+                for (int i=0;i<3;i++) p.lightGrid[i]=next.origin[i];
+                p.lightGrid[3]=lightExtent;
+                p.lightInfo[0]=(float)next.slices; p.lightInfo[1]=1.f/lightN; p.lightInfo[2]=(float)lightN; p.lightInfo[3]=0;
+                ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+                Ref<ID3D11RenderTargetView> slice;
+                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16_FLOAT,0,(UINT)next.slices,slice))
+                    return false;
+                ctx->OMSetRenderTargets(1,&slice.p,nullptr);
+                ctx->Draw(3,0);
+                ++next.slices;
+            }
+            ctx->OMSetRenderTargets(0,nullptr,nullptr);
+            if (next.slices>=lightN) { next.active=next.build; next.bound=true; next.build=-1; next.slices=0; }
+        }
+        ASVC_STAMP(6);
+        for (int i=0;i<3;i++) p.lightGrid[i]=next.origin[i];
+        p.lightGrid[3]=lightExtent;
+        p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightN; p.lightInfo[2]=(float)lightN; p.lightInfo[3]=next.bound ? 1.f : 0.f;
+        ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
         if (lightMap && !reuse) {
             D3D11_VIEWPORT tile={0,0,256,256,0,1};
             ctx->RSSetViewports(1,&tile);
@@ -495,6 +627,8 @@ struct Renderer {
             ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
             ctx->OMSetRenderTargets(2,targets,nullptr);
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
+            ID3D11ShaderResourceView* lightView=next.bound ? lightVolume[next.active].read.p : nullptr;
+            ctx->PSSetShaderResources(16,1,&lightView);
             if (stride>1) {
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float((rh+stride-1)/stride),0,1};
                 ctx->RSSetViewports(1,&compact);
@@ -531,6 +665,7 @@ struct Renderer {
         immediate->ExecuteCommandList(commands.p,TRUE);
         usingEarth=request!=nullptr;
         coarse=previewEarth;
+        lights=next;
         if (earth) {
             earth->schedule=request ? pending : asvc_weather::Schedule{};
             if (request) {
@@ -544,11 +679,12 @@ struct Renderer {
             head=output;
             if (!reuse) ++age;
         }
-        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s",
+        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s%s",
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
                  orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
-                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,restore ? " plume" : "");
+                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,
+                 restore ? " plume" : "",next.bound ? " light" : "");
         return true;
     }
 };
@@ -644,12 +780,21 @@ API void Status(char* dst, int capacity) {
     snprintf(dst,capacity,"%s",message);
 }
 API int Validate(const char* src) {
-    Ref<ID3DBlob> a,b,c,d,e,f,g,h;
+    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i;
     return compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
            compile(src,"Accumulate","ps_5_0",d) &&
            compile(src,"Transmission","ps_5_0",e) &&
            compile(src,"BakeWeather","ps_5_0",f) &&
            compile(src,"Orbit","ps_5_0",g) &&
            compile(src,"DirectOrbit","ps_5_0",h) &&
+           compile(src,"LightSlice","ps_5_0",i) &&
            compile(src,"Resolve","ps_5_0",c);
+}
+
+// Development switch for A/B captures: bit0 lighting volume, bit1 density
+// field, bit2 fixed-resolution integration, bit3 shell unification, bit4 STBN.
+API void Configure(int flags) {
+    Guard lock;
+    experiment=flags;
+    renderer.resetHistory();
 }
