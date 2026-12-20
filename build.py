@@ -33,7 +33,7 @@ def compile_code(ksp):
     subprocess.run([*compiler(),'-shared','-s',
                     'native/renderer.cpp','-ld3dcompiler_47','-o',NATIVE], check=True)
     libs = ksp/'KSP_x64_Data'/'Managed'
-    refs = ['Assembly-CSharp','UnityEngine','UnityEngine.CoreModule','UnityEngine.InputLegacyModule','UnityEngine.IMGUIModule','UnityEngine.AnimationModule','UnityEngine.UI']
+    refs = ['Assembly-CSharp','UnityEngine','UnityEngine.CoreModule','UnityEngine.InputLegacyModule','UnityEngine.IMGUIModule','UnityEngine.AnimationModule','UnityEngine.ParticleSystemModule','UnityEngine.UI']
     csc = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     subprocess.run([csc,'/nologo','/target:library','/optimize+',
                     f'/out:{CACHE/"asvc.dll"}',

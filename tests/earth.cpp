@@ -376,7 +376,7 @@ static bool run(bool full,bool bench,bool rss,bool matrix) {
         withPlume=false;
         ++id;
         EXPECT(draw(12000,false,1,"engine-off",false) && hash==baseline);
-        EXPECT(SubmitExhaust(0,nullptr) && !renderer.plume.p);
+        EXPECT(SubmitExhaust(0,nullptr) && !renderer.plume.view.p);
         for (int divisor=1;divisor<=4;divisor++) {
             testDiv=divisor;
             EXPECT(draw(12000,false,1,nullptr,false));

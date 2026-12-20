@@ -109,6 +109,74 @@ static bool checkFlare(ID3D11Device* device,ID3D11DeviceContext* ctx) {
     return true;
 }
 
+// Camera already contains the foreground. Compare the production callback
+// against drawing the same effects last, including a frame with stale SRVs.
+static bool checkParticles(ID3D11Device* device,ID3D11DeviceContext* ctx,
+                           ID3D11Texture2D* color,ID3D11Texture2D* read,
+                           ID3D11RenderTargetView* target,ID3D11DepthStencilView* depth,int w,int h) {
+    Target black,white;
+    if (!black.create(device,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !white.create(device,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
+    Ref<ID3D11Resource> b,t;
+    black.write->GetResource(&b.p);
+    white.write->GetResource(&t.p);
+    auto onBlack=(ID3D11Texture2D*)b.p, onWhite=(ID3D11Texture2D*)t.p;
+    auto base=(unsigned char*)malloc(w*h*4);
+    if (!base) return false;
+    Params p={{0,6371020,0,6371000},{.96f,0,0,.1f},{0,.54f,0,750000},
+              {0,0,1,0},{.6f,.8f,0,0},{1350,6900,.55f,.0017f},
+              {1.65f,32,0,0},{2,0,0,12500},{0,0}};
+    ctx->ClearDepthStencilView(depth,D3D11_CLEAR_DEPTH,0,0);
+    const float sky[]={.16f,.32f,.54f,1};
+    // F.rgb, transmission. Preserve arbitrary alpha in the capture buffers.
+    const float cases[][4]={{0,0,0,1},{.08f,.06f,.05f,.35f},{.7f,.22f,.06f,0},
+                             {.16f,.04f,0,1},{0,0,0,1}};
+    for (int div=1;div<=4;div++) for (int i=0;i<5;i++) {
+        int id=10000+div*100+i*2; // cold history for identical comparisons
+        p.options[0]=float(div);
+        SubmitFrame(id,(float*)&p);
+        const float* fx=cases[i];
+        float screen[]={0,0,0,1}, light[]={0,0,0,0};
+        for (int k=0;k<3;k++) {
+            screen[k]=fx[k]+fx[3]*sky[k];
+            light[k]=fx[k]+fx[3];
+        }
+        ctx->ClearRenderTargetView(target,screen);
+        if (i>=1 && i<=3) {
+            ctx->ClearRenderTargetView(black.write.p,fx);
+            ctx->ClearRenderTargetView(white.write.p,light);
+            if (i==3 ? !SubmitExhaust(id,onBlack) : !SubmitParticles(id,onBlack,onWhite)) return false;
+        }
+        drawEvent(id);
+        if (strncmp(message,"Rendering",9) || !!strstr(message," particles")!=(i==1 || i==2) ||
+            !!strstr(message," plume")!=(i==3)) return false;
+        ctx->CopyResource(read,color);
+        D3D11_MAPPED_SUBRESOURCE pixels;
+        CHECK(ctx->Map(read,0,D3D11_MAP_READ,0,&pixels));
+        int errors=0, changed=0;
+        for (int y=0;y<h;y++) {
+            auto row=(unsigned char*)pixels.pData+y*pixels.RowPitch;
+            auto ref=base+y*w*4;
+            if (!i) memcpy(ref,row,w*4);
+            for (int x=0;x<w*4;x++) {
+                int c=x%4;
+                float expected=c==3 ? 255 : fminf(255,255*fx[c]+fx[3]*ref[x]);
+                if (fabsf(expected-row[x])>2) ++errors;
+                if (fabsf(ref[x]-255*sky[c])>30) ++changed;
+            }
+        }
+        ctx->Unmap(read,0);
+        if (errors || changed<1000) {
+            printf("Foreground divisor %d case %d: %d errors, %d cloud channels\n",div,i,errors,changed);
+            free(base);
+            return false;
+        }
+    }
+    free(base);
+    puts("Verified transparent smoke, opaque fire, additive plume and stale captures at divisors 1-4");
+    return SubmitParticles(0,nullptr,nullptr) && SubmitExhaust(0,nullptr);
+}
+
 enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb, highZoom, highLimb, handoff };
 
 static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene) {
@@ -161,6 +229,8 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
         for(auto& t:stamps) CHECK(device->CreateQuery(&q,&t.p));
     }
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
+    if (!sequence && !benchmark && !detail && !uhd &&
+        !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
         // The grazing sweep starts cold, pans, then advances weather
         // by 20 simulated seconds per frame to force history rejection.

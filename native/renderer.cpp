@@ -45,6 +45,7 @@ struct Params {
     float target[4]; // filled on the render thread
     float oldCamera[4], oldRight[4], oldUp[4], oldForward[4], temporal[4];
     float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
+    float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -320,33 +321,40 @@ struct Renderer {
 
     // Unity supplies the actual emission texture. The active render target
     // during a plugin event may already have switched back to camera color.
-    Ref<ID3D11ShaderResourceView> plume;
-    ID3D11Texture2D* plumeTexture=nullptr; // held by the SRV
-    UINT plumeWidth=0, plumeHeight=0;
-    int plumeIds[32]={};
-    bool bindPlume(int id, ID3D11Texture2D* texture) {
-        if (texture!=plumeTexture) {
-            plume.clear();
-            plumeTexture=nullptr;
-            memset(plumeIds,0,sizeof plumeIds);
-            if (!texture) return true;
-            D3D11_TEXTURE2D_DESC desc;
-            texture->GetDesc(&desc);
-            if (desc.SampleDesc.Count!=1 ||
-                (desc.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT &&
-                 desc.Format!=DXGI_FORMAT_R16G16B16A16_TYPELESS)) return false;
-            D3D11_SHADER_RESOURCE_VIEW_DESC srv={};
-            srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
-            srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
-            srv.Texture2D.MipLevels=1;
-            if (FAILED(device->CreateShaderResourceView(texture,&srv,&plume.p))) return false;
-            plumeTexture=texture;
-            plumeWidth=desc.Width;
-            plumeHeight=desc.Height;
+    struct Capture {
+        Ref<ID3D11ShaderResourceView> view;
+        ID3D11Texture2D* texture=nullptr; // held by view
+        UINT width=0, height=0;
+        int ids[32]={};
+
+        bool bind(ID3D11Device* device, int id, ID3D11Texture2D* next) {
+            if (texture!=next) {
+                view.clear();
+                texture=nullptr;
+                memset(ids,0,sizeof ids);
+                if (!next) return true;
+                D3D11_TEXTURE2D_DESC desc;
+                next->GetDesc(&desc);
+                if (desc.SampleDesc.Count!=1 ||
+                    (desc.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                     desc.Format!=DXGI_FORMAT_R16G16B16A16_TYPELESS)) return false;
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv={};
+                srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+                srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+                srv.Texture2D.MipLevels=1;
+                if (FAILED(device->CreateShaderResourceView(next,&srv,&view.p))) return false;
+                texture=next;
+                width=desc.Width;
+                height=desc.Height;
+            }
+            if (next) ids[id&31]=id;
+            return true;
         }
-        if (texture) plumeIds[id&31]=id;
-        return true;
-    }
+        bool matches(UINT id,UINT w,UINT h) const {
+            return view.p && ids[id&31]==int(id) && width==w && height==h;
+        }
+    } plume, backdrop;
+    bool paired[32]={};
 
     Ref<ID3D11RenderTargetView> extinction;
     UINT flareFrame=0;
@@ -418,6 +426,9 @@ struct Renderer {
         float x=fminf(1,fmaxf(0,(altitude-start)/(30000*p.style[0])));
         p.orbit[0]=p.style[3]==5 ? 0 : p.forward[3]!=0 ? 1 : x*x*(3-2*x);
         bool orbital=p.orbit[0]>=1;
+        bool restore=p.forward[3]==0 && p.style[3]==0 && plume.matches(id,w,h) &&
+            (!paired[id&31] || backdrop.matches(id,w,h));
+        p.foreground[0]=restore ? (paired[id&31] ? 2.f : 1.f) : 0.f;
         bool single=orbital && div==1;
         const bool filter=!orbital && p.forward[3]==0 && p.style[3]==0;
         if (!filter) age=0;
@@ -566,8 +577,10 @@ struct Renderer {
         ID3D11ShaderResourceView* results[]={filter ? history[output].read.p : color.read.p,
                                             filter ? ranges[output].read.p : meta.read.p};
         if (!single) ctx->PSSetShaderResources(3,2,results);
-        bool restore=plume.p && plumeIds[id&31]==int(id) && plumeWidth==w && plumeHeight==h && !single;
-        if (restore) ctx->PSSetShaderResources(11,1,&plume.p);
+        if (restore) {
+            ctx->PSSetShaderResources(11,1,&plume.view.p);
+            if (paired[id&31]) ctx->PSSetShaderResources(16,1,&backdrop.view.p);
+        }
         ctx->PSSetShader(single ? direct.p : resolve.p,nullptr,0);
         ctx->Draw(3,0);
         Ref<ID3D11CommandList> commands;
@@ -593,7 +606,7 @@ struct Renderer {
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
                  orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
-                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,restore ? " plume" : "",flareFrame==id ? " flare" : "");
+                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,restore ? (paired[id&31] ? " particles" : " plume") : "",flareFrame==id ? " flare" : "");
         return true;
     }
 };
@@ -625,7 +638,7 @@ static void __stdcall drawEvent(int id) {
         renderer.epoch[0]=renderer.epoch[1]=INT64_MIN;
         renderer.age=0;
     }
-    if (ids[slot]==id) renderer.plumeIds[slot]=0;
+    if (ids[slot]==id) renderer.plume.ids[slot]=renderer.backdrop.ids[slot]=0;
 }
 // Compile the requested shader set once on cold entry. The Earth shader
 // also contains the procedural path for bodies without an active provider.
@@ -672,7 +685,18 @@ API int BindFlare(ID3D11Texture2D* texture) {
 }
 API int SubmitExhaust(int id, ID3D11Texture2D* texture) {
     Guard lock;
-    return ready && (!texture || (id>0 && ids[id&31]==id)) && renderer.bindPlume(id,texture);
+    if (!ready || (texture && (id<=0 || ids[id&31]!=id))) return false;
+    if (texture) renderer.paired[id&31]=false;
+    return renderer.plume.bind(renderer.device.p,id,texture);
+}
+API int SubmitParticles(int id, ID3D11Texture2D* black, ID3D11Texture2D* white) {
+    Guard lock;
+    if (!ready) return false;
+    if (!black && !white) return renderer.backdrop.bind(renderer.device.p,0,nullptr);
+    if (id<=0 || ids[id&31]!=id || !black || !white || black==white) return false;
+    renderer.paired[id&31]=true;
+    return renderer.backdrop.bind(renderer.device.p,id,white) &&
+           renderer.plume.bind(renderer.device.p,id,black);
 }
 API void SubmitFrame(int id, const float* values) {
     Guard lock;

@@ -1,7 +1,7 @@
 // All distances are metres in a rotating, body-centred coordinate system.
 cbuffer Frame : register(b0) {
     float4 eye, dx, dy, look, sun, layer, style, options, effects, target;
-    float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit;
+    float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit, foregroundFX;
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -13,7 +13,7 @@ Texture2D<float4> ranges : register(t6);
 Texture2D<float4> sunMap : register(t7);
 Texture2D<float4> weatherA : register(t8);
 Texture2D<float4> weatherB : register(t9);
-// An unbound D3D11 resource reads zero on frames without active exhaust.
+Texture2D<float4> fxOnWhite : register(t16);
 Texture2D<float4> exhaust : register(t11);
 SamplerState wrapLinear : register(s0);
 
@@ -1776,9 +1776,23 @@ float4 composite(float4 sum,float shade,float z,float2 uv) {
     return sum;
 }
 
+// Transparent FX already in camera color transform background B to F+T*B.
+// Replay over black to measure F, and over white to recover T even when
+// the particle shader masks alpha writes. For premultiplied clouds (C,a)
+// output T*C+a*F. Hardware adds (1-a)*(F+T*B), giving F+T*(C+(1-a)*B).
+float4 behindEffects(float4 result, int2 pixel) {
+    [branch] if (foregroundFX.x>0 && result.a>0) {
+        float3 fx = exhaust.Load(int3(pixel,0)).rgb;
+        [branch] if (foregroundFX.x>1)
+            result.rgb *= saturate(fxOnWhite.Load(int3(pixel,0)).rgb-fx);
+        result.rgb += result.a*fx;
+    }
+    return result;
+}
+
 float4 DirectOrbit(Raster r) : SV_Target {
     Result o = Orbit(r);
-    return composite(o.light,o.guide.y,o.guide.x,r.uv);
+    return behindEffects(composite(o.light,o.guide.y,o.guide.x,r.uv),int2(r.pos.xy));
 }
 
 float4 Resolve(Raster r) : SV_Target {
@@ -1862,12 +1876,7 @@ float4 Resolve(Raster r) : SV_Target {
     }
     shade /= max(shadeWeight,1e-6);
     if (weight<.0001 && z<layer.x*.7) { sum=0; shade=0; }
-    float4 result = composite(sum,shade,z,r.uv);
-    // Camera color already contains the plume. The blend preserves
-    // (1-alpha) of that emission, so add back only the missing fraction.
-    if (style.w==0 && look.w==0 && result.a>0)
-        result.rgb += result.a*exhaust.Load(int3(int2(r.pos.xy),0)).rgb;
-    return result;
+    return behindEffects(composite(sum,shade,z,r.uv),int2(r.pos.xy));
 }
 
 // Scatterer draws its additive flare before the cloud resolve. Attenuate

@@ -27,6 +27,8 @@ namespace asvc
         internal static FlareProc BindFlare;
         internal delegate int ExhaustProc(int id, IntPtr texture);
         internal static ExhaustProc SubmitExhaust;
+        internal delegate int ParticleProc(int id, IntPtr black, IntPtr white);
+        internal static ParticleProc SubmitParticles;
         internal delegate int ReloadProc(string shader);
         internal delegate void SubmitProc(int id, float[] values);
         internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
@@ -52,6 +54,7 @@ namespace asvc
             Reload = Bind<ReloadProc>(dll,"Reload");
             BindFlare = Bind<FlareProc>(dll,"BindFlare");
             SubmitExhaust = Bind<ExhaustProc>(dll,"SubmitExhaust");
+            SubmitParticles = Bind<ParticleProc>(dll,"SubmitParticles");
             Submit = Bind<SubmitProc>(dll,"SubmitFrame");
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
@@ -213,8 +216,19 @@ namespace asvc
         readonly List<Renderer> plumes = new List<Renderer>();
         readonly List<Material> materials = new List<Material>();
         float nextPlumeSearch, lastExhaust;
-        RenderTexture emission;
-        IntPtr emissionPtr;
+        RenderTexture emission, backdrop;
+        IntPtr emissionPtr, backdropPtr;
+        float lastParticles;
+        FXMonger manager;
+        List<FXObject> bursts;
+        readonly List<EffectDraw> draws = new List<EffectDraw>();
+        readonly HashSet<Renderer> queued = new HashSet<Renderer>();
+        readonly Plane[] frustum = new Plane[6];
+        bool haveFrustum;
+        static readonly System.Reflection.FieldInfo managerField = typeof(FXMonger).GetField("fetch",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.FieldInfo burstsField = typeof(FXMonger).GetField("explosionObjects",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         string exhaustStatus;
 
         void Start()
@@ -310,6 +324,7 @@ namespace asvc
             SetPausedRendering(active && profile.reducePausedRendering &&
                 HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
+            if (backdrop != null && Time.realtimeSinceStartup-lastParticles>2) ReleaseBackdrop();
             EnsureToolbar();
             if (Time.realtimeSinceStartup < nextPoll) return;
             nextPoll = Time.realtimeSinceStartup + 1;
@@ -566,12 +581,18 @@ namespace asvc
                    name.StartsWith("Waterfall/Billboard (Additive",StringComparison.OrdinalIgnoreCase);
         }
 
-        void FindPlumes(Component root)
+        void FindPlumes(Component root,bool checkWaterfall=true)
         {
             root.GetComponentsInChildren<Renderer>(true,meshes);
             foreach (Renderer mesh in meshes)
             {
                 if (mesh == null) continue;
+                if (mesh is ParticleSystemRenderer || mesh is TrailRenderer)
+                {
+                    if (!plumes.Contains(mesh)) plumes.Add(mesh);
+                    continue;
+                }
+                if (!checkWaterfall) continue;
                 mesh.GetSharedMaterials(materials);
                 foreach (Material material in materials)
                 {
@@ -584,8 +605,18 @@ namespace asvc
             meshes.Clear();
         }
 
+        void ReleaseBackdrop()
+        {
+            if (backdrop == null) return;
+            Native.SubmitParticles(0,IntPtr.Zero,IntPtr.Zero);
+            Destroy(backdrop);
+            backdrop = null;
+            backdropPtr = IntPtr.Zero;
+        }
+
         void ReleaseExhaust()
         {
+            ReleaseBackdrop();
             if (emission == null) return;
             Native.SubmitExhaust(0,IntPtr.Zero);
             Destroy(emission);
@@ -593,74 +624,174 @@ namespace asvc
             emissionPtr = IntPtr.Zero;
         }
 
-        bool BindExhaust(Camera cam)
+        static IntPtr AllocateCapture(int w,int h,string label,out RenderTexture texture)
+        {
+            texture = new RenderTexture(w,h,0,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear);
+            texture.name = label;
+            return texture.Create() ? texture.GetNativeTexturePtr() : IntPtr.Zero;
+        }
+
+        bool BindExhaust(Camera cam,bool particles)
         {
             int w=cam.pixelWidth, h=cam.pixelHeight;
             if (w<=0 || h<=0) return false;
+            lastExhaust=Time.realtimeSinceStartup;
             if (emission == null || !emission.IsCreated() || emission.width!=w || emission.height!=h)
             {
                 ReleaseExhaust();
-                emission = new RenderTexture(w,h,0,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear);
-                emission.name = "ASVC Waterfall emission";
-                if (!emission.Create()) return false;
-                emissionPtr = emission.GetNativeTexturePtr();
+                emissionPtr = AllocateCapture(w,h,"ASVC foreground on black",out emission);
             }
-            lastExhaust=Time.realtimeSinceStartup;
-            return emissionPtr!=IntPtr.Zero && Native.SubmitExhaust(sequence,emissionPtr)!=0;
+            if (emissionPtr==IntPtr.Zero) return false;
+            if (!particles) return Native.SubmitExhaust(sequence,emissionPtr)!=0;
+            lastParticles=lastExhaust;
+            if (backdrop==null || !backdrop.IsCreated())
+            {
+                ReleaseBackdrop();
+                backdropPtr = AllocateCapture(w,h,"ASVC foreground on white",out backdrop);
+            }
+            return backdropPtr!=IntPtr.Zero && Native.SubmitParticles(sequence,emissionPtr,backdropPtr)!=0;
         }
 
         void ReportExhaust(string state)
         {
             if (state==exhaustStatus) return;
             exhaustStatus=state;
-            Debug.Log(Prefix+"Waterfall "+state+", additive renderers "+plumes.Count);
+            Debug.Log(Prefix+"Foreground "+state+", draws "+draws.Count);
         }
 
-        // Replay only additive emission against the same opaque depth.
-        // Leave distortion, alpha effects and Waterfall's own queues intact.
+        struct EffectDraw : IComparable<EffectDraw>
+        {
+            public Renderer mesh;
+            public Material material;
+            public int index, queue, order, tie;
+            public float distance;
+            public int CompareTo(EffectDraw other)
+            {
+                int c=order.CompareTo(other.order);
+                if (c==0) c=queue.CompareTo(other.queue);
+                if (c==0) c=other.distance.CompareTo(distance);
+                return c==0 ? tie.CompareTo(other.tie) : c;
+            }
+        }
+
+        // Replay only local effects, never arbitrary transparent scene meshes
+        // (Scatterer sky, ocean, flare, glass or screen-space distortion).
+        bool QueueEffect(Camera cam,Renderer mesh)
+        {
+            if (mesh==null || !mesh.enabled || !mesh.gameObject.activeInHierarchy ||
+                (cam.cullingMask & (1 << mesh.gameObject.layer))==0 || !queued.Add(mesh)) return false;
+            var particles=mesh as ParticleSystemRenderer;
+            var trail=mesh as TrailRenderer;
+            bool local=particles!=null || trail!=null;
+            Bounds bounds=mesh.bounds;
+            float distance=(bounds.center-cam.transform.position).sqrMagnitude;
+            if (local)
+            {
+                // Without per-particle depth, distant effects may be behind a bank.
+                if (distance>512f*512f || (trail!=null && trail.positionCount<2)) return false;
+                if (particles!=null)
+                {
+                    var ps=particles.GetComponent<ParticleSystem>();
+                    if (ps==null || ps.particleCount==0) return false;
+                }
+                if (!haveFrustum)
+                {
+                    GeometryUtility.CalculateFrustumPlanes(cam,frustum);
+                    haveFrustum=true;
+                }
+                if (!GeometryUtility.TestPlanesAABB(frustum,bounds)) return false;
+            }
+            bool needsBackdrop=false;
+            mesh.GetSharedMaterials(materials);
+            for (int index=0;index<materials.Count;index++)
+            {
+                Material material=materials[index];
+                if (material==null || material.shader==null) continue;
+                if (!IsEmission(material))
+                {
+                    if (!local || material.renderQueue<=2500 || material.renderQueue>=4000) continue;
+                    string name=material.shader.name;
+                    if (name.IndexOf("distort",StringComparison.OrdinalIgnoreCase)>=0 ||
+                        name.IndexOf("refract",StringComparison.OrdinalIgnoreCase)>=0 ||
+                        (material.HasProperty("_ZWrite") && material.GetFloat("_ZWrite")>0)) continue;
+                    needsBackdrop=true;
+                }
+                draws.Add(new EffectDraw { mesh=mesh,material=material,index=index,queue=material.renderQueue,
+                    order=mesh.sortingOrder,distance=distance,tie=draws.Count });
+            }
+            materials.Clear();
+            return needsBackdrop;
+        }
+
+        // KSP registers explosions, debris and splashes in LateUpdate. Read
+        // its live list before culling, including after the last part dies.
+        // These two fields are optional and are never modified by ASVC.
+        bool QueueBursts(Camera cam)
+        {
+            if (manager==null && managerField!=null && burstsField!=null)
+            {
+                manager=managerField.GetValue(null) as FXMonger;
+                bursts=manager==null ? null : burstsField.GetValue(manager) as List<FXObject>;
+            }
+            if (bursts==null) return false;
+            bool particles=false;
+            foreach (FXObject burst in bursts)
+            {
+                if (burst==null || burst.effectObj==null) continue;
+                burst.effectObj.GetComponentsInChildren<Renderer>(false,meshes);
+                foreach (Renderer mesh in meshes) particles |= QueueEffect(cam,mesh);
+                meshes.Clear();
+            }
+            return particles;
+        }
+
+        void Replay(RenderTexture texture,Color clear)
+        {
+            buffer.SetRenderTarget(new RenderTargetIdentifier(texture),BuiltinRenderTextureType.CameraTarget);
+            buffer.ClearRenderTarget(false,true,clear);
+            foreach (EffectDraw draw in draws)
+                buffer.DrawRenderer(draw.mesh,draw.material,draw.index,0);
+        }
+
         void CaptureExhaust(Camera cam)
         {
-            Vessel vessel = FlightGlobals.ActiveVessel;
-            if (vessel == null || !profile.restoreExhaust || profile.diagnostics != 0) return;
-            if (cam.allowMSAA && QualitySettings.antiAliasing > 1 &&
-                cam.actualRenderingPath != RenderingPath.DeferredShading)
+            if (!profile.restoreExhaust || profile.diagnostics!=0) return;
+            if (cam.allowMSAA && QualitySettings.antiAliasing>1 &&
+                cam.actualRenderingPath!=RenderingPath.DeferredShading)
             {
                 ReportExhaust("skipped for multisampled depth");
                 return;
             }
-            if (vessel != plumeVessel || Time.realtimeSinceStartup >= nextPlumeSearch)
+            Vessel vessel=FlightGlobals.ActiveVessel;
+            if (vessel!=plumeVessel || Time.realtimeSinceStartup>=nextPlumeSearch)
             {
-                plumeVessel = vessel;
-                nextPlumeSearch = Time.realtimeSinceStartup+.5f;
+                plumeVessel=vessel;
+                nextPlumeSearch=Time.realtimeSinceStartup+.5f;
                 plumes.Clear();
-                FindPlumes(vessel);
-                // Physics can put individual parts outside the vessel hierarchy.
-                foreach (Part part in vessel.parts)
-                    if (part!=null && !part.transform.IsChildOf(vessel.transform) &&
-                        part.Modules.Contains("ModuleWaterfallFX")) FindPlumes(part);
-            }
-            bool started = false;
-            foreach (Renderer mesh in plumes)
-            {
-                if (mesh == null || !mesh.enabled || !mesh.gameObject.activeInHierarchy ||
-                    (cam.cullingMask & (1 << mesh.gameObject.layer)) == 0) continue;
-                mesh.GetSharedMaterials(materials);
-                for (int index=0;index<materials.Count;index++)
+                if (vessel!=null)
                 {
-                    Material material=materials[index];
-                    if (!IsEmission(material)) continue;
-                    if (!started)
-                    {
-                        if (!BindExhaust(cam)) { ReportExhaust("texture binding failed"); return; }
-                        buffer.SetRenderTarget(new RenderTargetIdentifier(emission),BuiltinRenderTextureType.CameraTarget);
-                        buffer.ClearRenderTarget(false,true,Color.clear);
-                        started = true;
-                    }
-                    buffer.DrawRenderer(mesh,material,index,0);
+                    FindPlumes(vessel);
+                    foreach (Part part in vessel.parts)
+                        if (part!=null && !part.transform.IsChildOf(vessel.transform))
+                            FindPlumes(part,part.Modules.Contains("ModuleWaterfallFX"));
                 }
             }
-            materials.Clear();
-            ReportExhaust(started ? "capturing" : "no active meshes");
+            haveFrustum=false;
+            bool particles=QueueBursts(cam);
+            if (vessel!=null)
+                foreach (Renderer mesh in plumes) particles |= QueueEffect(cam,mesh);
+            queued.Clear();
+            if (draws.Count==0) { ReportExhaust("idle"); return; }
+            if (BindExhaust(cam,particles))
+            {
+                // An additive-only plume needs just the original black pass.
+                if (particles) draws.Sort();
+                Replay(emission,Color.clear);
+                if (particles) Replay(backdrop,Color.white);
+                ReportExhaust(particles ? "particles" : "additive");
+            }
+            else ReportExhaust("texture binding failed");
+            draws.Clear();
         }
 
         void Prepare(Camera cam)
@@ -813,7 +944,7 @@ namespace asvc
             if (flight && profile.diagnostics==0 && drawStage!=CameraEvent.AfterSkybox)
                 PrepareFlare(cam);
             else ReleaseFlare();
-            if (flight) CaptureExhaust(cam);
+            if (flight && drawStage!=CameraEvent.AfterSkybox) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
             stage = drawStage;
