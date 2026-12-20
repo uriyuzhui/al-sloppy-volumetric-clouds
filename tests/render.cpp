@@ -62,7 +62,15 @@ static bool seaDepth(ID3D11Device* device, ID3D11DeviceContext* ctx,
     return true;
 }
 
-static bool run(bool detail, bool uhd, bool benchmark, bool sweep, bool sequence, bool limb, bool wind) {
+enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge };
+
+static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene) {
+    const bool sequence=scene!=Sequence::none;
+    const bool edge=scene==Sequence::edge;
+    const bool limb=sequence && scene!=Sequence::sky && !edge;
+    const bool wind=scene==Sequence::wind;
+    const bool closeView=scene==Sequence::nearBank;
+    const bool grazing=scene==Sequence::grazing;
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL level;
@@ -99,41 +107,71 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, bool sequence
     }
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
     if (sequence) {
-        // Include a slow tilt after settling. The lower view also moves in
-        // the weather frame at 16 m/s with a simulated 50 Hz update.
-        const int tilt=wind ? 144 : 80;
-        const int crop=wind ? 336 : 480;
-        const float altitude=wind ? 5200.f : 11000.f;
+        // The grazing sweep starts cold, pans, then advances weather
+        // by 20 simulated seconds per frame to force history rejection.
+        struct Sweep {
+            const char* prefix;
+            int warmup, tilt, pan, crop;
+            float altitude, initial, increment;
+        };
+        Sweep view={limb ? "limb" : "sequence",32,80,24,480,11000,-.115f,.0008f};
+        if (wind)      view={"wind",32,144,24,336,5200,-.233f,.0008f};
+        if (closeView) view={"near",32,48,24,800,3100,.12f,-.016f};
+        if (grazing)   view={"grazing",0,24,12,388,3650,-.07f,.005f};
+        if (edge)      view={"edge",22,24,8,320,1900,.075f,0};
         const int steps[]={48,32,96};
         for(int budget:steps) {
-            if (wind && budget==96) continue;
+            if (closeView && budget!=32) continue;
+            if ((wind || grazing || edge) && budget==96) continue;
             char name[80];
-            snprintf(name,sizeof name,".build/%s%d.rgba",wind ? "wind" : limb ? "limb" : "sequence",budget);
+            snprintf(name,sizeof name,".build/%s%d.rgba",view.prefix,budget);
             FILE* file=fopen(name,"wb");
             if (!file) return false;
             int div=budget==96 ? 1 : 2;
-            for(int k=0;k<tilt+48;k++) {
-                float pitch=(wind ? -.233f : -.115f)+.0008f*(k<tilt ? 0 : k<tilt+24 ? k-tilt : 24);
+            for(int k=0;k<view.tilt+2*view.pan;k++) {
+                int motion=k<view.tilt ? 0 : k<view.tilt+view.pan ? k-view.tilt : view.pan;
+                float pitch=view.initial+view.increment*motion;
                 float c=cosf(pitch),s=sinf(pitch);
-                Params p={{0,6371000+altitude,0,6371000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,3000000},
+                Params p={{0,6371000+view.altitude,0,6371000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,3000000},
                     {0,s,c,0},{.6f,.09f,sqrtf(.64f-.09f*.09f),.25f},
                     {1350,6900,.36f,.0017f},{1.65f,float(budget),0,0},{float(div),0,0,12500},{.45f,.65f}};
                 const float sky[]={.16f,.31f,.45f,1};
                 const float daylight[]={.33f,.47f,.56f,1};
-                if (wind) {
-                    p.camera[0]=.32f*k;
-                    p.style[2]=.00000582f*k;
+                const float blueSky[]={.145f,.35f,.66f,1};
+                if (edge) {
+                    // A 1 m density scan at this height first detects the
+                    // bank at x=452 m, 10 m to the left of the camera.
+                    p.camera[0]=462; p.camera[2]=-443;
+                    p.layer[2]=.56f;
+                    float yaw=-.5f+.003f*motion, ct=cosf(yaw), st=sinf(yaw);
+                    p.right[0]=.96f*ct; p.right[2]=-.96f*st;
+                    p.up[0]=-.54f*st*s; p.up[2]=-.54f*ct*s;
+                    p.forward[0]=st*c; p.forward[2]=ct*c;
                 }
-                ctx->ClearRenderTargetView(target.p,wind ? daylight : sky);
+                if (closeView || edge) {
+                    p.sun[1]=.65f;
+                    p.sun[2]=sqrtf(.64f-.65f*.65f);
+                }
+                if (closeView) {
+                    // Sweep across a humid bank and expose new pixels along the bottom.
+                    p.layer[2]=.85f;
+                    equator(p,.53f);
+                }
+                if (wind || (grazing && k>=view.tilt+view.pan)) {
+                    int tick=grazing ? k-view.tilt-view.pan+1 : k;
+                    p.camera[0]=(grazing ? 320.f : .32f)*tick;
+                    p.style[2]=(grazing ? .00582f : .00000582f)*tick;
+                }
+                ctx->ClearRenderTargetView(target.p,edge ? blueSky : (wind || grazing) ? daylight : sky);
                 if (limb) {
-                    if ((k==0 || (k>tilt && k<=tilt+24)) && !seaDepth(device.p,ctx.p,z.p,pitch,altitude)) return false;
+                    if ((k==0 || (k>view.tilt && k<=view.tilt+view.pan)) && !seaDepth(device.p,ctx.p,z.p,pitch,view.altitude)) return false;
                 } else ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
-                if(k>=32) ctx->Begin(clock.p);
+                if(k>=view.warmup) ctx->Begin(clock.p);
                 int id=budget*1000+k;
                 SubmitFrame(id,(float*)&p); drawEvent(id);
                 if(strncmp(message,"Rendering",9)) return false;
-                if(k>=32) ctx->End(clock.p);
-                if(k<32) continue;
+                if(k>=view.warmup) ctx->End(clock.p);
+                if(k<view.warmup) continue;
                 ctx->CopyResource(read.p,color.p);
                 D3D11_MAPPED_SUBRESOURCE map;
                 CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
@@ -143,7 +181,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, bool sequence
                    ctx->GetData(stamps[0].p,&a,sizeof a,0)!=S_OK ||
                    ctx->GetData(stamps[4].p,&b,sizeof b,0)!=S_OK) return false;
                 printf("%d %d %.4f\n",budget,k,1000.*(b-a)/data.Frequency);
-                for(int y=crop;y<crop+640;y++)
+                for(int y=view.crop;y<view.crop+640;y++)
                     if(fwrite((char*)map.pData+y*map.RowPitch+640*4,4,1280,file)!=1280) return false;
                 ctx->Unmap(read.p,0);
             }
@@ -486,12 +524,17 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, bool sequence
     return true;
 }
 int main(int argc, char** argv) {
-    bool wind=argc==2 && !strcmp(argv[1],"--wind");
-    bool limb=wind || (argc==2 && !strcmp(argv[1],"--limb"));
-    bool sequence=limb || (argc==2 && !strcmp(argv[1],"--sequence"));
+    const char* mode=argc==2 ? argv[1] : "";
+    Sequence scene=Sequence::none;
+    if (!strcmp(mode,"--sequence")) scene=Sequence::sky;
+    if (!strcmp(mode,"--limb")) scene=Sequence::limb;
+    if (!strcmp(mode,"--wind")) scene=Sequence::wind;
+    if (!strcmp(mode,"--near")) scene=Sequence::nearBank;
+    if (!strcmp(mode,"--grazing")) scene=Sequence::grazing;
+    if (!strcmp(mode,"--edge")) scene=Sequence::edge;
     bool sweep=argc==2 && !strcmp(argv[1],"--sweep");
     bool ok=run(argc==2 && !strcmp(argv[1],"--detail"), argc==2 && !strcmp(argv[1],"--uhd"),
-                sequence || sweep || (argc==2 && !strcmp(argv[1],"--benchmark")),sweep,sequence,limb,wind);
+                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark"),sweep,scene);
     puts(message);
     return !ok;
 }
