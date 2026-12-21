@@ -51,8 +51,8 @@ struct Params {
     float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
     float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair
     // Stored-field volumes, written on the render thread only (C# never submits these).
-    float lightGrid[4], lightInfo[4];        // lighting volume origin+extent, slice/valid state
-    float grid0[4], grid1[4], fieldInfo[4];  // density cascades (reserved for the field stage)
+    float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
+    float fieldInfo[4];  // reserved for future field passes
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -82,9 +82,9 @@ struct Volume {
     Ref<ID3D11Texture3D> texture;
     Ref<ID3D11ShaderResourceView> read;
     void clear() { read.clear(); texture.clear(); }
-    bool create(ID3D11Device* device, UINT n, DXGI_FORMAT format, UINT mips=1) {
+    bool create(ID3D11Device* device, UINT w, UINT h, UINT d, DXGI_FORMAT format, UINT mips=1) {
         D3D11_TEXTURE3D_DESC info = {};
-        info.Width=info.Height=info.Depth=n;
+        info.Width=w; info.Height=h; info.Depth=d;
         info.MipLevels=mips; info.Format=format;
         info.Usage=D3D11_USAGE_DEFAULT;
         info.BindFlags=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -104,14 +104,46 @@ struct Volume {
     }
 };
 
-// Camera-anchored lighting grid state. A rebuild writes the inactive buffer
-// and is published only after the command list that filled it has executed.
+// Local tangent-radial lighting grid state. Horizontal axes follow the
+// tangent plane at the anchor point while Z follows radial altitude [0, span],
+// keeping cloud tops aligned with slices at every latitude and longitude.
+struct LightBasis {
+    float east[3] = {}, north[3] = {}, up[3] = {};
+    float span = 0;
+};
 struct LightState {
     bool bound = false;
     int active = 0, build = -1, slices = 0;
-    float origin[3] = {};
-    float phase = 0, blend = 0, sun[3] = {}, cover = 0, scale = 0, radius = 0, earth = 0;
+    LightBasis activeBasis, buildBasis;
+    float phase = 0, blend = 0, sun[3] = {};
+    float layer[4] = {}, stormTop = 0, scale = 0, radius = 0, earth = 0;
 };
+static LightBasis makeLightBasis(const float* cam, float span) {
+    LightBasis b;
+    float r = sqrtf(cam[0]*cam[0] + cam[1]*cam[1] + cam[2]*cam[2]);
+    if (r < 1.f) r = 1.f;
+    for (int i=0;i<3;i++) b.up[i] = cam[i]/r;
+    float ax[3] = { fabsf(b.up[1]) < .95f ? 0.f : 1.f, fabsf(b.up[1]) < .95f ? 1.f : 0.f, 0.f };
+    b.east[0] = ax[1]*b.up[2] - ax[2]*b.up[1];
+    b.east[1] = ax[2]*b.up[0] - ax[0]*b.up[2];
+    b.east[2] = ax[0]*b.up[1] - ax[1]*b.up[0];
+    float el = sqrtf(b.east[0]*b.east[0] + b.east[1]*b.east[1] + b.east[2]*b.east[2]);
+    if (el < 1e-6f) el = 1.f;
+    for (int i=0;i<3;i++) b.east[i] /= el;
+    b.north[0] = b.up[1]*b.east[2] - b.up[2]*b.east[1];
+    b.north[1] = b.up[2]*b.east[0] - b.up[0]*b.east[2];
+    b.north[2] = b.up[0]*b.east[1] - b.up[1]*b.east[0];
+    b.span = span;
+    return b;
+}
+static bool lightDrifted(const float* cam, const LightBasis& b, float limit) {
+    float dotUp = cam[0]*b.up[0] + cam[1]*b.up[1] + cam[2]*b.up[2];
+    if (dotUp <= 0.f) return true;
+    float rel[3] = { cam[0] - b.up[0]*cam[3], cam[1] - b.up[1]*cam[3], cam[2] - b.up[2]*cam[3] };
+    float hx = rel[0]*b.east[0] + rel[1]*b.east[1] + rel[2]*b.east[2];
+    float hy = rel[0]*b.north[0] + rel[1]*b.north[1] + rel[2]*b.north[2];
+    return fabsf(hx) > limit || fabsf(hy) > limit;
+}
 
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob) {
     Ref<ID3DBlob> log;
@@ -528,7 +560,8 @@ struct Renderer {
             if (!earth->record(ctx.p,*request,pending,step)) request=nullptr;
         } else request=nullptr;
         bool previewEarth=request && step.first==asvc_weather::Schedule::preview;
-        if (usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse) {
+        bool earthReset = usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse;
+        if (earthReset) {
             age=0;
             epoch[0]=epoch[1]=INT64_MIN;
         }
@@ -536,6 +569,7 @@ struct Renderer {
             p.temporal[3]=previewEarth ? 90.f : 360.f;
             p.orbit[1]=step.blend;
         }
+        bool hadHistory = age > 0;
         bool historyReset = !filter || !age || id!=lastId+1 || !continues(p);
         if (historyReset) age=0;
         if (age) {
@@ -591,82 +625,102 @@ struct Renderer {
                           p.orbit[1]==previous.orbit[1]));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
         bool reuse=stillFrames==12;
-        // Lighting volume: a 64^3 camera-anchored grid evaluated once per
+        // Lighting volume: a 128x128x96 tangent-radial grid evaluated once per
         // voxel (LightSlice) instead of a 15-probe sun march per lit sample.
+        // Horizontal axes lie in the local tangent plane and Z spans [0, ceiling],
+        // so horizontal cloud decks never slice diagonally across voxel planes.
         // Rebuilds write the inactive buffer a few slices per frame and are
         // published only after the command list executes.
         LightState next=lights;
-        // A history discontinuity (cut, warp, skipped event) must render the
-        // same procedural frame it always did: drop the published volume and
-        // abandon any half-built one, then rebuild from the new camera.
-        if (historyReset) { next.bound=false; next.build=-1; next.slices=0; }
-        const float lightExtent=32000.f;
-        const int lightN=128, lightBudget=16;
+        const float lightExtent=32000.f, lightSpan=ceiling+200.f;
+        const int lightW=128, lightD=96, lightBudget=16;
+        const bool lightBand = altitude <= ceiling + lightExtent*.5f + 500.f;
         bool lightFilling=false;
-        if ((experiment & 1) && !single && !reuse && p.orbit[0] < 1.f) {
-            const float pitch=lightExtent*(1.f/lightN), half=lightExtent*.5f;
-            bool restart=historyReset;
-            if (historyReset) {
-                for (int i=0;i<3;i++)
-                    next.origin[i]=floorf(p.camera[i]/pitch+.5f)*pitch-half;
-            } else if (next.build < 0 && !next.bound) {
-                for (int i=0;i<3;i++)
-                    next.origin[i]=floorf(p.camera[i]/pitch+.5f)*pitch-half;
-                restart=true;
-            } else {
-                for (int i=0;i<3;i++)
-                    if (fabsf(p.camera[i]-(next.origin[i]+half)) > .18f*lightExtent) restart=true;
-                float ds=(p.sun[0]-next.sun[0])*(p.sun[0]-next.sun[0])
-                        +(p.sun[1]-next.sun[1])*(p.sun[1]-next.sun[1])
-                        +(p.sun[2]-next.sun[2])*(p.sun[2]-next.sun[2]);
-                if (!restart)
-                    restart=fabsf(p.style[2]-next.phase) > .015f || ds > 1e-4f ||
-                            fabsf(p.orbit[1]-next.blend) > .02f ||
-                            p.layer[2] != next.cover || p.style[0] != next.scale ||
-                            p.camera[3] != next.radius || p.temporal[3] != next.earth;
-                if (restart)
-                    for (int i=0;i<3;i++)
-                        if (fabsf(p.camera[i]-(next.origin[i]+half)) > .18f*lightExtent)
-                            next.origin[i]=floorf(p.camera[i]/pitch+.5f)*pitch-half;
+        if (!(experiment & 1) || !filter || p.orbit[0] >= 1.f || !lightBand) {
+            next.bound=false; next.build=-1; next.slices=0;
+        } else if (!single && !reuse) {
+            bool skipped = !hadHistory || id != lastId + 1;
+            bool structural = memcmp(p.layer, next.layer, sizeof next.layer) != 0 ||
+                p.options[3] != next.stormTop || p.style[0] != next.scale ||
+                p.camera[3] != next.radius || p.temporal[3] != next.earth;
+            float ds = (p.sun[0]-next.sun[0])*(p.sun[0]-next.sun[0])
+                     + (p.sun[1]-next.sun[1])*(p.sun[1]-next.sun[1])
+                     + (p.sun[2]-next.sun[2])*(p.sun[2]-next.sun[2]);
+            bool bigJump = (next.bound || next.build >= 0) &&
+                (fabsf(p.style[2]-next.phase) > .05f || ds > .01f);
+            bool hardReset = earthReset || skipped || structural || bigJump;
+            if (hardReset) {
+                next.bound=false; next.build=-1; next.slices=0;
+            } else if (next.bound && lightDrifted(p.camera, next.activeBasis, .38f*lightExtent)) {
+                next.bound=false;
             }
+            const LightBasis& refBasis = next.build >= 0 ? next.buildBasis : next.activeBasis;
+            bool drifted = (next.bound || next.build >= 0) &&
+                lightDrifted(p.camera, refBasis, .18f*lightExtent);
+            bool stale = (next.bound || next.build >= 0) &&
+                (fabsf(p.style[2]-next.phase) > .015f || ds > 1e-4f ||
+                 fabsf(p.orbit[1]-next.blend) > .02f);
+            bool restart = (!next.bound && next.build < 0) || drifted || stale;
             if (restart) {
+                next.buildBasis = makeLightBasis(p.camera, lightSpan);
                 next.phase=p.style[2]; next.blend=p.orbit[1];
                 next.sun[0]=p.sun[0]; next.sun[1]=p.sun[1]; next.sun[2]=p.sun[2];
-                next.cover=p.layer[2]; next.scale=p.style[0];
+                memcpy(next.layer, p.layer, sizeof next.layer);
+                next.stormTop=p.options[3]; next.scale=p.style[0];
                 next.radius=p.camera[3]; next.earth=p.temporal[3];
-                next.build=1-next.active; next.slices=0; next.bound=false;
+                next.build=1-next.active; next.slices=0;
             }
             lightFilling=next.build >= 0;
         }
         if (lightFilling && !lightVolume[0].read.p) {
             for (int i=0;i<2;i++)
-                if (!lightVolume[i].create(device.p,lightN,DXGI_FORMAT_R16G16_FLOAT)) return false;
+                if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16_FLOAT)) return false;
         }
         ASVC_STAMP(0);
         ASVC_STAMP(5);
         if (lightFilling) {
-            D3D11_VIEWPORT tile={0,0,(float)lightN,(float)lightN,0,1};
+            D3D11_VIEWPORT tile={0,0,(float)lightW,(float)lightW,0,1};
             ctx->RSSetViewports(1,&tile);
             ctx->PSSetShader(lightFill.p,nullptr,0);
-            for (int k=0;k<lightBudget && next.slices<lightN;k++) {
-                for (int i=0;i<3;i++) p.lightGrid[i]=next.origin[i];
-                p.lightGrid[3]=lightExtent;
-                p.lightInfo[0]=(float)next.slices; p.lightInfo[1]=1.f/lightN; p.lightInfo[2]=(float)lightN; p.lightInfo[3]=0;
+            for (int i=0;i<3;i++) {
+                p.lightEast[i]=next.buildBasis.east[i];
+                p.lightNorth[i]=next.buildBasis.north[i];
+                p.lightUp[i]=next.buildBasis.up[i];
+            }
+            p.lightEast[3]=lightExtent;
+            p.lightNorth[3]=next.buildBasis.span;
+            p.lightUp[3]=0;
+            const int passes = lightD / lightBudget;
+            for (int k=0;k<lightBudget && next.slices<lightD;k++) {
+                // Interleave altitudes across rebuild frames so dense low-deck
+                // slices are spread evenly instead of spiking the first frame.
+                UINT z = (UINT)((next.slices % lightBudget) * passes + (next.slices / lightBudget));
+                p.lightInfo[0]=(float)z; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD; p.lightInfo[3]=0;
                 ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
                 Ref<ID3D11RenderTargetView> slice;
-                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16_FLOAT,0,(UINT)next.slices,slice))
+                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16_FLOAT,0,z,slice))
                     return false;
                 ctx->OMSetRenderTargets(1,&slice.p,nullptr);
                 ctx->Draw(3,0);
                 ++next.slices;
             }
             ctx->OMSetRenderTargets(0,nullptr,nullptr);
-            if (next.slices>=lightN) { next.active=next.build; next.bound=true; next.build=-1; next.slices=0; }
+            if (next.slices>=lightD) {
+                next.active=next.build;
+                next.activeBasis=next.buildBasis;
+                next.bound=true; next.build=-1; next.slices=0;
+            }
         }
         ASVC_STAMP(6);
-        for (int i=0;i<3;i++) p.lightGrid[i]=next.origin[i];
-        p.lightGrid[3]=lightExtent;
-        p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightN; p.lightInfo[2]=(float)lightN; p.lightInfo[3]=next.bound ? 1.f : 0.f;
+        for (int i=0;i<3;i++) {
+            p.lightEast[i]=next.activeBasis.east[i];
+            p.lightNorth[i]=next.activeBasis.north[i];
+            p.lightUp[i]=next.activeBasis.up[i];
+        }
+        p.lightEast[3]=lightExtent;
+        p.lightNorth[3]=next.activeBasis.span;
+        p.lightUp[3]=0;
+        p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD; p.lightInfo[3]=next.bound ? 1.f : 0.f;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
         if (lightMap && !reuse) {
             D3D11_VIEWPORT tile={0,0,256,256,0,1};

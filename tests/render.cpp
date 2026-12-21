@@ -179,7 +179,73 @@ static bool checkParticles(ID3D11Device* device,ID3D11DeviceContext* ctx,
 
 enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb, highZoom, highLimb, handoff };
 
-static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1) {
+static bool runMotion(ID3D11Device* device, ID3D11DeviceContext* ctx,
+                      ID3D11Texture2D* color, ID3D11Texture2D* read,
+                      ID3D11RenderTargetView* target, ID3D11DepthStencilView* dsv,
+                      ID3D11Query* clock) {
+    puts("case frame light_ms trace_ms total_ms active");
+    const float sky[]={.14f,.31f,.53f,1};
+    auto measure = [&](const char* tag, int id, const Params& p, int frameIdx) -> bool {
+        ctx->ClearRenderTargetView(target,sky);
+        ctx->ClearDepthStencilView(dsv,D3D11_CLEAR_DEPTH,0,0);
+        ctx->Begin(clock);
+        SubmitFrame(id,(float*)&p); drawEvent(id);
+        if (strncmp(message,"Rendering",9)) return false;
+        ctx->End(clock);
+        ctx->CopyResource(read,color);
+        D3D11_MAPPED_SUBRESOURCE map;
+        CHECK(ctx->Map(read,0,D3D11_MAP_READ,0,&map));
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
+        UINT64 t[7];
+        bool ok = ctx->GetData(clock,&data,sizeof data,0)==S_OK && !data.Disjoint;
+        for (int k=0;k<7 && ok;k++) ok = ctx->GetData(stamps[k].p,&t[k],sizeof(UINT64),0)==S_OK;
+        ctx->Unmap(read,0);
+        if (!ok) return false;
+        double lightMs = 1000.*(t[6]-t[5])/data.Frequency;
+        double traceMs = 1000.*(t[2]-t[1])/data.Frequency;
+        double totalMs = 1000.*(t[4]-t[0])/data.Frequency;
+        int active = strstr(message," light") ? 1 : 0;
+        printf("%s %d %.4f %.4f %.4f %d\n",tag,frameIdx,lightMs,traceMs,totalMs,active);
+        return true;
+    };
+    const float pitch=-.54f, el=.32f, az=1.4f;
+    Params deck={{0,6371000+5200,0,6371000},{.95f,0,0,.1f},
+                 {0,.534375f*cosf(pitch),-.534375f*sinf(pitch),750000},
+                 {0,sinf(pitch),cosf(pitch),0},
+                 {cosf(el)*sinf(az),sinf(el),cosf(el)*cosf(az),.25f},
+                 {1350,6900,.85f,.0017f},{1.65f,32,0,0},{2,0,0,12500},{.45f,.65f}};
+    equator(deck,1);
+    // 1. Cold rebuild + steady cruise crossing the 5.76 km drift boundary.
+    int id=50000;
+    for (int f=0;f<32;f++) {
+        Params p=deck;
+        if (f>=12) p.camera[0]+=400.f*(f-11);
+        if (!measure("cruise",id++,p,f)) return false;
+    }
+    // 2. Sudden 20-deg camera yaw snap after settling (screen history resets, light must stay bound).
+    id=60000;
+    for (int f=0;f<20;f++) {
+        Params p=deck;
+        if (f>=12) {
+            float yaw=.35f, ct=cosf(yaw), st=sinf(yaw);
+            for (int k=0;k<3;k++) {
+                float r=p.right[k], fw=p.forward[k];
+                p.right[k]=r*ct-fw*st; p.forward[k]=r*st+fw*ct;
+            }
+        }
+        if (!measure("yaw_snap",id++,p,f)) return false;
+    }
+    // 3. High-altitude view (65 km): lighting volume must not bake.
+    id=70000;
+    Params high=deck;
+    high.camera[0]=0; high.camera[1]=6371000+65000; high.camera[2]=0;
+    for (int f=0;f<10;f++) {
+        if (!measure("high65km",id++,high,f)) return false;
+    }
+    return true;
+}
+
+static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1, bool motion = false) {
     const bool sequence=scene!=Sequence::none;
     const bool transition=scene==Sequence::transition;
     const bool highZoom=scene==Sequence::highZoom;
@@ -221,15 +287,16 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     if(!Setup(color.p,noise,src)) return false;
     if(flags>=0) Configure(flags);
     free(noise);free(src);
-    if (!sequence && !benchmark && !checkFlare(device.p,ctx.p)) return false;
+    if (!sequence && !benchmark && !motion && !checkFlare(device.p,ctx.p)) return false;
     Ref<ID3D11Query> clock;
-    if (benchmark) {
+    if (benchmark || motion) {
         D3D11_QUERY_DESC q={D3D11_QUERY_TIMESTAMP_DISJOINT,0};
         CHECK(device->CreateQuery(&q,&clock.p));
         q.Query=D3D11_QUERY_TIMESTAMP;
         for(auto& t:stamps) CHECK(device->CreateQuery(&q,&t.p));
     }
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
+    if (motion) return runMotion(device.p,ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
     if (!sequence && !benchmark && !detail && !uhd &&
         !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
@@ -715,8 +782,9 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--highlimb")) scene=Sequence::highLimb;
     if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
     bool sweep=!strcmp(mode,"--sweep");
+    bool motion=!strcmp(mode,"--motion");
     bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
-                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark"),sweep,scene,flags);
+                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion);
     puts(message);
     return !ok;
 }
