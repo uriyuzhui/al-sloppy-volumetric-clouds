@@ -147,7 +147,7 @@ struct Renderer {
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
     Ref<ID3D11PixelShader> transmission, march, accumulate, resolve, flare, lightFill;
-    Ref<ID3D11PixelShader> bake, orbit, direct;
+    Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas;
     Target atlas[2], preview;
     int readyStrips[2]={};
     int64_t epoch[2]={INT64_MIN,INT64_MIN};
@@ -167,11 +167,16 @@ struct Renderer {
     }
 
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
-        Ref<ID3D11PixelShader> generator;
-        if (provider) {
+        Ref<ID3D11PixelShader> generator, gAtlas;
+        if (provider && !provider->replayMode) {
             Ref<ID3DBlob> code;
             if (!compile(src,"WeatherProbe","ps_5_0",code)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
+        }
+        if (provider && provider->replayMode) {
+            Ref<ID3DBlob> code;
+            if (!compile(src,"GlobalAtlas","ps_5_0",code)) return false;
+            CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gAtlas.p));
         }
         Ref<ID3DBlob> v, m, a, r, t, b, o, d, f, l;
         if (!compile(src,"Triangle","vs_5_0",v) || !compile(src,"March","ps_5_0",m)
@@ -197,6 +202,7 @@ struct Renderer {
         CHECK(device->CreatePixelShader(l->GetBufferPointer(),l->GetBufferSize(),nullptr,&ls.p));
         transmission.take(light); vertex.take(vs); march.take(ps); accumulate.take(ts); resolve.take(rs);
         flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
+        globalAtlas.take(gAtlas);
         if (provider) {
             provider->generate.take(generator);
             provider->schedule={};
@@ -533,7 +539,7 @@ struct Renderer {
             epoch[0]=epoch[1]=INT64_MIN;
         }
         if (request) {
-            p.temporal[3]=previewEarth ? 90.f : 360.f;
+            p.temporal[3]=earth->replayMode ? float(earth->replayH) : (previewEarth ? 90.f : 360.f);
             p.orbit[1]=step.blend;
         }
         bool historyReset = !filter || !age || id!=lastId+1 || !continues(p);
@@ -557,7 +563,7 @@ struct Renderer {
         UINT stride=1;
         // Stored-field stages retire the moving sub-grid; the legacy sparse
         // path stays available through Configure(0) for A/B captures.
-        bool slow=request ? !previewEarth && fabs(request->time-earth->schedule.previous)<.5 :
+        bool slow=request ? (earth->replayMode || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5)) :
             fabsf(p.style[2]-previous.style[2])<.00015f;
         if (!(experiment & 4) && slow && filter && age>=2 &&
             distanceSquared(p.camera,previous.camera)<10000 &&
@@ -715,7 +721,7 @@ struct Renderer {
             ctx->PSSetShaderResources(11,1,&plume.view.p);
             if (paired[id&31]) ctx->PSSetShaderResources(16,1,&backdrop.view.p);
         }
-        ctx->PSSetShader(single ? direct.p : resolve.p,nullptr,0);
+        ctx->PSSetShader(single ? ((p.style[3]>6.5f && globalAtlas.p) ? globalAtlas.p : direct.p) : resolve.p,nullptr,0);
         ctx->Draw(3,0);
         Ref<ID3D11CommandList> commands;
         ASVC_STAMP(4);
@@ -741,7 +747,7 @@ struct Renderer {
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
                  orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
-                 request ? (previewEarth ? "earth-preview" : "earth") : "procedural",stride,
+                 request ? (earth->replayMode ? "era5-replay" : previewEarth ? "earth-preview" : "earth") : "procedural",stride,
                  restore ? (paired[id&31] ? " particles" : " plume") : "",
                  flareFrame==id ? " flare" : "", next.bound ? " light" : "");
         return true;
@@ -797,7 +803,7 @@ API void* Setup(ID3D11Resource* anchor, const void* bytes, const char* src) {
 }
 API void* SetupEarth(ID3D11Resource* anchor,const void* bytes,const char* src,const uint8_t* data,int size) {
     Guard lock;
-    if (!src || !data || size!=asvc_weather::atlasBytes) return nullptr;
+    if (!src || !data || (size!=asvc_weather::atlasBytes && !EarthProvider::isReplay(data,size))) return nullptr;
     void* memory=malloc(sizeof(EarthProvider));
     if (!memory) return nullptr;
     auto* candidate=new (memory) EarthProvider;
