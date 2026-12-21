@@ -2,7 +2,7 @@
 cbuffer Frame : register(b0) {
     float4 eye, dx, dy, look, sun, layer, style, options, effects, target;
     float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit, foregroundFX;
-    float4 lightGrid, lightInfo;   // lighting volume origin+extent, slice/valid state
+    float4 lightEast, lightNorth, lightUp, lightInfo; // tangent-radial lighting volume
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -963,7 +963,9 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
     relief += .15*(folds.g-.48)*rim;
     float calm = interior*(1-.48*smoothstep(.48,.79,folds.b));
     mass += lerp(relief,(folds.r-.5)*.21,calm)*(1-.46*organized);
-    if (fine) {
+    // Skip high-frequency erosion when mass is already outside the range
+    // where fine detail can move bank/support off 0 or 1.
+    [branch] if (fine && (front>0 ? mass<.35 : (mass>-.03 && mass<.29))) {
         float3 detailUV = flowUV*9.63 + (folds.abr-.5)*.127;
         float4 edge = noise3(mul(float3x3(.8,-.6,0,.48,.64,-.6,.36,.48,.8),detailUV));
         float erosion = (edge.g-.485)*lerp(.13,.16,crisp) + (edge.r-.5)*.05;
@@ -1129,17 +1131,24 @@ float shadowAt(float3 p) {
     return lerp(sun.w*smoothstep(0,.22,elev)*(1-exp(-tau*ds*layer.w*.68)),cached,blend);
 }
 
-// Bake one Z slice of the camera-anchored lighting volume. It stores the
-// optical() sun path, so a view sample takes one lookup instead of a
-// 15-probe shadow march. The sky-occlusion probes stay in lighting():
-// their per-pixel sunPhase offsets do not survive voxel baking.
+// Bake one radial-altitude slice of the local tangent-space lighting volume.
+// Horizontal UVs span the tangent plane around the anchor and Z spans
+// [0, ceiling], keeping flat cloud decks aligned with slices everywhere on
+// the sphere while storing the optical() sun path in RG16F.
 float4 LightSlice(Raster r) : SV_Target {
-    float3 p = lightGrid.xyz + float3(r.uv.x, r.uv.y, (lightInfo.x + .5) * lightInfo.y) * lightGrid.w;
+    float x = (r.uv.x - .5) * lightEast.w;
+    float y = (r.uv.y - .5) * lightEast.w;
+    float R = eye.w + (lightInfo.x + .5) * lightInfo.y * lightNorth.w;
+    float z = sqrt(max(1.0, R*R - x*x - y*y));
+    float3 p = lightEast.xyz * x + lightNorth.xyz * y + lightUp.xyz * z;
     float4 w = weather(p);
     Cell cell = emptyCell();
-    // Per-voxel probe phase breaks the coherent contours a fixed stagger
-    // leaves across voxels (same reason the view path jitters sunPhase).
-    float phase = frac(sin(dot(p, float3(12.9898,78.233,37.719))) * 43758.5453);
+    // Integer voxel hash avoids float32 sin() precision loss at Earth radius.
+    uint3 v = uint3(uint2(r.pos.xy), uint(lightInfo.x));
+    uint h = v.x*1597334677u ^ v.y*3812015801u ^ v.z*2246822519u;
+    h = (h ^ (h >> 16)) * 2246822519u;
+    h = (h ^ (h >> 13)) * 3266489917u;
+    float phase = (h >> 8) / 16777216.0;
     float2 path = optical(p, w, cell, smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x), phase, .3);
     return float4(path.x, path.y, 0, 1);
 }
@@ -1150,29 +1159,28 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
     float warm = 1-smoothstep(.045,.30,elev);
     float3 sunlight = lerp(float3(1.14,.99,.81),float3(1.83,1.01,.124),warm);
     float3 ambient = lerp(float3(.085,.197,.37),float3(.20,.465,.83),smoothstep(-.1,1.20,h));
-    float2 path;
-    bool havePath = false;
-    if (lightInfo.w > 0 && lightGrid.w > 0) {
-        float3 grid = (p - lightGrid.xyz) / lightGrid.w;
-        float edge = max(abs(grid.x-.5),max(abs(grid.y-.5),abs(grid.z-.5)));
-        float fade = 1 - smoothstep(.40,.49,edge);
-        // Close hits keep the procedural march: a 250 m lighting voxel is too
+    float fade = 0;
+    float2 cached = 0;
+    if (lightInfo.w > 0 && lightEast.w > 0) {
+        float3 rel = p - lightUp.xyz * eye.w;
+        float2 uv = float2(dot(rel, lightEast.xyz), dot(rel, lightNorth.xyz)) / lightEast.w + .5;
+        float edge = max(abs(uv.x - .5), abs(uv.y - .5));
+        // Close hits keep the procedural march: a 250 m horizontal voxel is too
         // coarse to carry the local shadow gradient across a nearby bank.
-        fade *= smoothstep(2500,5000,distance);
+        fade = (1 - smoothstep(.40,.49,edge)) * smoothstep(2500,5000,distance)
+             * step(0, dot(p, lightUp.xyz));
         if (fade > 0) {
-            float4 light = lightVolume.SampleLevel(wrapLinear, grid, 0);
-            path = light.rg;
-            havePath = true;
-            if (fade < 1) {
-                float2 direct = optical(p,w,cell,smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x),
-                                        sunPhase,.3*smoothstep(1500,5500,distance/style.x));
-                path = lerp(direct, path, fade);
-            }
+            float alt = length(p) - eye.w;
+            float wz = clamp(alt / lightNorth.w, .5 * lightInfo.y, 1 - .5 * lightInfo.y);
+            cached = lightVolume.SampleLevel(wrapLinear, float3(uv, wz), 0).rg;
         }
     }
-    if (!havePath)
-        path = optical(p,w,cell,smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x),
-                       sunPhase,.3*smoothstep(1500,5500,distance/style.x));
+    float2 path = cached;
+    [branch] if (fade < 1) {
+        float2 direct = optical(p,w,cell,smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x),
+                                sunPhase,.3*smoothstep(1500,5500,distance/style.x));
+        path = lerp(direct, cached, fade);
+    }
     float tau = path.x;
     float cast = 1-exp(-path.y);
     // A high storm shadows even opaque parts of the lower bank where

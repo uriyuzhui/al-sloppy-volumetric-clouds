@@ -10,7 +10,7 @@ using KSP.UI.Screens;
 using System.Text.RegularExpressions;
 
 [assembly: System.Reflection.AssemblyTitle("Al Sloppy Volumetric Clouds")]
-[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.1.1.0")]
 
 namespace asvc
 {
