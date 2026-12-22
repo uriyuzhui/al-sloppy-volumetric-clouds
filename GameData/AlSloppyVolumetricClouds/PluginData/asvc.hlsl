@@ -2133,7 +2133,7 @@ Result Volume(Raster r) {
     float4 wa = 0, wb = weather(p+d*start);
     float ta = start, tb = start;
     Cell cell = emptyCell();
-    float visibility = 0, rangeSum = 0;
+    float visibility = 0, firstHit = -1, rangeSum = 0, range2Sum = 0;
     float lastLit = -1e6;
     float3 radiance = 0;
     [loop] for(int i=0;i<(int)style.y && t<end;i++) {
@@ -2210,8 +2210,12 @@ Result Volume(Raster r) {
                 radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,overhead));
                 lastLit = hit;
             }
-            light += radiance*(transmission*opacity);
-            rangeSum += hit*(transmission*opacity);
+            float hitWeight = transmission*opacity;
+            light += radiance*hitWeight;
+            if (firstHit < 0) firstHit = hit;
+            float dh = hit - firstHit;
+            rangeSum += dh*hitWeight;
+            range2Sum += dh*dh*hitWeight;
             // Atmospheric perspective belongs in radiance. Preserve
             // extinction through a thick bank in front of the sky/sea
             // seam, then merge the most distant silhouettes into haze.
@@ -2225,7 +2229,13 @@ Result Volume(Raster r) {
         }
     }
     float a = 1-transmission;
-    o.guide.z = rangeSum/max(a,1e-5);
+    if (firstHit >= 0 && a > 1e-5) {
+        float meanOffset = rangeSum/a;
+        float meanRange = firstHit + meanOffset;
+        o.guide.z = meanRange;
+        float var = max(0, range2Sum/a - meanOffset*meanOffset);
+        o.guide.w = saturate(sqrt(var)/max(meanRange, 100));
+    }
     float3 c = light/max(a,1e-5);
     float4 low = lerp(float4(display(c)*visibility,visibility),distant,farBlend);
     o.guide.y *= 1-.72*farBlend;
@@ -2265,6 +2275,7 @@ Result March(Raster r) {
         // end of the blend, invalidating history even in light wind.
         v.guide.z = v.guide.z>0 && shell.guide.z>0
             ? lerp(v.guide.z,shell.guide.z,orbit.x) : max(v.guide.z,shell.guide.z);
+        v.guide.w *= 1-orbit.x;
     }
     return v;
 }
@@ -2325,6 +2336,8 @@ Result Accumulate(Raster r) {
         fresh = all(pixel==min(center*stride+offset,int2(size)-1));
     }
     float4 guide = info.Load(int3(center,0));
+    float spread = guide.w;
+    guide.w = fresh ? 1 : 0;
     float4 current = cloud.Load(int3(center,0));
     Result o;
     o.light = current;
@@ -2332,6 +2345,7 @@ Result Accumulate(Raster r) {
     if (temporal.x==0) return o;
     float4 estimate=0;
     float2 guides=0;
+    float spreadSum=0;
     float rangeWeight=0;
     float total=0;
     // Match March's centre calculation exactly. Interpolated UVs
@@ -2368,7 +2382,7 @@ Result Accumulate(Raster r) {
         if (!inFront && abs(sampleGuide.x-guide.x)>.08*min(sampleGuide.x,guide.x)) k=0;
         estimate += k*c;
         guides += k*sampleGuide.yz;
-        if (range>0) rangeWeight+=k;
+        if (range>0) { spreadSum+=k*sampleGuide.w; rangeWeight+=k; }
         total += k;
         if (range>0) nearest=min(nearest,range);
     }
@@ -2379,6 +2393,7 @@ Result Accumulate(Raster r) {
             // neighbour. Leave the fallback empty but still check history.
             current=0;
             guide.yz=0;
+            spread=0;
             nearest=1e10;
         } else {
             current = estimate/total;
@@ -2387,6 +2402,7 @@ Result Accumulate(Raster r) {
             // the camera and triggers a false parallax rejection in wind.
             guide.y = guides.x/total;
             guide.z = rangeWeight>.0001 ? guides.y/rangeWeight : 0;
+            spread = rangeWeight>.0001 ? spreadSum/rangeWeight : 0;
         }
         if (sun.w>0 && orbit.x==0)
             guide.y = previousShadow(r.uv,size,guide.x,guide.y);
@@ -2446,35 +2462,44 @@ Result Accumulate(Raster r) {
     float parallax = length(shift)*size.y/max(100,guide.z*length(dy.xyz));
     float confidence = 1-smoothstep(.12,.75,mismatch*saturate(parallax*.5));
     // A single optical centroid cannot follow both the front and back
-    // of a translucent bank during a dolly. As their projections split,
-    // prefer this frame's observations. A pure rotation needs no penalty.
-    float separation = parallax * saturate(1-current.a*.75);
+    // of a translucent or multi-layer bank during translation. As their
+    // projections split, prefer fresh observations. Pure rotation has no split.
+    float separation = max(parallax*saturate(1-current.a*.75), parallax*spread*1.5);
     float refresh = smoothstep(1.5,12,separation);
     confidence *= 1-.86*refresh;
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
     float motion = length((uv-r.uv)*size);
-    [branch] if (sparse && motion>.005 && motion<3 && (old.z<.8*old.x || distant)) {
+    [branch] if (orbit.z>=2 && motion>.005 && old.w>=2 && (old.z<.8*old.x || distant)) {
         float4 cubic = sampleHistory(uv,size);
         // Limit ringing and keep empty pixels transparent.
         prior += clamp(cubic-prior,-.035,.035);
         prior = prior.a>0 ? prior/max(1,prior.a) : 0;
     }
 
-    // Bound the old sample by today's neighbourhood when a foreground lobe
-    // moves independently of the more distant cloud visible behind it.
-    // A sparse neighbourhood rarely bounds thin wisps. Tighten the
-    // clamp only as motion increases, keeping the depth checks above.
-    float trust = sparse ? 1-smoothstep(.25,3,motion) : 0;
+    // Bound the old sample by today's neighbourhood when translation causes
+    // foreground lobes to shift independently of clouds behind them.
+    // Keep light damping on pure rotation so cubic sharpening cannot ring.
+    float trust = orbit.z>=2 ? (1-smoothstep(.25,2.5,parallax))*(1-.15*smoothstep(.05,.5,motion)) : 0;
     prior = lerp(clamp(prior,lo-.025,hi+.025),prior,trust);
-    o.guide.w = min(temporal.x,old.w+1)*confidence;
-    float weight = o.guide.w/(o.guide.w+1);
+    // Under translation, viewing geometry and lighting evolve along the ray
+    // even on opaque clouds. Shorten the history window so fresh rays converge
+    // quickly without forcing non-fresh pixels onto blurry spatial fallbacks.
+    float drift = parallax*(1+3*spread);
+    float translate = smoothstep(.35,2.2,drift);
+    float maxAge = lerp(temporal.x,.85,translate);
+    // A spatial fallback (old.w == 0) must not poison translated clouds; under
+    // pure rotation keep a 50% prior weight on the first fresh hit to avoid pops.
+    float priorBase = old.w>0 ? old.w : (1-translate);
+    float priorCount = min(maxAge,priorBase)*confidence;
+    float weight = priorCount/(priorCount+1);
+    o.guide.w = min(9.0,priorCount+1);
     if (!fresh) {
-        // The history already contains an observation for this pixel.
-        // Avoid integrating the spatial estimate as a fresh ray.
+        // Keep non-fresh pixels temporally stable while waiting for a fresh ray,
+        // without inventing fake observation count (old.w stays 0 until hit).
         weight = confidence;
         o.guide.w = old.w*confidence;
-        if (orbit.x>0 && sameSurface) o.guide.y = lerp(guide.y,old.y,confidence);
-        o.guide.z = lerp(guide.z,max(0,old.z-dot(shift,rayAt(r.uv))),confidence);
+        if (orbit.x>0 && sameSurface) o.guide.y = lerp(guide.y,old.y,weight);
+        o.guide.z = lerp(guide.z,max(0,old.z-dot(shift,rayAt(r.uv))),weight);
     }
     o.light = lerp(current,prior,weight);
     return o;
