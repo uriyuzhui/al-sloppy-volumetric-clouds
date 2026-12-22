@@ -112,7 +112,7 @@ struct LightBasis {
     float span = 0;
 };
 struct LightState {
-    bool bound = false;
+    bool bound = false, bounce = false;
     int active = 0, build = -1, slices = 0;
     LightBasis activeBasis, buildBasis;
     float phase = 0, blend = 0, sun[3] = {};
@@ -651,7 +651,8 @@ struct Renderer {
             bool skipped = !hadHistory || id != lastId + 1;
             bool structural = memcmp(p.layer, next.layer, sizeof next.layer) != 0 ||
                 p.options[3] != next.stormTop || p.style[0] != next.scale ||
-                p.camera[3] != next.radius || p.temporal[3] != next.earth;
+                p.camera[3] != next.radius || p.temporal[3] != next.earth ||
+                (p.effects[1] > 0.f) != next.bounce;
             float ds = (p.sun[0]-next.sun[0])*(p.sun[0]-next.sun[0])
                      + (p.sun[1]-next.sun[1])*(p.sun[1]-next.sun[1])
                      + (p.sun[2]-next.sun[2])*(p.sun[2]-next.sun[2]);
@@ -664,26 +665,41 @@ struct Renderer {
                 next.bound=false;
             }
             const LightBasis& refBasis = next.build >= 0 ? next.buildBasis : next.activeBasis;
+            float driftLimit = next.build >= 0 ? .34f*lightExtent : .18f*lightExtent;
             bool drifted = (next.bound || next.build >= 0) &&
-                lightDrifted(p.camera, refBasis, .18f*lightExtent);
+                lightDrifted(p.camera, refBasis, driftLimit);
             bool stale = (next.bound || next.build >= 0) &&
                 (fabsf(p.style[2]-next.phase) > .015f || ds > 1e-4f ||
                  fabsf(p.orbit[1]-next.blend) > .02f);
             bool restart = (!next.bound && next.build < 0) || drifted || stale;
             if (restart) {
-                next.buildBasis = makeLightBasis(p.camera, lightSpan);
+                float anchor[4] = { p.camera[0], p.camera[1], p.camera[2], p.camera[3] };
+                if (!hardReset && hadHistory && id == lastId + 1) {
+                    float dx = p.camera[0] - previous.camera[0];
+                    float dy = p.camera[1] - previous.camera[1];
+                    float dz = p.camera[2] - previous.camera[2];
+                    float step = sqrtf(dx*dx + dy*dy + dz*dz);
+                    if (step > 1.f && step < 4000.f) {
+                        float lead = fminf(3.f * step, 3500.f) / step;
+                        anchor[0] += dx * lead;
+                        anchor[1] += dy * lead;
+                        anchor[2] += dz * lead;
+                    }
+                }
+                next.buildBasis = makeLightBasis(anchor, lightSpan);
                 next.phase=p.style[2]; next.blend=p.orbit[1];
                 next.sun[0]=p.sun[0]; next.sun[1]=p.sun[1]; next.sun[2]=p.sun[2];
                 memcpy(next.layer, p.layer, sizeof next.layer);
                 next.stormTop=p.options[3]; next.scale=p.style[0];
                 next.radius=p.camera[3]; next.earth=p.temporal[3];
+                next.bounce=p.effects[1] > 0.f;
                 next.build=1-next.active; next.slices=0;
             }
             lightFilling=next.build >= 0;
         }
         if (lightFilling && !lightVolume[0].read.p) {
             for (int i=0;i<2;i++)
-                if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16_FLOAT)) return false;
+                if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
         }
         ASVC_STAMP(0);
         ASVC_STAMP(5);
@@ -707,7 +723,7 @@ struct Renderer {
                 p.lightInfo[0]=(float)z; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD; p.lightInfo[3]=0;
                 ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
                 Ref<ID3D11RenderTargetView> slice;
-                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16_FLOAT,0,z,slice))
+                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16B16A16_FLOAT,0,z,slice))
                     return false;
                 ctx->OMSetRenderTargets(1,&slice.p,nullptr);
                 ctx->Draw(3,0);
