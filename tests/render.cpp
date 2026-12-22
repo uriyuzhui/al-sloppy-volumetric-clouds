@@ -245,7 +245,93 @@ static bool runMotion(ID3D11Device* device, ID3D11DeviceContext* ctx,
     return true;
 }
 
-static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1, bool motion = false) {
+// Gameplay camera motion at the shipped 1440p, divisor 2 and 32 steps.
+// Each case settles, then orbits, climbs or flies like a KSP chase camera
+// at 60 frames per second. Selected poses are also rendered held still
+// from a cold start, giving a settled reference for the moving frame.
+static bool runFlight(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Texture2D* read,
+                      ID3D11RenderTargetView* target, ID3D11DepthStencilView* dsv,
+                      ID3D11Query* clock) {
+    struct Flight { const char* name; float altitude, pitch, yawRate, climb, dolly; };
+    const Flight flights[]={
+        {"orbit15",3100,-.04f,.25f,0,0},   // degrees per frame, metres per frame
+        {"orbit30",3100,-.04f,.5f,0,0},
+        {"orbit60",3100,-.04f,1,0,0},
+        {"orbit120",3100,-.04f,2,0,0},
+        {"ascent",2600,-.10f,.1f,10,0},
+        {"combo",2600,-.10f,1,10,0},
+        {"dolly",3100,-.04f,0,0,6},
+    };
+    // A settled 4x4 refresh needs about 9 observations of every pixel.
+    const int warm=24, moving=36, settle=160;
+    const int refs[]={3,11,19,27,35};
+    const float sky[]={.16f,.31f,.45f,1};
+    puts("flight frame total_ms stride");
+    int base=900000;
+    for (const Flight& f : flights) {
+        auto pose=[&](int tick, int clockTick) {
+            float yaw=f.yawRate*.017453293f*tick, pitch=f.pitch;
+            float c=cosf(pitch), s=sinf(pitch), cy=cosf(yaw), sy=sinf(yaw);
+            Params p={{0,6371000+f.altitude+f.climb*tick,0,6371000},{.96f*cy,0,-.96f*sy,.1f},
+                {-.54f*s*sy,.54f*c,-.54f*s*cy,3000000},{c*sy,s,c*cy,0},
+                {.6f,.65f,sqrtf(.64f-.65f*.65f),.25f},{1350,6900,.85f,.0017f},
+                {1.65f,32,4.85e-6f*clockTick,0},{2,0,0,12500},{.45f,.65f}};
+            // A chase camera circles its vessel 25 m away, then flies on.
+            p.camera[0]+=-25*c*sy+f.dolly*tick*sinf(.3f);
+            p.camera[2]+=-25*c*cy+f.dolly*tick*cosf(.3f);
+            equator(p,.53f);
+            return p;
+        };
+        auto frame=[&](const Params& p, int id, FILE* out, bool timed) -> bool {
+            ctx->ClearRenderTargetView(target,sky);
+            ctx->ClearDepthStencilView(dsv,D3D11_CLEAR_DEPTH,0,0);
+            if (timed) ctx->Begin(clock);
+            SubmitFrame(id,(float*)&p); drawEvent(id);
+            if (strncmp(message,"Rendering",9)) return false;
+            if (timed) ctx->End(clock);
+            if (!out) return true;
+            ctx->CopyResource(read,color);
+            D3D11_MAPPED_SUBRESOURCE map;
+            CHECK(ctx->Map(read,0,D3D11_MAP_READ,0,&map));
+            bool ok=true;
+            if (timed) {
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
+                UINT64 a,b;
+                ok=ctx->GetData(clock,&data,sizeof data,0)==S_OK && !data.Disjoint &&
+                   ctx->GetData(stamps[0].p,&a,sizeof a,0)==S_OK &&
+                   ctx->GetData(stamps[4].p,&b,sizeof b,0)==S_OK;
+                const char* stride=strstr(message,"stride ");
+                if (ok) printf("%s %d %.4f %d\n",f.name,id-base-warm,1000.*(b-a)/data.Frequency,
+                               stride ? atoi(stride+7) : 0);
+            }
+            for (int y=360;y<1080 && ok;y++)
+                ok=fwrite((char*)map.pData+y*map.RowPitch+640*4,4,1280,out)==1280;
+            ctx->Unmap(read,0);
+            return ok;
+        };
+        char name[96];
+        snprintf(name,sizeof name,".build/flight_%s.rgba",f.name);
+        FILE* out=fopen(name,"wb");
+        snprintf(name,sizeof name,".build/flight_%s_ref.rgba",f.name);
+        FILE* ref=fopen(name,"wb");
+        if (!out || !ref) return false;
+        for (int k=0;k<warm+moving;k++) {
+            int tick=k<warm ? 0 : k-warm+1;
+            if (!frame(pose(tick,k),base+k,k<warm ? nullptr : out,k>=warm)) return false;
+        }
+        for (int r : refs) {
+            int id=base+1000+100*r;
+            for (int k=0;k<settle;k++)
+                if (!frame(pose(r+1,warm+r),id+k,k+1==settle ? ref : nullptr,false)) return false;
+        }
+        fclose(out); fclose(ref);
+        puts(message); fflush(stdout);
+        base+=10000;
+    }
+    return true;
+}
+
+static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1, int motion = 0) {
     const bool sequence=scene!=Sequence::none;
     const bool transition=scene==Sequence::transition;
     const bool highZoom=scene==Sequence::highZoom;
@@ -265,8 +351,8 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     CHECK(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
                             &device.p,&level,&ctx.p));
     // Two extra pixels per edge cover the native 5x5 resolve.
-    const int w=sequence ? 2560 : uhd ? 1924 : (detail || benchmark) ? 1920 : 960;
-    const int h=sequence ? 1440 : uhd ? 1084 : (detail || benchmark) ? 1080 : 540;
+    const int w=(sequence || motion==2) ? 2560 : uhd ? 1924 : (detail || benchmark) ? 1920 : 960;
+    const int h=(sequence || motion==2) ? 1440 : uhd ? 1084 : (detail || benchmark) ? 1080 : 540;
     D3D11_TEXTURE2D_DESC info={};
     info.Width=w;info.Height=h;info.MipLevels=info.ArraySize=info.SampleDesc.Count=1;
     info.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -296,7 +382,8 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
         for(auto& t:stamps) CHECK(device->CreateQuery(&q,&t.p));
     }
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
-    if (motion) return runMotion(device.p,ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
+    if (motion==1) return runMotion(device.p,ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
+    if (motion==2) return runFlight(ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
     if (!sequence && !benchmark && !detail && !uhd &&
         !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
@@ -782,7 +869,7 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--highlimb")) scene=Sequence::highLimb;
     if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
     bool sweep=!strcmp(mode,"--sweep");
-    bool motion=!strcmp(mode,"--motion");
+    int motion=!strcmp(mode,"--motion") ? 1 : !strcmp(mode,"--flight") ? 2 : 0;
     bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
                 scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion);
     puts(message);

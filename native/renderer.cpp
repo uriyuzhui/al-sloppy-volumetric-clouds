@@ -607,10 +607,10 @@ struct Renderer {
                 distanceSquared(p.right,previous.right)<.0004f ? 3 : 2;
         }
         // On settled views with enough spatial support, spread a refresh
-        // over 16 frames. Keep denser updates on motion and while settling
-        // the paused image (the pause cache only waits twelve frames).
+        // over 16 frames (<1.5 m/frame, <7 deg/s). Keep denser updates on
+        // motion and while settling the paused image (pause cache waits 12 frames).
         if (!(experiment & 4) && stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
-            distanceSquared(p.camera,previous.camera)<64 &&
+            distanceSquared(p.camera,previous.camera)<2.25f &&
             distanceSquared(p.forward,previous.forward)<.000004f &&
             distanceSquared(p.up,previous.up)<.000004f &&
             distanceSquared(p.right,previous.right)<.000004f)
