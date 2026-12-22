@@ -191,7 +191,9 @@ namespace asvc
         CameraEvent stage;
         readonly float[] frame = new float[36];
         readonly float[] axes = new float[12];
-        bool earthReady;
+        bool earthReady, earthReplay;
+        readonly float[] menuAxes = new float[12];
+        bool menuAxesReady;
         string generatorPath;
         DateTime generatorTime;
         readonly HashSet<int> seen = new HashSet<int>();
@@ -279,14 +281,17 @@ namespace asvc
                 generatorPath = Path.Combine(directory,"synoptic.hlsl");
                 generatorTime = File.GetLastWriteTimeUtc(generatorPath);
                 string path = Path.Combine(directory,"earth.bin");
-                if (new FileInfo(path).Length != 240*120*4*24)
-                    throw new InvalidDataException("Invalid Earth atlas size");
                 byte[] atlas = File.ReadAllBytes(path);
+                bool isReplay = atlas.Length > 288 && atlas[0] == (byte)'A' && atlas[1] == (byte)'S' &&
+                                atlas[2] == (byte)'V' && atlas[3] == (byte)'R';
+                if (!isReplay && atlas.Length != 240*120*4*24)
+                    throw new InvalidDataException("Invalid Earth atlas size");
                 render = Native.SetupEarth(anchor,noise,EarthSource(),atlas,atlas.Length);
                 if (render == IntPtr.Zero)
                     throw new InvalidOperationException(Native.Report());
                 earthReady = true;
-                Debug.Log(Prefix + "Earth weather available");
+                earthReplay = isReplay;
+                Debug.Log(Prefix + (isReplay ? "Earth ERA5 replay weather available" : "Earth weather available"));
             }
             catch (Exception ex)
             {
@@ -537,6 +542,7 @@ namespace asvc
                     }
                 }
                 if (globe == null) return;
+                menuAxesReady = ComputeMenuAxes(globe.sharedMesh);
                 menuSun = null;
                 foreach (Light lamp in FindObjectsOfType<Light>())
                     if (lamp.type == LightType.Directional && lamp.enabled &&
@@ -567,10 +573,56 @@ namespace asvc
             if (seen.Add(cam.GetInstanceID()))
                 Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius
                     +" stage "+CameraEvent.BeforeForwardAlpha);
-            Native.Submit(++sequence,frame);
+            ++sequence;
+            if (earthReady && profile.earthWeather && rss)
+                Native.SubmitEarth(sequence,frame,earthReplay ? 0.0 : Time.time,profile.seed,globe.GetInstanceID(),menuAxes);
+            else
+                Native.Submit(sequence,frame);
             // The submenu labels are transparent meshes on this camera.
             // Composite after opaque globe depth but before those labels.
             Attach(cam,false,CameraEvent.BeforeForwardAlpha);
+        }
+
+        // Fit geographic axes (0E, North, 90E) in the menu globe's local mesh space
+        // from its equirectangular UVs (KSP/RSS convention: lon = (0.25 - u) * 2pi).
+        bool ComputeMenuAxes(Mesh mesh)
+        {
+            // Default KSP CelestialBody orientation (+X=0E, +Y=North, +Z=90E)
+            Array.Clear(menuAxes,0,12);
+            menuAxes[0]=1f; menuAxes[5]=1f; menuAxes[10]=1f;
+            if (mesh == null || !mesh.isReadable) return false;
+            Vector3[] verts = mesh.vertices;
+            Vector2[] uvs = mesh.uv;
+            if (verts == null || uvs == null || verts.Length != uvs.Length || verts.Length < 16) return false;
+            Vector3 acc0 = Vector3.zero, acc90 = Vector3.zero, accN = Vector3.zero;
+            int count = 0;
+            for (int i = 0; i < verts.Length; i++)
+            {
+                Vector3 n = verts[i].normalized;
+                if (n.sqrMagnitude < .5f) continue;
+                float v = uvs[i].y;
+                if (Mathf.Abs(n.y) > .6f)
+                    accN += (v > .5f ? n : -n);
+                if (Mathf.Abs(n.y) < .35f)
+                {
+                    // On KSP/RSS equirectangular spheres u=0.25 is 0E, u=0 is 90E, u=0.5 is 90W.
+                    float lon = (0.25f - uvs[i].x) * 6.2831853f;
+                    float c = Mathf.Cos(lon), s = Mathf.Sin(lon);
+                    Vector3 eq = new Vector3(n.x, 0f, n.z);
+                    acc0 += eq * c;
+                    acc90 += eq * s;
+                    count++;
+                }
+            }
+            if (count < 8 || acc0.sqrMagnitude < 1e-4f || acc90.sqrMagnitude < 1e-4f) return false;
+            Vector3 north = accN.sqrMagnitude > 1e-4f ? accN.normalized : Vector3.up;
+            Vector3 lon0 = (acc0 - north * Vector3.Dot(acc0, north)).normalized;
+            Vector3 lon90 = (acc90 - north * Vector3.Dot(acc90, north) - lon0 * Vector3.Dot(acc90, lon0)).normalized;
+            menuAxes[0]=lon0.x; menuAxes[1]=lon0.y; menuAxes[2]=lon0.z;
+            menuAxes[4]=north.x; menuAxes[5]=north.y; menuAxes[6]=north.z;
+            menuAxes[8]=lon90.x; menuAxes[9]=lon90.y; menuAxes[10]=lon90.z;
+            Debug.Log(Prefix + "Menu globe geo axes 0E=" + lon0 + " N=" + north + " 90E=" + lon90);
+            return true;
         }
 
         static bool IsEmission(Material material)
@@ -823,7 +875,10 @@ namespace asvc
             float units = scaled ? (float)(ScaledSpace.ScaledToLocalSpace(Vector3.right)
                 - ScaledSpace.ScaledToLocalSpace(Vector3.zero)).magnitude : 1f;
             double time = Planetarium.GetUniversalTime();
-            double phase = time * profile.wind / body.Radius;
+            bool staticReplay = earthReady && earthReplay && profile.earthWeather &&
+                body.Radius > 6300000 && body.Radius < 6450000 &&
+                (body.bodyName == "Earth" || body.bodyName == "Kerbin");
+            double phase = staticReplay ? 0.0 : time * profile.wind / body.Radius;
             Quaternion basis = Quaternion.AngleAxis((float)(-phase * Mathf.Rad2Deg % 360), Vector3.up)
                              * Quaternion.Inverse(body.bodyTransform.rotation);
             float tan = Mathf.Tan(cam.fieldOfView * Mathf.Deg2Rad * .5f);
@@ -876,7 +931,8 @@ namespace asvc
             frame[20] = profile.bottom; frame[21] = profile.top;
             frame[22] = profile.cover; frame[23] = profile.extinction;
             frame[24] = profile.scale; frame[25] = profile.steps;
-            frame[26] = profile.wind == 0 ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
+            bool staticReplay = earthReady && earthReplay && profile.earthWeather && rss;
+            frame[26] = (profile.wind == 0 || staticReplay) ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
             frame[27] = profile.diagnostics;
             // A negative divisor requests paused image reuse.
             frame[28] = scaled ? profile.mapDivisor : hold ? -profile.divisor : profile.divisor;

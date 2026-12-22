@@ -59,7 +59,7 @@ struct Harness {
         return true;
     }
 
-    bool renderToFile(int w, int h, Params p, const float axes[12], int warmup, const char* outPath, double* outMs=nullptr) {
+    bool renderToFile(int w, int h, Params p, const float axes[12], int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr) {
         D3D11_TEXTURE2D_DESC desc={};
         desc.Width=w; desc.Height=h;
         desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
@@ -78,7 +78,8 @@ struct Harness {
         CHECK(device->CreateDepthStencilView(depth.p,nullptr,&dsv.p));
 
         ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
-        const float bg[]={.018f,.045f,.095f,1.f};
+        const float defBg[]={.018f,.045f,.095f,1.f};
+        const float* bg = customBg ? customBg : defBg;
 
         for (int k=0;k<warmup;k++) {
             ctx->ClearRenderTargetView(rtv.p,bg);
@@ -166,12 +167,13 @@ int main(int argc, char** argv) {
     char out[256];
 
     // 1. Full global equirectangular cloud atlas (2880x1440 via DirectOrbit style.w=7)
+    // Warm up 17 frames so all 32 strips (2/frame) of the 8192x4096 dual Lambert atlas bake & mipmap!
     {
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/global_atlas_%s.rgba",tag);
-        EXPECT(H.renderToFile(2880,1440,p,identityAxes,1,out,&ms));
+        EXPECT(H.renderToFile(2880,1440,p,identityAxes,17,out,&ms));
     }
 
     if (!fullSuite) {
@@ -179,52 +181,76 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // 2. Three full-globe 3D orbital disks (1200x1200, 14,500 km altitude)
-    // First disk warms up 13 frames so all 12 strips of the 3072x1536 global Lambert atlas bake once & stay cached!
-    struct DiskView { const char* name; float lon, lat; int warmup; };
+    // 2. Four full-globe 3D orbital disks (1200x1200, 14,500 km altitude) including South Pole!
+    struct DiskView { const char* name; float lon, lat; float sx, sy, sz; };
     const DiskView disks[]={
-        {"americas", -68.f,  10.f, 13},
-        {"africa",     5.f,  -8.f,  1},
-        {"pacific", -145.f, -12.f,  1},
+        {"americas",  -68.f,  10.f,  .84f, .30f,-.45f},
+        {"southpole",  30.f, -76.f,  .68f, .35f,-.64f}, // Matches user Image 2 (Antarctica/Southern Ocean!)
+        {"africa",      5.f,  -8.f,  .84f, .30f,-.45f},
+        {"pacific",  -145.f, -12.f,  .84f, .30f,-.45f},
     };
+    const float diskOcean[] = {.065f, .155f, .31f, 1.f}; // Realistic space-view sunlit ocean (reveals alpha & shadows!)
     for (auto& dv : disks) {
         float axes[12], ed[3];
         geoBasis(dv.lon, dv.lat, axes, ed);
-        // Sun slightly west-north of camera for crisp 3D relief shading across the globe
         Params p={{6371000+14500000.f,0,0,6371000},{0,0,.38f,1200.f},{0,.38f,0,6e12f},
-                  {-1,0,0,1.f},{.84f,.30f,-.45f,.45f},{1350,6900,.45f,.0017f},
+                  {-1,0,0,1.f},{dv.sx,dv.sy,dv.sz,.50f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/disk_%s_%s.rgba",dv.name,tag);
-        EXPECT(H.renderToFile(1200,1200,p,axes,dv.warmup,out,&ms));
+        EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,diskOcean));
     }
 
-    // 3. Six close-up orbital regime views (768x768, 420 km altitude, ~6-deg footprint)
+    // 2b. Oblique LEO trade-cumulus view over sunlit KSP ocean blue (matches user Image 3: verifies shadows & parallax!)
+    {
+        float axes[12], ed[3];
+        geoBasis(-38.f, 22.f, axes, ed);
+        double pr = -26.0 * (3.141592653589793 / 180.0);
+        float sp = (float)sin(pr), cp = (float)cos(pr);
+        // Low-ish sun from right/side so cloud shadows offset cleanly across sunlit blue ocean!
+        Params p={{6371000+320000.f,0,0,6371000},{0,0,.96f,1200.f},{cp*.54f,-sp*.54f,0,6e12f},
+                  {sp,cp,0,1.f},{.42f,.22f,.88f,.60f},{1350,6900,.36f,.0017f},
+                  {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+        const float sunlitOcean[] = {.14f, .33f, .58f, 1.f};
+        snprintf(out,sizeof out,".build/replay/leo_oblique_%s.rgba",tag);
+        EXPECT(H.renderToFile(1280,720,p,axes,1,out,&ms,sunlitOcean));
+    }
+
+    // 3. Ten MODIS-matched 520 km top-down orbital visible calibration patches (512x512, 470 km alt)
     struct CloseView { const char* name; float lon, lat; };
     const CloseView closes[]={
         {"irma",      -71.8f,  21.2f},
+        {"jose",      -53.3f,  15.5f},
         {"peru",      -82.0f, -15.0f},
         {"atlantic",    0.0f, -15.0f},
         {"southeast",-100.0f, -15.0f},
         {"trades",    -30.0f,  20.0f},
         {"tasman",    156.0f, -38.0f},
+        {"arctic",     12.0f,  76.0f},
+        {"california",-126.0f, 32.0f},
+        {"indian",     82.0f, -24.0f},
     };
+    const float modisOcean[] = {.045f, .095f, .185f, 1.f}; // MODIS deep ocean blue
     for (auto& cv : closes) {
         float axes[12], ed[3];
         geoBasis(cv.lon, cv.lat, axes, ed);
-        Params p={{6371000+420000.f,0,0,6371000},{0,0,.55f,1200.f},{0,.55f,0,6e12f},
-                  {-1,0,0,1.f},{.72f,.42f,-.55f,.55f},{1350,6900,.45f,.0017f},
+        Params p={{6371000+470000.f,0,0,6371000},{0,0,.55f,1200.f},{0,.55f,0,6e12f},
+                  {-1,0,0,1.f},{.78f,.38f,-.49f,.50f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/orbit_%s_%s.rgba",cv.name,tag);
-        EXPECT(H.renderToFile(768,768,p,axes,1,out,&ms));
+        EXPECT(H.renderToFile(512,512,p,axes,1,out,&ms,modisOcean));
     }
 
-    // 4. Four real 3D volumetric flight views (1280x720, div=2, 48 steps, Stage 1 lighting volume!)
+#ifndef ASVC_FAST_ORBIT
+    // 4. Real 3D volumetric flight views (1280x720, div=2, 32 steps matching rss.cfg!)
+    // Includes Cape Canaveral oblique zoom A/B pair (5.5 km vs 7.5 km) to check zoom consistency!
     struct FlightView { const char* name; float lon, lat, alt, pitchDeg; };
     const FlightView flights[]={
         {"irma",      -71.2f,  21.2f, 13000.f, -24.f}, // High oblique looking at Hurricane Irma eyewall
         {"peru",      -82.0f, -15.0f,  3400.f, -14.f}, // Above Peruvian Sc deck
         {"southeast",-100.0f, -15.0f,  2600.f, -12.f}, // Over marine open-cell rings
         {"cape",      -80.66f, 28.55f,  250.f,  14.f}, // Looking up from Cape Canaveral pad!
+        {"zoom_a",    -80.66f, 28.55f, 5600.f,  -8.f}, // Cape oblique mid-altitude (below top)
+        {"zoom_b",    -80.66f, 28.55f, 7600.f,  -8.f}, // Cape oblique high-altitude (above top)
     };
     for (auto& fv : flights) {
         float axes[12], ed[3];
@@ -234,12 +260,13 @@ int main(int argc, char** argv) {
         // Camera looks northward (+Y) pitched up/down by pitchDeg; +X is local Up!
         // forward = (sp, cp, 0), up = (cp, -sp, 0), right = cross(up, forward) -> (0, 0, +1)
         Params p={{6371000+fv.alt,0,0,6371000},{0,0,.96f,.1f},{cp*.54f,-sp*.54f,0,3000000.f},
-                  {sp,cp,0,0.f},{.58f,.48f,.66f,.55f},{1200,6800,.45f,.0017f},
-                  {1.65f,48,0,0},{2.f,0,.75f,12500},{.45f,.65f}};
+                  {sp,cp,0,0.f},{.58f,.48f,.66f,.55f},{1350,6900,.36f,.0017f},
+                  {1.65f,32,0,0},{2.f,0,.75f,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/flight_%s_%s.rgba",fv.name,tag);
-        // Warm up 10 frames so the 128^3 lighting volume (8 frames) finishes & settles!
+        // Warm up 10 frames so the 128^3 lighting volume (6 frames) finishes & settles!
         EXPECT(H.renderToFile(1280,720,p,axes,10,out,&ms));
     }
+#endif
 
     // 5. Also test compact 360x180 production snapshot without recompiling shaders!
     if (argc > 3 && strcmp(argv[3], "--atlas-only") != 0) {

@@ -61,7 +61,8 @@ static float distanceSquared(const float* a,const float* b) {
 struct Target {
     Ref<ID3D11RenderTargetView> write;
     Ref<ID3D11ShaderResourceView> read;
-    void clear() { write.clear(); read.clear(); }
+    UINT width=0, height=0;
+    void clear() { write.clear(); read.clear(); width=height=0; }
     bool create(ID3D11Device* device, UINT w, UINT h, DXGI_FORMAT format, bool mipmaps=false) {
         D3D11_TEXTURE2D_DESC info = {};
         info.Width=w; info.Height=h; info.Format=format;
@@ -73,6 +74,7 @@ struct Target {
         read.clear(); write.clear();
         CHECK(device->CreateRenderTargetView(texture.p,nullptr,&write.p));
         CHECK(device->CreateShaderResourceView(texture.p,nullptr,&read.p));
+        width=w; height=h;
         return true;
     }
 };
@@ -211,27 +213,32 @@ struct Renderer {
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gAtlas.p));
         }
         Ref<ID3DBlob> v, m, a, r, t, b, o, d, f, l;
-        if (!compile(src,"Triangle","vs_5_0",v) || !compile(src,"March","ps_5_0",m)
-            || !compile(src,"Transmission","ps_5_0",t)
-            || !compile(src,"Accumulate","ps_5_0",a)
+        if (!compile(src,"Triangle","vs_5_0",v)
             || !compile(src,"BakeWeather","ps_5_0",b)
             || !compile(src,"Orbit","ps_5_0",o)
-            || !compile(src,"DirectOrbit","ps_5_0",d)
+            || !compile(src,"DirectOrbit","ps_5_0",d)) return false;
+#ifndef ASVC_FAST_ORBIT
+        if (!compile(src,"March","ps_5_0",m)
+            || !compile(src,"Transmission","ps_5_0",t)
+            || !compile(src,"Accumulate","ps_5_0",a)
             || !compile(src,"Flare","ps_5_0",f)
             || !compile(src,"LightSlice","ps_5_0",l)
             || !compile(src,"Resolve","ps_5_0",r)) return false;
+#endif
         Ref<ID3D11VertexShader> vs;
         Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds, fs, ls;
-        CHECK(device->CreatePixelShader(f->GetBufferPointer(),f->GetBufferSize(),nullptr,&fs.p));
+        CHECK(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs.p));
         CHECK(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&bs.p));
         CHECK(device->CreatePixelShader(o->GetBufferPointer(),o->GetBufferSize(),nullptr,&os.p));
         CHECK(device->CreatePixelShader(d->GetBufferPointer(),d->GetBufferSize(),nullptr,&ds.p));
+#ifndef ASVC_FAST_ORBIT
+        CHECK(device->CreatePixelShader(f->GetBufferPointer(),f->GetBufferSize(),nullptr,&fs.p));
         CHECK(device->CreatePixelShader(t->GetBufferPointer(),t->GetBufferSize(),nullptr,&light.p));
-        CHECK(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs.p));
         CHECK(device->CreatePixelShader(m->GetBufferPointer(),m->GetBufferSize(),nullptr,&ps.p));
         CHECK(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ts.p));
         CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
         CHECK(device->CreatePixelShader(l->GetBufferPointer(),l->GetBufferSize(),nullptr,&ls.p));
+#endif
         transmission.take(light); vertex.take(vs); march.take(ps); accumulate.take(ts); resolve.take(rs);
         flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
         globalAtlas.take(gAtlas);
@@ -329,7 +336,7 @@ struct Renderer {
     // Render one horizontal strip into the final texture. Only expose
     // completed maps to the camera, including after a shader reload.
     bool bakeStrip(Params& p, Target& map, int size, int strip, int count, float phase) {
-        if (!map.write.p) {
+        if (!map.write.p || map.width!=UINT(2*size) || map.height!=UINT(size)) {
             map.clear();
             if (!map.create(device.p,2*size,size,DXGI_FORMAT_R8G8B8A8_UNORM,true)) return false;
         }
@@ -347,9 +354,47 @@ struct Renderer {
         return true;
     }
 
+    // Bake and permanently cache an 8192x4096 dual Lambert equal-area 3-layer
+    // global cloud atlas (R=low, G=mid, B=high, A=relief) for static ERA5 replay.
+    // Bakes 2 strips/frame (16 frames total); serves a 1-frame 1024x512 preview immediately.
+    bool prepareReplayAtlas(Params& p) {
+        const int replaySize = 4096; // 8192x4096 dual hemispheres (~3.1-4.7 km/texel everywhere!)
+        const int replayStrips = 32;
+        const int64_t replayTag = 0x5245504C41590001LL;
+        if (epoch[0] != replayTag) {
+            epoch[0] = replayTag;
+            readyStrips[0] = 0;
+            epoch[1] = INT64_MIN; // preview not yet baked
+        }
+        if (readyStrips[0] < replayStrips) {
+            for (int k=0; k<2 && readyStrips[0]<replayStrips; k++) {
+                if (!bakeStrip(p,atlas[0],replaySize,readyStrips[0],replayStrips,0.f)) return false;
+                ++readyStrips[0];
+            }
+        }
+        ID3D11ShaderResourceView* maps[2];
+        if (readyStrips[0] < replayStrips) {
+            if (epoch[1] != replayTag) {
+                if (!bakeStrip(p,preview,512,0,1,0.f)) return false;
+                epoch[1] = replayTag;
+            }
+            maps[0]=maps[1]=preview.read.p;
+            p.orbit[1]=0.f;
+            p.orbit[3]=512.f/1536.f;
+        } else {
+            maps[0]=maps[1]=atlas[0].read.p;
+            p.orbit[1]=0.f;
+            p.orbit[3]=(float)replaySize/1536.f;
+        }
+        ctx->PSSetShaderResources(8,2,maps);
+        return true;
+    }
+
     // The stock cycle repeats every six hours. Earth uses absolute minute
     // keys, and each strip samples only its own complete geographic field.
     bool prepareWeather(Params& p,const EarthRequest* request,const asvc_weather::Schedule::Step& step) {
+        if (request && earth->replayMode)
+            return true; // already prepared & bound once per frame in draw()
         if (request) {
             // Reuse the weather pass for one periodic 1024 x 512 detail
             // texture. Its coordinates are independent of clock and seed.
@@ -569,11 +614,16 @@ struct Renderer {
         bool earthReset = usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse;
         if (earthReset) {
             age=0;
-            epoch[0]=epoch[1]=INT64_MIN;
+            // In static replay mode keep the baked 8192x4096 global atlas cached across scene switches!
+            if (!(request && earth && earth->replayMode))
+                epoch[0]=epoch[1]=INT64_MIN;
         }
         if (request) {
             p.temporal[3]=earth->replayMode ? float(earth->replayH) : (previewEarth ? 90.f : 360.f);
             p.orbit[1]=step.blend;
+            // Ensure the 8192x4096 replay atlas is always baked/bound for both orbit and distantDeck() in flight.
+            if (earth->replayMode)
+                prepareReplayAtlas(p);
         }
         bool hadHistory = age > 0;
         bool historyReset = !filter || !age || id!=lastId+1 || !continues(p);
