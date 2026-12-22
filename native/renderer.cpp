@@ -157,6 +157,7 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
 }
 
 #include "earth.h"
+#include "bluenoise.h"
 
 struct Renderer {
     EarthProvider* earth=nullptr;
@@ -174,7 +175,7 @@ struct Renderer {
     Ref<ID3D11DeviceContext> immediate, ctx;
     Ref<ID3D11Buffer> constants;
     Ref<ID3D11SamplerState> sampler;
-    Ref<ID3D11ShaderResourceView> noise, depthView;
+    Ref<ID3D11ShaderResourceView> noise, blueNoise, depthView;
     Ref<ID3D11Texture2D> depth;
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
@@ -255,6 +256,14 @@ struct Renderer {
         Ref<ID3D11Texture3D> volume;
         CHECK(device->CreateTexture3D(&tex,&data,&volume.p));
         CHECK(device->CreateShaderResourceView(volume.p,nullptr,&noise.p));
+        D3D11_TEXTURE2D_DESC bn = {};
+        bn.Width=bn.Height=64; bn.MipLevels=bn.ArraySize=1;
+        bn.Format=DXGI_FORMAT_R8G8_UNORM; bn.SampleDesc.Count=1;
+        bn.Usage=D3D11_USAGE_IMMUTABLE; bn.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA bnData = {blueNoise64,64*2,0};
+        Ref<ID3D11Texture2D> bnTex;
+        CHECK(device->CreateTexture2D(&bn,&bnData,&bnTex.p));
+        CHECK(device->CreateShaderResourceView(bnTex.p,nullptr,&blueNoise.p));
         D3D11_SAMPLER_DESC s = {};
         s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
         s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -739,6 +748,7 @@ struct Renderer {
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
             ID3D11ShaderResourceView* lightView=next.bound ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
+            ctx->PSSetShaderResources(18,1,&blueNoise.p);
             if (stride>1) {
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float((rh+stride-1)/stride),0,1};
                 ctx->RSSetViewports(1,&compact);

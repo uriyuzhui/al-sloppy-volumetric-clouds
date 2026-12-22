@@ -17,6 +17,7 @@ Texture2D<float4> weatherB : register(t9);
 Texture2D<float4> fxOnWhite : register(t16);
 Texture2D<float4> exhaust : register(t11);
 Texture3D<float4> lightVolume : register(t17);
+Texture2D<float2> blueNoise : register(t18);
 SamplerState wrapLinear : register(s0);
 
 struct Raster { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
@@ -1332,22 +1333,10 @@ Result Volume(Raster r) {
     }
     float2 position = r.pos.xy + effects.zw; // Global pixel in a tiled reference render.
     uint2 pixel = uint2(int2(floor(position)));
-    uint bits = pixel.x*1597334677u ^ pixel.y*3812015801u;
-    bits = (bits ^ (bits >> 16))*2246822519u;
-    bits = (bits ^ (bits >> 13))*3266489917u;
-    // Distribute the four warp quartiles across each 2x2 quad.
-    // A hashed permutation avoids aligning the strata into stripes.
-    uint2 block = pixel >> 1;
-    uint mix = block.x*2246822519u ^ block.y*3266489917u;
-    mix = (mix ^ (mix >> 15))*1597334677u;
-    uint index = (pixel.x&1u) + 2*(pixel.y&1u);
-    uint stratum = (index ^ (mix>>30));
-    float jitter = (stratum+(bits >> 8)/16777216.0)*.25;
-    // The interleaved gradient repeats nearly every nine columns,
-    // aliasing into stripes when the march visits every third pixel.
-    // Use a separate avalanche for the within-interval position.
-    uint phaseBits = (bits ^ (bits >> 16))*0x9e3779b9u;
-    float phase = (phaseBits >> 8)/16777216.0;
+    // 64x64 RG8 void-and-cluster blue noise tile, paired with R2 temporal rotation below.
+    float2 bn = blueNoise.Load(int3(pixel & 63u, 0));
+    float jitter = bn.x;
+    float phase = bn.y;
     // Descending from above the bank, concentrate samples toward
     // the low deck. Keep the common horizon grid near the sea tangent.
     float slope = dot(d,normalize(p));
