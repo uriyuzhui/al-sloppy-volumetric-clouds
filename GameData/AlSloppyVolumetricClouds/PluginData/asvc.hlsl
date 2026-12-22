@@ -1799,51 +1799,55 @@ float4 composite(float4 sum,float shade,float z,float2 uv) {
     if (style.w==2) return float4((saturate(log2(max(1,z))/20)).xxx,1);
     if (style.w==3) return float4(shade.xxx,1);
     if (style.w==4) return float4(rayAt(uv)*.5+.5,1);
-    // Fill the gap between the stock, unfogged terrain and the sky at the
-    // limb. Integrate only the last few kilometres of dense lower atmosphere.
-    float3 d = rayAt(uv);
-    float t = surfaceDistance(eye.xyz,d,z);
-    // A long grazing path through the lower atmosphere obscures the
-    // surface contrast. Fade the volume shadow only, preserving the
-    // orbital pass and the opacity of the cloud in front of the sky.
-    if (shade>0 && t>150000 && orbit.x<1 && length(eye.xyz)>eye.w+ceiling()) {
-        float cosine = saturate(-dot(normalize(eye.xyz+d*t),d));
-        shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*smoothstep(150000,480000,t));
+    [branch] if (options.z>0 || shade>0) {
+        // Fill the gap between the stock, unfogged terrain and the sky at the
+        // limb. Integrate only the last few kilometres of dense lower atmosphere.
+        float3 d = rayAt(uv);
+        float t = surfaceDistance(eye.xyz,d,z);
+        // A long grazing path through the lower atmosphere obscures the
+        // surface contrast. Fade the volume shadow only, preserving the
+        // orbital pass and the opacity of the cloud in front of the sky.
+        if (shade>0 && t>150000 && orbit.x<1 && length(eye.xyz)>eye.w+ceiling()) {
+            float cosine = saturate(-dot(normalize(eye.xyz+d*t),d));
+            shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*smoothstep(150000,480000,t));
+        }
+        [branch] if (options.z>0) {
+            // Continue haze above the limb along the tangent to avoid a hard cutoff.
+            float closest = max(0,-dot(eye.xyz,d));
+            float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
+            // Stock sky rays looking up still traverse the haze layer. Integrate
+            // that part behind the clouds, then the nearer path over the result.
+            float altitudeEye = length(eye.xyz)-eye.w;
+            if (t>closest+1700 && altitudeEye<14500) {
+                float3 up = normalize(eye.xyz);
+                float toSun = saturate(dot(d,sun.xyz));
+                float e = dot(up,sun.xyz);
+                float horizon = exp(-4.4*max(0,dot(up,d)));
+                float twilight = 1-smoothstep(.025,.27,e);
+                float glare = pow(toSun,7);
+                float3 dusk = lerp(float3(.025,.114,.243),float3(1.04,.37,.014),horizon*horizon);
+                float3 tint = lerp(float3(.54,.68,.87),dusk,twilight);
+                tint += glare*float3(.48,.26,.105);
+                float a = (.48*horizon+.34*glare+.27*twilight)*smoothstep(-.105,.10,e);
+                a *= options.z*(1-smoothstep(0,14500,altitudeEye))*smoothstep(1700,32000,t-closest);
+                sum += float4(display(tint),1)*(a*(1-sum.a));
+            }
+            t = min(t, closest);
+            if (t>1700 && tangentHeight<7500) {
+                float3 p = eye.xyz+d*t;
+                float3 n = normalize(p);
+                float airStart = max(0,crossings(eye.xyz,d,eye.w+7500).x);
+                float distance = max(0,t-airStart);
+                float e = dot(n,sun.xyz);
+                float3 sky = lerp(float3(.98,.48,.23),float3(.53,.73,.97),smoothstep(-.05,.26,e));
+                float a = smoothstep(-.09,.12,e)*(1-exp(-distance/46000))*smoothstep(1700,8500,t);
+                a *= (1-smoothstep(0,7500,tangentHeight))*options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
+                sum = sum*(1-a) + float4(display(sky),1)*a;
+            }
+        }
+        // Ground shadows attenuate the terrain behind the air column.
+        sum.a += (1-sum.a)*shade;
     }
-    // Continue haze above the limb along the tangent to avoid a hard cutoff.
-    float closest = max(0,-dot(eye.xyz,d));
-    float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
-    // Stock sky rays looking up still traverse the haze layer. Integrate
-    // that part behind the clouds, then the nearer path over the result.
-    float altitudeEye = length(eye.xyz)-eye.w;
-    if (options.z>0 && t>closest+1700 && altitudeEye<14500) {
-        float3 up = normalize(eye.xyz);
-        float toSun = saturate(dot(d,sun.xyz));
-        float e = dot(up,sun.xyz);
-        float horizon = exp(-4.4*max(0,dot(up,d)));
-        float twilight = 1-smoothstep(.025,.27,e);
-        float glare = pow(toSun,7);
-        float3 dusk = lerp(float3(.025,.114,.243),float3(1.04,.37,.014),horizon*horizon);
-        float3 tint = lerp(float3(.54,.68,.87),dusk,twilight);
-        tint += glare*float3(.48,.26,.105);
-        float a = (.48*horizon+.34*glare+.27*twilight)*smoothstep(-.105,.10,e);
-        a *= options.z*(1-smoothstep(0,14500,altitudeEye))*smoothstep(1700,32000,t-closest);
-        sum += float4(display(tint),1)*(a*(1-sum.a));
-    }
-    t = min(t, closest);
-    if (options.z>0 && t>1700 && tangentHeight<7500) {
-        float3 p = eye.xyz+d*t;
-        float3 n = normalize(p);
-        float airStart = max(0,crossings(eye.xyz,d,eye.w+7500).x);
-        float distance = max(0,t-airStart);
-        float e = dot(n,sun.xyz);
-        float3 sky = lerp(float3(.98,.48,.23),float3(.53,.73,.97),smoothstep(-.05,.26,e));
-        float a = smoothstep(-.09,.12,e)*(1-exp(-distance/46000))*smoothstep(1700,8500,t);
-        a *= (1-smoothstep(0,7500,tangentHeight))*options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
-        sum = sum*(1-a) + float4(display(sky),1)*a;
-    }
-    // Ground shadows attenuate the terrain behind the air column.
-    sum.a += (1-sum.a)*shade;
     return sum;
 }
 
@@ -1890,40 +1894,33 @@ float4 Resolve(Raster r) : SV_Target {
     float4 sum=0;
     float weight=0;
     float shade=0, shadeWeight=0;
-    float4 inner=0;
-    float innerWeight=0;
-    float2 gradient=0;
-    float second=0;
-    // Cover a similar screen area at either resolution. At full size a
-    // wider kernel removes isolated bright samples on nearby opaque walls.
-    // The orbital deck already averages over the projected footprint.
-    // Fade out the wide filter as the weather systems shrink on screen.
-    float detail = smoothstep(540,1200,target.y);
-    float full = lerp(lerp(.36,.42,detail),1.5,smoothstep(80000,480000,length(eye.xyz)-eye.w));
-    // Fade the native reconstruction kernel to a single sample before
-    // switching to the one-pass orbital shader.
-    if (options.x==1) full = lerp(full,12,orbit.x);
-    int reach = options.x==1 ? 2 : 1;
-    [loop] for(int j=-reach;j<=reach;j++) [loop] for(int i=-reach;i<=reach;i++) {
-        int2 pix = clamp(center+int2(i,j),0,int2(size)-1);
-        float4 g = info.Load(int3(pix,0));
-        float delta = abs(z-g.x)/max(1,min(z,g.x));
-        float2 filter = float2(i,j)-uv;
-        float4 sampleCloud = cloud.Load(int3(pix,0));
-        float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
-        radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
-        // Widen the existing footprint for noisy, thin wisps only.
-        float lowBudget = (orbit.z>=3 && options.x>1) ? 1-smoothstep(48,80,style.y) : 0;
-        radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
-        float k = exp2(-(options.x==1 ? full : radius)*dot(filter,filter));
-        float surfaceWeight = k/(1+min(delta,1000)*24);
-        shade += surfaceWeight*g.y;
-        shadeWeight += surfaceWeight;
-        // When dense cloud sits well in front of both surfaces, a depth
-        // discontinuity behind it should only affect the ground shadow.
-        float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
-        k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
-        if (options.x==1) {
+    int2 maxPix = int2(size)-1;
+    [branch] if (options.x==1) {
+        float4 inner=0;
+        float innerWeight=0;
+        float2 gradient=0;
+        float second=0;
+        // Cover a similar screen area at either resolution. At full size a
+        // wider kernel removes isolated bright samples on nearby opaque walls.
+        // The orbital deck already averages over the projected footprint.
+        // Fade out the wide filter as the weather systems shrink on screen.
+        float detail = smoothstep(540,1200,target.y);
+        float full = lerp(lerp(.36,.42,detail),1.5,smoothstep(80000,480000,length(eye.xyz)-eye.w));
+        // Fade the native reconstruction kernel to a single sample before
+        // switching to the one-pass orbital shader.
+        full = lerp(full,12,orbit.x);
+        [loop] for(int j=-2;j<=2;j++) [loop] for(int i=-2;i<=2;i++) {
+            int2 pix = clamp(center+int2(i,j),0,maxPix);
+            float4 g = info.Load(int3(pix,0));
+            float delta = abs(z-g.x)/max(1,min(z,g.x));
+            float2 filter = float2(i,j)-uv;
+            float4 sampleCloud = cloud.Load(int3(pix,0));
+            float k = exp2(-full*dot(filter,filter));
+            float surfaceWeight = k/(1+min(delta,1000)*24);
+            shade += surfaceWeight*g.y;
+            shadeWeight += surfaceWeight;
+            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
+            k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
             // A rim has a consistent direction across the footprint.
             // Randomly scattered highlights have variance but little
             // net slope. Only narrow the filter for coherent edges.
@@ -1933,17 +1930,41 @@ float4 Resolve(Raster r) : SV_Target {
             float tight = k*k*k;
             inner += tight*sampleCloud;
             innerWeight += tight;
+            sum += k*sampleCloud;
+            weight += k;
         }
-        sum += k*sampleCloud;
-        weight += k;
-    }
-    sum /= max(weight,1e-6);
-    if (options.x==1 && innerWeight>.001) {
-        float avg = dot(sum.rgb,float3(.21,.72,.07));
-        float variance = max(0,second/weight-avg*avg);
-        float strength = dot(gradient,gradient)/(weight*weight);
-        float coherence = smoothstep(.28,.98,strength/(.00021+variance));
-        sum = lerp(sum,inner/innerWeight,coherence*detail*.8);
+        sum /= max(weight,1e-6);
+        if (innerWeight>.001) {
+            float avg = dot(sum.rgb,float3(.21,.72,.07));
+            float variance = max(0,second/weight-avg*avg);
+            float strength = dot(gradient,gradient)/(weight*weight);
+            float coherence = smoothstep(.28,.98,strength/(.00021+variance));
+            sum = lerp(sum,inner/innerWeight,coherence*detail*.8);
+        }
+    } else {
+        // Widen the existing footprint for noisy, thin wisps only.
+        float lowBudget = orbit.z>=3 ? 1-smoothstep(48,80,style.y) : 0;
+        [unroll] for(int j=-1;j<=1;j++) [unroll] for(int i=-1;i<=1;i++) {
+            int2 pix = clamp(center+int2(i,j),0,maxPix);
+            float4 g = info.Load(int3(pix,0));
+            float delta = abs(z-g.x)/max(1,min(z,g.x));
+            float2 filter = float2(i,j)-uv;
+            float4 sampleCloud = cloud.Load(int3(pix,0));
+            float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
+            radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
+            radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
+            float k = exp2(-radius*dot(filter,filter));
+            float surfaceWeight = k/(1+min(delta,1000)*24);
+            shade += surfaceWeight*g.y;
+            shadeWeight += surfaceWeight;
+            // When dense cloud sits well in front of both surfaces, a depth
+            // discontinuity behind it should only affect the ground shadow.
+            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
+            k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
+            sum += k*sampleCloud;
+            weight += k;
+        }
+        sum /= max(weight,1e-6);
     }
     shade /= max(shadeWeight,1e-6);
     if (weight<.0001 && z<layer.x*.7) { sum=0; shade=0; }
