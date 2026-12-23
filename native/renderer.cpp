@@ -354,13 +354,15 @@ struct Renderer {
         return true;
     }
 
-    // Bake and permanently cache an 8192x4096 dual Lambert equal-area 3-layer
-    // global cloud atlas (R=low, G=mid, B=high, A=relief) for static ERA5 replay.
-    // Bakes 2 strips/frame (16 frames total); serves a 1-frame 1024x512 preview immediately.
+    // Bake and permanently cache a native 16384x8192 dual Lambert equal-area 3-layer
+    // global cloud atlas (R=low, G=mid, B=high, A=relief; ~1.55-2.35 km/texel globally!)
+    // for static ERA5 replay, with automatic fallback to 8192x4096 on lower-VRAM GPUs.
+    // Bakes 2 strips/frame (32 frames total); serves an instant 2048x1024 preview on frame 1.
+    int replayAtlasSize = 8192;
     bool prepareReplayAtlas(Params& p) {
-        const int replaySize = 4096; // 8192x4096 dual hemispheres (~3.1-4.7 km/texel everywhere!)
-        const int replayStrips = 32;
-        const int64_t replayTag = 0x5245504C41590001LL;
+        int replaySize = replayAtlasSize;
+        int replayStrips = replaySize >= 8192 ? 64 : 32;
+        const int64_t replayTag = 0x5245504C41590002LL;
         if (epoch[0] != replayTag) {
             epoch[0] = replayTag;
             readyStrips[0] = 0;
@@ -368,19 +370,26 @@ struct Renderer {
         }
         if (readyStrips[0] < replayStrips) {
             for (int k=0; k<2 && readyStrips[0]<replayStrips; k++) {
-                if (!bakeStrip(p,atlas[0],replaySize,readyStrips[0],replayStrips,0.f)) return false;
+                if (!bakeStrip(p,atlas[0],replaySize,readyStrips[0],replayStrips,0.f)) {
+                    if (replaySize > 4096 && readyStrips[0] == 0) {
+                        atlas[0].clear();
+                        replayAtlasSize = replaySize = 4096;
+                        replayStrips = 32;
+                        if (!bakeStrip(p,atlas[0],replaySize,0,replayStrips,0.f)) return false;
+                    } else return false;
+                }
                 ++readyStrips[0];
             }
         }
         ID3D11ShaderResourceView* maps[2];
         if (readyStrips[0] < replayStrips) {
             if (epoch[1] != replayTag) {
-                if (!bakeStrip(p,preview,512,0,1,0.f)) return false;
+                if (!bakeStrip(p,preview,1024,0,1,0.f)) return false;
                 epoch[1] = replayTag;
             }
             maps[0]=maps[1]=preview.read.p;
             p.orbit[1]=0.f;
-            p.orbit[3]=512.f/1536.f;
+            p.orbit[3]=1024.f/1536.f;
         } else {
             maps[0]=maps[1]=atlas[0].read.p;
             p.orbit[1]=0.f;

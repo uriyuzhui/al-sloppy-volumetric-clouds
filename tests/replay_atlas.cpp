@@ -59,13 +59,93 @@ struct Harness {
         return true;
     }
 
-    bool renderToFile(int w, int h, Params p, const float axes[12], int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr) {
+    // Fill a realistic cosine-lit ocean sphere + pitch-black space background for orbital tests
+    // (lets clouds, translucency, limb haze, and ground shadows composite cleanly over ocean & black space).
+    void makePlanetBg(int w, int h, const Params& p, ID3D11Texture2D** outTex) {
+        uint8_t* buf = (uint8_t*)malloc((size_t)w * h * 4);
+        double ex = p.camera[0], ey = p.camera[1], ez = p.camera[2], R = p.camera[3];
+        double lx = p.forward[0], ly = p.forward[1], lz = p.forward[2];
+        double rx = p.right[0],   ry = p.right[1],   rz = p.right[2];
+        double ux = p.up[0],      uy = p.up[1],      uz = p.up[2];
+        double sx = p.sun[0],     sy = p.sun[1],     sz = p.sun[2];
+        double sLen = sqrt(sx*sx + sy*sy + sz*sz);
+        if (sLen > 1e-6) { sx /= sLen; sy /= sLen; sz /= sLen; }
+        for (int y = 0; y < h; y++) {
+            double v = (y + 0.5) / h;
+            double fy = 1.0 - 2.0 * v;
+            for (int x = 0; x < w; x++) {
+                double u = (x + 0.5) / w;
+                double fx = 2.0 * u - 1.0;
+                double dx = lx + fx * rx + fy * ux;
+                double dy = ly + fx * ry + fy * uy;
+                double dz = lz + fx * rz + fy * uz;
+                double dLen = sqrt(dx*dx + dy*dy + dz*dz);
+                dx /= dLen; dy /= dLen; dz /= dLen;
+                double b = ex*dx + ey*dy + ez*dz;
+                double c = ex*ex + ey*ey + ez*ez - R*R;
+                double disc = b*b - c;
+                double cr = 0.002, cg = 0.004, cb = 0.010; // Pitch-black space
+                if (disc > 0 && -b - sqrt(disc) > 0) {
+                    double t = -b - sqrt(disc);
+                    double nx = (ex + dx*t) / R, ny = (ey + dy*t) / R, nz = (ez + dz*t) / R;
+                    double sunDot = nx*sx + ny*sy + nz*sz;
+                    double viewDot = -(nx*dx + ny*dy + nz*dz);
+                    double day = fmax(0.0, fmin(1.0, (sunDot + 0.06) / 0.28));
+                    day = day * day * (3.0 - 2.0 * day);
+                    double lit = 0.16 + 0.84 * pow(fmax(0.0, sunDot), 0.65);
+                    // Deep marine ocean + subtle natural ocean glint + crisp Rayleigh horizon haze (no plastic glare!)
+                    double hx = sx - dx, hy = sy - dy, hz = sz - dz;
+                    double hLen = sqrt(hx*hx + hy*hy + hz*hz);
+                    double ndh = hLen > 1e-6 ? fmax(0.0, (nx*hx + ny*hy + nz*hz) / hLen) : 0.0;
+                    double glint = pow(ndh, 96.0) * 0.045 * day;
+                    double air = pow(1.0 - fmax(0.0, viewDot), 2.4) * 0.44;
+                    double limb = pow(fmax(0.0, 1.0 - viewDot), 3.6);
+                    double lr = (0.0025 * lit + glint + 0.075 * air + 0.30 * limb) * day + 0.001;
+                    double lg = (0.0135 * lit + glint * 1.04 + 0.200 * air + 0.58 * limb) * day + 0.002;
+                    double lb = (0.0540 * lit + glint * 1.08 + 0.420 * air + 0.94 * limb) * day + 0.004;
+                    // sRGB gamma encode to match D3D11 display() output!
+                    cr = pow(fmax(0.0, fmin(1.0, lr)), 1.0 / 2.2);
+                    cg = pow(fmax(0.0, fmin(1.0, lg)), 1.0 / 2.2);
+                    cb = pow(fmax(0.0, fmin(1.0, lb)), 1.0 / 2.2);
+                } else if (-b > 0) {
+                    // Thin atmospheric Rayleigh halo just above the limb (matches KSP Scatterer + ISS!)
+                    double tx = ex + dx*(-b), ty = ey + dy*(-b), tz = ez + dz*(-b);
+                    double rMin = sqrt(tx*tx + ty*ty + tz*tz);
+                    double alt = rMin - R;
+                    if (alt > 0.0 && alt < 95000.0) {
+                        double nx = tx/rMin, ny = ty/rMin, nz = tz/rMin;
+                        double sunDot = nx*sx + ny*sy + nz*sz;
+                        double day = fmax(0.0, fmin(1.0, (sunDot + 0.09) / 0.26));
+                        double halo = exp(-alt / 22000.0) * day;
+                        cr = pow(fmax(0.0, fmin(1.0, 0.16 * halo)), 1.0 / 2.2);
+                        cg = pow(fmax(0.0, fmin(1.0, 0.46 * halo)), 1.0 / 2.2);
+                        cb = pow(fmax(0.0, fmin(1.0, 0.92 * halo)), 1.0 / 2.2);
+                    }
+                }
+                size_t idx = ((size_t)y * w + x) * 4;
+                buf[idx+0] = (uint8_t)fmax(0.0, fmin(255.0, cr * 255.0));
+                buf[idx+1] = (uint8_t)fmax(0.0, fmin(255.0, cg * 255.0));
+                buf[idx+2] = (uint8_t)fmax(0.0, fmin(255.0, cb * 255.0));
+                buf[idx+3] = 255;
+            }
+        }
+        D3D11_TEXTURE2D_DESC bd = {};
+        bd.Width = w; bd.Height = h; bd.MipLevels = bd.ArraySize = bd.SampleDesc.Count = 1;
+        bd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; bd.Usage = D3D11_USAGE_IMMUTABLE;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init = { buf, (UINT)(w * 4), 0 };
+        device->CreateTexture2D(&bd, &init, outTex);
+        free(buf);
+    }
+
+    bool renderToFile(int w, int h, Params p, const float axes[12], int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr, bool usePlanetBg=false) {
         D3D11_TEXTURE2D_DESC desc={};
         desc.Width=w; desc.Height=h;
         desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
         desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.BindFlags=D3D11_BIND_RENDER_TARGET;
-        Ref<ID3D11Texture2D> screen, depth, read;
+        Ref<ID3D11Texture2D> screen, depth, read, planetBg;
+        if (usePlanetBg) makePlanetBg(w, h, p, &planetBg.p);
         Ref<ID3D11RenderTargetView> rtv;
         Ref<ID3D11DepthStencilView> dsv;
         CHECK(device->CreateTexture2D(&desc,nullptr,&screen.p));
@@ -82,7 +162,8 @@ struct Harness {
         const float* bg = customBg ? customBg : defBg;
 
         for (int k=0;k<warmup;k++) {
-            ctx->ClearRenderTargetView(rtv.p,bg);
+            if (planetBg.p) ctx->CopyResource(screen.p, planetBg.p);
+            else ctx->ClearRenderTargetView(rtv.p,bg);
             ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++frameId;
             SubmitEarth(frameId,(float*)&p,0.0,73129,17,axes);
@@ -93,7 +174,8 @@ struct Harness {
             ctx->Begin(disjoint.p);
             ctx->End(tBegin.p);
         }
-        ctx->ClearRenderTargetView(rtv.p,bg);
+        if (planetBg.p) ctx->CopyResource(screen.p, planetBg.p);
+        else ctx->ClearRenderTargetView(rtv.p,bg);
         ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
         ++frameId;
         SubmitEarth(frameId,(float*)&p,0.0,73129,17,axes);
@@ -167,13 +249,15 @@ int main(int argc, char** argv) {
     char out[256];
 
     // 1. Full global equirectangular cloud atlas (2880x1440 via DirectOrbit style.w=7)
-    // Warm up 17 frames so all 32 strips (2/frame) of the 8192x4096 dual Lambert atlas bake & mipmap!
+    // Warm up 33 frames so all 64 strips (2/frame) of the native 16384x8192 dual Lambert atlas bake & mipmap!
     {
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/global_atlas_%s.rgba",tag);
-        EXPECT(H.renderToFile(2880,1440,p,identityAxes,17,out,&ms));
+        EXPECT(H.renderToFile(2880,1440,p,identityAxes,33,out,&ms));
+        printf("Baked replay atlas[0]: %ux%u (readyStrips=%d)\n", renderer.atlas[0].width, renderer.atlas[0].height, renderer.readyStrips[0]);
+        fflush(stdout);
     }
 
     if (!fullSuite) {
@@ -189,30 +273,52 @@ int main(int argc, char** argv) {
         {"africa",      5.f,  -8.f,  .84f, .30f,-.45f},
         {"pacific",  -145.f, -12.f,  .84f, .30f,-.45f},
     };
-    const float diskOcean[] = {.065f, .155f, .31f, 1.f}; // Realistic space-view sunlit ocean (reveals alpha & shadows!)
     for (auto& dv : disks) {
         float axes[12], ed[3];
         geoBasis(dv.lon, dv.lat, axes, ed);
         Params p={{6371000+14500000.f,0,0,6371000},{0,0,.38f,1200.f},{0,.38f,0,6e12f},
-                  {-1,0,0,1.f},{dv.sx,dv.sy,dv.sz,.50f},{1350,6900,.45f,.0017f},
+                  {-1,0,0,1.f},{dv.sx,dv.sy,dv.sz,.82f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/disk_%s_%s.rgba",dv.name,tag);
-        EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,diskOcean));
+        EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,nullptr,true));
     }
 
-    // 2b. Oblique LEO trade-cumulus view over sunlit KSP ocean blue (matches user Image 3: verifies shadows & parallax!)
+    // 2a. Hurricane close-up (reproduces User Image 1: verifies ZERO circular seam around Katia/Irma/Jose!)
+    {
+        float axes[12], ed[3];
+        geoBasis(-74.f, 22.f, axes, ed);
+        Params p={{6371000+5200000.f,0,0,6371000},{0,0,.48f,1200.f},{0,.48f,0,6e12f},
+                  {-1,0,0,1.f},{.78f,.34f,-.52f,.85f},{1350,6900,.45f,.0017f},
+                  {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+        snprintf(out,sizeof out,".build/replay/disk_hurricanes_zoom_%s.rgba",tag);
+        EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,nullptr,true));
+    }
+
+    // 2b. Low-sun terminator oblique cyclone (centers Hurricane Irma right in the grazing sunset zone!)
+    {
+        float axes[12], ed[3];
+        geoBasis(-71.8f, 16.5f, axes, ed);
+        double pr = -62.0 * (3.141592653589793 / 180.0);
+        float sp = (float)sin(pr), cp = (float)cos(pr);
+        // Grazing sunset from west/left (-Z): e ~ 0.15 right across Irma's eyewall, terminator sweeping right!
+        Params p={{6371000+2400000.f,0,0,6371000},{0,0,.44f,1200.f},{cp*.44f,-sp*.44f,0,6e12f},
+                  {sp,cp,0,1.f},{.14f,.12f,-.98f,.88f},{1350,6900,.45f,.0017f},
+                  {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+        snprintf(out,sizeof out,".build/replay/disk_terminator_cyclone_%s.rgba",tag);
+        EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,nullptr,true));
+    }
+
+    // 2c. Oblique LEO trade-cumulus view over lit ocean + black space (verifies shadows, 4-step POM & zero rasters!)
     {
         float axes[12], ed[3];
         geoBasis(-38.f, 22.f, axes, ed);
         double pr = -26.0 * (3.141592653589793 / 180.0);
         float sp = (float)sin(pr), cp = (float)cos(pr);
-        // Low-ish sun from right/side so cloud shadows offset cleanly across sunlit blue ocean!
-        Params p={{6371000+320000.f,0,0,6371000},{0,0,.96f,1200.f},{cp*.54f,-sp*.54f,0,6e12f},
-                  {sp,cp,0,1.f},{.42f,.22f,.88f,.60f},{1350,6900,.36f,.0017f},
+        Params p={{6371000+260000.f,0,0,6371000},{0,0,.96f,1200.f},{cp*.54f,-sp*.54f,0,6e12f},
+                  {sp,cp,0,1.f},{.32f,.18f,.93f,.88f},{1350,6900,.36f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
-        const float sunlitOcean[] = {.14f, .33f, .58f, 1.f};
         snprintf(out,sizeof out,".build/replay/leo_oblique_%s.rgba",tag);
-        EXPECT(H.renderToFile(1280,720,p,axes,1,out,&ms,sunlitOcean));
+        EXPECT(H.renderToFile(1280,720,p,axes,1,out,&ms,nullptr,true));
     }
 
     // 3. Ten MODIS-matched 520 km top-down orbital visible calibration patches (512x512, 470 km alt)
@@ -229,15 +335,15 @@ int main(int argc, char** argv) {
         {"california",-126.0f, 32.0f},
         {"indian",     82.0f, -24.0f},
     };
-    const float modisOcean[] = {.045f, .095f, .185f, 1.f}; // MODIS deep ocean blue
+    // Realistic 10:30 AM Terra MODIS solar geometry (~36 deg solar elevation, crisp directional shadows & relief!)
     for (auto& cv : closes) {
         float axes[12], ed[3];
         geoBasis(cv.lon, cv.lat, axes, ed);
         Params p={{6371000+470000.f,0,0,6371000},{0,0,.55f,1200.f},{0,.55f,0,6e12f},
-                  {-1,0,0,1.f},{.78f,.38f,-.49f,.50f},{1350,6900,.45f,.0017f},
+                  {-1,0,0,1.f},{.58f,.48f,-.65f,.86f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
         snprintf(out,sizeof out,".build/replay/orbit_%s_%s.rgba",cv.name,tag);
-        EXPECT(H.renderToFile(512,512,p,axes,1,out,&ms,modisOcean));
+        EXPECT(H.renderToFile(512,512,p,axes,1,out,&ms,nullptr,true));
     }
 
 #ifndef ASVC_FAST_ORBIT

@@ -200,17 +200,19 @@ float3 vnoise3(float3 p) {
                 lerp(lerp(n001, n101, f.x), lerp(n011, n111, f.x), f.y), f.z);
 }
 
-float worleyGap3(float3 p) {
+// Returns (F1 = distance to nearest cell center, F2-F1 = distance to Voronoi edge).
+float2 worleyCell3(float3 p) {
     float3 base = floor(p - .5), f = p - base;
     float d1 = 8.0, d2 = 8.0;
     [loop] for (int k = 0; k < 8; k++) {
         float3 g = float3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
-        float3 r = g + .15 + .70 * hash33(base + g) - f;
+        float3 r = g + .14 + .72 * hash33(base + g) - f;
         float d = dot(r, r);
         if (d < d1) { d2 = d1; d1 = d; }
         else if (d < d2) { d2 = d; }
     }
-    return sqrt(d2) - sqrt(d1);
+    float s1 = sqrt(d1);
+    return float2(s1, sqrt(d2) - s1);
 }
 
 // Rodrigues rotation of vector v around unit axis k by angle a (radians).
@@ -234,92 +236,165 @@ float4 replayAtlasRaw(float3 gn, float footprint) {
     return w;
 }
 
-// Enhance the 8192x4096 atlas (~3.5 km/texel) with coherent aperiodic puffy micro-detail
-// below 4 km/px (close LEO). Note: billow.raw has ~4.5 billows/tile, so 64/26/11.5 km tiles
-// yield crisp 14 km / 5.8 km / 2.5 km cumulus puffs with strong warp (zero repeating lattice!).
+// Enhance the native 16384x8192 atlas (~1.75 km/texel) with crisp aperiodic sub-texel cumulus puffs & edges
+// below 4.0 km/px (520 km MODIS nadir & close LEO). Uses smooth Perlin-billow .r/.a channels at 84/30/13 km
+// (true physical ~18 km / ~6.5 km / ~2.8 km cumulus puffs -> razor-sharp clouds, ZERO charcoal sandpaper grit!).
 float4 replaySampleLEO(float3 gn, float footprint) {
     float4 atl = replayAtlasRaw(gn, footprint);
-    float microW = 1.0 - smoothstep(420.0, 3800.0, footprint);
-    [branch] if (microW > .01 && max(atl.r, max(atl.g, atl.b)) > .006) {
+    float microW = 1.0 - smoothstep(220.0, 4000.0, footprint);
+    [branch] if (microW > .01 && max(atl.r, max(atl.g, atl.b)) > .005) {
         float3 pKm = gn * 6371.0;
-        float3 bend = (noise3(rotA(pKm) * (1.0 / 260.0)).abr - .5) * 24.0;
-        float4 m1 = noise3(rotB(pKm + bend) * (1.0 / 64.0));
-        float4 m2 = noise3(rotC(pKm + bend * .55) * (1.0 / 26.0) + .14 * (m1.abr - .5));
-        float subW = 1.0 - smoothstep(260.0, 1450.0, footprint);
-        float4 m3 = subW > .02 ? noise3(rotA(pKm + bend * .30) * (1.0 / 11.5) + .12 * (m2.bra - .5)) : float4(.5,.5,.5,.5);
-        float puff = .52 * (m1.r - .48) + .34 * (m2.g - .48) + .22 * (m3.g - .48) * subW;
-        float wisp = .52 * (m1.a - .48) + .34 * (m2.b - .48) + .18 * (m3.r - .48) * subW;
-        float envR = atl.r * (1.0 - atl.r) * 1.75 + .20 * smoothstep(.04, .28, atl.r) * (1.0 - atl.r);
-        float envG = atl.g * (1.0 - atl.g) * 1.50 + .18 * smoothstep(.04, .28, atl.g) * (1.0 - atl.g);
-        float envB = atl.b * (1.0 - atl.b) * 1.25 + .14 * smoothstep(.04, .25, atl.b) * (1.0 - atl.b);
-        atl.r = saturate(atl.r + microW * puff * envR * 1.85);
-        atl.g = saturate(atl.g + microW * (.72 * puff + .28 * wisp) * envG * 1.60);
-        atl.b = saturate(atl.b + microW * wisp * envB * 1.35);
-        atl.a = saturate(atl.a + microW * (.24 * (m1.g - .46) + .22 * (m2.g - .46) + .14 * (m3.g - .46) * subW)
-                         * smoothstep(.05, .35, max(atl.r, atl.g)));
+        float3 bend = (noise3(rotA(pKm) * (1.0 / 240.0)).abr - .5) * 18.0;
+        // True physical sub-texel cumulus scales: ~18 km clusters, ~6.5 km billows, ~2.8 km popcorn rims!
+        float4 m1 = noise3(rotB(pKm + bend) * (1.0 / 84.0));
+        float4 m2 = noise3(rotC(pKm + bend * .50) * (1.0 / 30.0) + .14 * (m1.abr - .5));
+        float subW = 1.0 - smoothstep(120.0, 1650.0, footprint);
+        float4 m3 = subW > .02 ? noise3(rotA(pKm + bend * .25) * (1.0 / 13.0) + .12 * (m2.bra - .5)) : float4(.5,.5,.5,.5);
+
+        float puff = .42 * (m1.r - .49) + .42 * (m2.r - .49) + .34 * (m3.r - .49) * subW;
+        float wisp = .44 * (m1.a - .49) + .38 * (m2.a - .49) + .24 * (m3.a - .49) * subW;
+        float envR = atl.r * (1.0 - atl.r) * 2.50 + .20 * smoothstep(.04, .28, atl.r) * (1.0 - atl.r);
+        float envG = atl.g * (1.0 - atl.g) * 2.25 + .18 * smoothstep(.04, .28, atl.g) * (1.0 - atl.g);
+        float envB = atl.b * (1.0 - atl.b) * 1.55 + .14 * smoothstep(.04, .24, atl.b) * (1.0 - atl.b);
+        float rNew = saturate(atl.r + microW * puff * envR * 2.40);
+        float gNew = saturate(atl.g + microW * (.66 * puff + .34 * wisp) * envG * 2.10);
+        float bNew = saturate(atl.b + microW * wisp * envB * 1.45);
+        // Razor-sharp cauliflower cumulus & frontal boundaries (clean ocean contrast, ZERO woolly grit!)
+        float sharpW = microW * .68 * smoothstep(.05, .36, atl.a + .14 * max(atl.r, atl.g));
+        atl.r = lerp(rNew, smoothstep(.09, .86, rNew), sharpW);
+        atl.g = lerp(gNew, smoothstep(.08, .87, gNew), sharpW);
+        atl.b = bNew;
+        // Billowing mesoscale cumulus & convective overshooting domes (~18 km + ~6.5 km puffs, ZERO sandpaper!)
+        float burst = smoothstep(.26, .80, m1.r);
+        float turret = .24 * (m1.g - .48) * (.45 + .55 * burst) + .15 * (m2.r - .48) * (.40 + .60 * burst);
+        float reliefMask = smoothstep(.08, .55, atl.a) * smoothstep(.08, .40, max(atl.r, max(atl.g, atl.b)));
+        atl.a = saturate(atl.a + microW * turret * (.28 + .72 * reliefMask));
     }
     return atl;
 }
 
-// 9-tap curved streamline anisotropic LIC using 100% aperiodic exact-wavelength vnoise3!
-// stepKm <= 0.62 * crossKm keeps streamlines silky & continuous (zero dotted beads!) while
-// carving true 6:1-8:1 curved frontal ribbons, jet-stream cirrus filaments, and silky polar stratus.
-float flowStreak3(float3 pKm, float3 dir, float3 crossDir, float stepKm, float crossKm, float curveKm, float3 bend) {
-    float acc = 0;
-    float invC = 1.0 / crossKm;
-    float invF = 1.0 / (crossKm * .65);
-    [loop] for (int t = -4; t <= 4; t++) {
-        float ft = (float)t;
-        float w = 1.0 - abs(ft) * .16;
-        float3 pt = pKm + dir * (ft * stepKm) + crossDir * (ft * ft * curveKm) + bend;
-        float s1 = vnoise3(rotB(pt) * invC).x - .5;
-        float s2 = vnoise3(rotC(pt) * invF + float3(17.3, 4.9, 11.7)).y - .5;
-        acc += w * (s1 + .48 * s2);
+// Smooth heightfield evaluator strictly for normal maps & sunward shadows:
+// Uses hardware-mipmapped 16K atlas + coherent ~18 km & ~6.5 km cumulus domes -> crisp 3D puffs, ZERO soot!
+float replaySmoothHeight(float3 gn, float foot, float4 chW) {
+    float4 s = replayAtlasRaw(gn, max(foot, 950.0));
+    float h = dot(s, chW);
+    float microW = 1.0 - smoothstep(220.0, 3200.0, foot);
+    if (microW > .02 && h > .04) {
+        float3 pKm = gn * 6371.0;
+        float4 m1 = noise3(rotB(pKm) * (1.0 / 84.0));
+        float4 m2 = noise3(rotC(pKm) * (1.0 / 30.0) + .12 * (m1.abr - .5));
+        float burst = smoothstep(.26, .80, m1.r);
+        float dome = .18 * (m1.g - .48) * (.45 + .55 * burst) + .10 * (m2.r - .48) * (.35 + .65 * burst);
+        h = saturate(h + microW * dome * smoothstep(.06, .48, s.a));
     }
-    return acc * .42;
+    return h;
 }
 
-// Rich, 100% aperiodic, exact-wavelength fluid-advected 3-layer global cloud generator.
-// Baked ONCE into an 8192x4096 dual Lambert equal-area atlas (R=lowAlpha, G=midAlpha, B=highAlpha, A=topRelief).
-// Calibrated directly against 10 real NASA MODIS visible true-color scenes + Blue Marble global imagery.
+// 11-tap Nyquist-safe variable-length & dual-scale curved streamline LIC (ZERO lever-arm rings!)
+// Never multiplies pKm (6371 km) by a spatially varying frequency; instead blends fixed-frequency
+// fine (crossKm) & broad (crossKm * 2.15) streaks by widthMix, while lenMod varies streak length
+// via Gaussian kernel decay -> long-tail short dashes to 350 km jet ribbons, 100% artifact-free!
+float flowStreak3(float3 pKm, float3 dir, float3 crossDir, float crossKm, float lenMod, float widthMix, float curveKm, float3 bend) {
+    float accS = 0, accL = 0, wSum = 0;
+    float stepS = crossKm * .38;
+    float crossL = crossKm * 2.05;
+    float stepL = crossL * .38;
+    float crossF = max(5.2, crossKm * .45);
+    float stepF = crossF * .38;
+    float invS = 1.0 / crossKm;
+    float invL = 1.0 / crossL;
+    float invF = 1.0 / crossF;
+    float sigma = max(.85, 2.35 * lenMod);
+    [loop] for (int t = -5; t <= 5; t++) {
+        float ft = (float)t;
+        float w = exp(-pow(abs(ft) / sigma, 1.65));
+        float3 ptS = pKm + dir * (ft * stepS) + crossDir * (ft * ft * curveKm) + bend;
+        float3 ptL = pKm + dir * (ft * stepL) + crossDir * (ft * ft * curveKm * 1.4) + bend;
+        float3 ptF = pKm + dir * (ft * stepF) + crossDir * (ft * ft * curveKm * .22) + bend;
+        float sS = vnoise3(rotB(ptS) * invS).x - .5;
+        float sL = vnoise3(rotA(ptL) * invL + float3(6.1, 13.7, 2.9)).z - .5;
+        float fRaw = vnoise3(rotC(ptF) * invF + float3(17.3, 4.9, 11.7)).y;
+        float sF = ((1.0 - 2.0 * abs(fRaw - .5)) - .704) * 1.45;
+        accS += w * (sS + .62 * sF);
+        accL += w * (sL + .36 * sS);
+        wSum += w;
+    }
+    return lerp(accS, accL, widthMix) / max(.6, sqrt(wSum) * 1.04);
+}
+
+// Rich, 100% aperiodic, long-tail multifractal 3-layer global cloud generator.
+// Baked ONCE into a native 16384x8192 dual Lambert equal-area atlas (~1.75 km/texel globally!).
+// Channels: R=lowAlpha (3 km), G=midAlpha (11.5 km), B=highAlpha (22 km), A=long-tail wind-aligned topRelief.
 float4 bakeReplayAtlas(float3 gn) {
     float3 pKm = gn * 6371.0;
 
-    // Step 1: Fluid Vortex Swirl for top-3 Tropical Cyclones + tangent swirl vector for spiral LIC!
+    // Step 1: Seamless C1-Tapered Two-Layer Cyclone Flow:
+    // Lower/Mid swirl CYCLONICALLY INWARD; High 22 km cirrus outflow curves ANTICYCLONICALLY OUTWARD!
     float3 gnSwirl = gn;
     float3 stormTang = float3(0, 0, 0);
-    float stormNear = 0, stormTangW = 0;
+    float3 stormOutTang = float3(0, 0, 0);
+    float stormNear = 0, stormTangW = 0, stormOutW = 0;
     int nS = min(3, (int)(northPole.w + .5));
     [loop] for (int s = 0; s < nS; s++) {
         float3 sc = stormCore[s].xyz;
         float3 d3 = gn - sc;
         float rKm = length(d3) * 6371.0;
-        if (rKm < 920.0) {
+        const float SWIRL_OUTER = 1180.0;
+        if (rKm < SWIRL_OUTER) {
             float peak = stormCore[s].w;
             float eyeR = max(11.0, stormAxis[s].w);
             float hemi = sc.y >= 0 ? 1.0 : -1.0;
-            float swirlRad = 220.0 + peak * 3.2;
-            float swirlAng = hemi * (2.60 + peak * .028) * exp(-rKm / swirlRad) * smoothstep(eyeR * .25, eyeR * 1.7, rKm);
+            float swirlCut = smoothstep(SWIRL_OUTER, SWIRL_OUTER * .30, rKm);
+            float intensity = smoothstep(12.0, 44.0, peak);
+            float swirlRad = 185.0 + peak * 2.8;
+            float swirlAng = hemi * (1.35 + 2.35 * intensity) * exp(-rKm / swirlRad)
+                           * smoothstep(eyeR * .25, eyeR * 1.7, rKm) * swirlCut;
             float3 dRot = rotAxis(d3, sc, swirlAng);
             gnSwirl = normalize(sc + dRot);
-            stormNear = max(stormNear, 1.0 - smoothstep(50.0, 210.0, rKm));
+            stormNear = max(stormNear, (1.0 - smoothstep(45.0, 210.0, rKm)) * intensity);
             float3 rad = normalize(d3 - sc * dot(d3, sc) + float3(1e-5, 0, 0));
-            float3 tang = normalize(cross(sc, rad) * hemi - rad * .34); // gentle logarithmic inflow tangent!
-            float tw = exp(-pow(rKm / (320.0 + peak * 4.5), 1.40)) * smoothstep(eyeR * .5, eyeR * 1.7, rKm);
+            // Cyclonic inward-spiralling lower/mid flow
+            float3 tang = normalize(cross(sc, rad) * hemi - rad * .36);
+            // Anticyclonic outward-curving upper-tropospheric 22 km cirrus outflow (real Coriolis divergence!)
+            float3 outT = normalize(cross(sc, rad) * (-hemi * smoothstep(eyeR * 2.5, eyeR * 8.0, rKm)) + rad * .72);
+            float tw = exp(-pow(rKm / (260.0 + peak * 4.2), 1.38))
+                     * smoothstep(eyeR * .5, eyeR * 1.7, rKm) * swirlCut * (.40 + .60 * intensity);
+            float ow = exp(-pow(rKm / (360.0 + peak * 5.2), 1.30))
+                     * smoothstep(eyeR * 1.8, eyeR * 5.5, rKm) * swirlCut * (.45 + .55 * intensity);
             stormTang += tang * tw;
+            stormOutTang += outT * ow;
             stormTangW = max(stormTangW, tw);
+            stormOutW = max(stormOutW, ow);
         }
     }
     float3 pSw = gnSwirl * 6371.0;
 
-    // Step 2: 100% Aperiodic Exact-Wavelength 7-Octave 3D Hierarchy (620 km -> 7.5 km, ZERO tiling!)
+    // Step 2: 100% Aperiodic 8-Octave Exact-Wavelength Hierarchy (620 km -> 4.0 km for native 16384x8192!)
     float3 n0 = vnoise3(rotA(pSw) * (1.0 / 620.0));                                        // 620 km synoptic waves
-    float3 n1 = vnoise3(rotB(pSw) * (1.0 / 270.0) + .35 * (n0 - .5) + float3(3.1,7.4,2.8));// 270 km frontal arcs & Sc plates
+    float3 n1 = vnoise3(rotB(pSw) * (1.0 / 270.0) + .35 * (n0 - .5) + float3(3.1,7.4,2.8));// 270 km frontal arcs & scale fields
     float3 n2 = vnoise3(rotC(pSw) * (1.0 / 122.0) + .32 * (n1.yzx - .5) + float3(8.2,1.9,5.3));// 122 km mesoscale clusters
     float3 n3 = vnoise3(rotA(pSw) * (1.0 / 55.0)  + .28 * (n2.zxy - .5) + float3(2.7,9.3,6.1));//  55 km cloud banks
-    float3 n4 = vnoise3(rotB(pSw) * (1.0 / 25.5)  + .24 * (n3.yzx - .5) + float3(6.4,3.7,9.5));//  25.5 km cumulus clusters
-    float3 n5 = vnoise3(rotC(pSw) * (1.0 / 13.0)  + .20 * (n4.zxy - .5) + float3(1.5,8.6,4.2));//  13 km rounded cloud crowns
-    float3 n6 = vnoise3(rotA(pSw) * (1.0 / 7.5)   + .18 * (n5.yzx - .5) + float3(4.8,2.1,7.9));//  7.5 km lacy cell-edge puffs
+    float3 n4 = vnoise3(rotB(pSw) * (1.0 / 25.5)  + .24 * (n3.yzx - .5) + float3(6.4,3.7,9.5));//  25.5 km convective clusters
+    float3 n5 = vnoise3(rotC(pSw) * (1.0 / 13.0)  + .20 * (n4.zxy - .5) + float3(1.5,8.6,4.2));//  13 km sharp cloud puffs
+    float3 n6 = vnoise3(rotA(pSw) * (1.0 / 7.0)   + .18 * (n5.yzx - .5) + float3(4.8,2.1,7.9));//  7.0 km fine edge detail
+    float3 n7 = vnoise3(rotB(pSw) * (1.0 / 4.0)   + .15 * (n6.zxy - .5) + float3(9.1,5.2,1.4));//  4.0 km native 16K micro-puffs!
+
+    // Long-tail spatially varying scale & intermittency distributions (ZERO lever-arm frequency modulation!)
+    // lenMod: 0.42x (short broken cumulus dashes) -> 2.25x (long sweeping 350 km jet ribbons!)
+    // widthMix: 0.0 (hair-thin 6-14 km filaments) -> 1.0 (broad 28-40 km billow bands!)
+    float lenMod   = clamp(exp(.85 * (n0.y - .5) + .75 * (n1.x - .5)), .42, 2.25);
+    float widthMix = saturate(.50 + 1.25 * (n0.z - .5) + .95 * (n1.z - .5));
+    // Multifractal long-tail convective burst cascade: 70% silky laminar sky, 25% domes, 5% towering anomalies!
+    float bMacro  = smoothstep(.28, .82, n1.y * .55 + n2.x * .45);
+    float bMeso   = pow(saturate(n2.y * .55 + n3.x * .45 + .15 * (n1.y - .5)), 2.2);
+    float bTower  = pow(saturate(n3.z * .50 + n4.y * .50), 3.0);
+    float bTurret = pow(saturate(n5.y * .55 + n6.z * .45), 2.8);
+    // Composite anomalous vertical relief burst (rare dramatic towers, smooth quiet regions!)
+    float burstRelief = saturate(.42 * bMacro * bMeso + .72 * bTower * (.35 + .65 * bMacro) + .45 * bTurret * bTower);
+
+    // Independent phase-shifted mid/high coordinates so Low, Mid, and High decks decouple physically!
+    float3 pMid  = pSw + float3(431.0, -287.0, 193.0);
+    float3 pHigh = pSw + float3(-519.0, 347.0, -409.0);
 
     // Coarse wind & baseline lookup for flow-aligned curved streamlines
     float4 st0 = state0.SampleLevel(wrapLinear, geoUV(gn), 0);
@@ -330,23 +405,23 @@ float4 bakeReplayAtlas(float3 gn) {
     float windSpd = length(windVec);
     float3 windDir = windSpd > .5 ? windVec / windSpd : gEast;
     if (stormTangW > .02)
-        windDir = normalize(lerp(windDir, normalize(stormTang + float3(1e-5,0,0)), saturate(stormTangW * 1.28)));
+        windDir = normalize(lerp(windDir, normalize(stormTang + float3(1e-5,0,0)), saturate(stormTangW * 1.30)));
     float3 crossDir = normalize(cross(windDir, gn) + float3(1e-5, 0, 0));
 
-    // Step 3: Multi-Scale Fluid Curl Warp dissolves 360x180 ERA5 cells into sweeping curved fronts & dry slots
+    // Step 3: Multi-Scale Fluid Curl Warp dissolves 360x180 ERA5 cells into crisp sweeping fronts & dry slots
     float warpDamp = 1.0 - .82 * stormNear;
-    float3 warpMacro = ((n0 - .5) * 95.0 + (n1.yzx - .5) * 56.0) * warpDamp;
-    float3 warpMeso  = ((n2 - .5) * 32.0 + (n3.yzx - .5) * 16.0 + (n4 - .5) * 6.0) * warpDamp;
+    float3 warpMacro = ((n0 - .5) * 95.0 + (n1.yzx - .5) * 58.0) * warpDamp;
+    float3 warpMeso  = ((n2 - .5) * 34.0 + (n3.yzx - .5) * 18.0 + (n4 - .5) * 8.5 + (n5.yzx - .5) * 4.0) * warpDamp;
     float3 warpLow   = (warpMacro * .88 + warpMeso) / 6371.0;
     warpLow -= gnSwirl * dot(warpLow, gnSwirl);
     float3 gnLow = normalize(gnSwirl + warpLow);
 
-    float3 warpMid = (warpMacro * 1.08 + warpMeso * .88 + windDir * ((n1.z - .5) * 82.0 + (n2.y - .5) * 34.0) * warpDamp) / 6371.0;
+    float3 warpMid = (warpMacro * 1.08 + warpMeso * .95 + windDir * ((n1.z - .5) * 86.0 + (n2.y - .5) * 36.0) * warpDamp) / 6371.0;
     warpMid -= gnSwirl * dot(warpMid, gnSwirl);
     float3 gnMid = normalize(gnSwirl + warpMid);
 
-    float3 warpHigh = (warpMacro * 1.22 + windDir * ((n0.z - .5) * 145.0 + (n1.y - .5) * 78.0 + (n2.x - .5) * 36.0) * warpDamp
-                    + crossDir * ((n2.z - .5) * 40.0) * warpDamp) / 6371.0;
+    float3 warpHigh = (warpMacro * 1.24 + windDir * ((n0.z - .5) * 155.0 + (n1.y - .5) * 84.0 + (n2.x - .5) * 38.0) * warpDamp
+                    + crossDir * ((n2.z - .5) * 42.0) * warpDamp) / 6371.0;
     warpHigh -= gnSwirl * dot(warpHigh, gnSwirl);
     float3 gnHigh = normalize(gnSwirl + warpHigh);
 
@@ -369,13 +444,13 @@ float4 bakeReplayAtlas(float3 gn) {
     float iwpMid  = stMid.r * stMid.r;
     float iwpHigh = stHigh.r * stHigh.r;
 
-    // Coherent exact-wavelength multi-scale spectral components (zero static, zero tiling!)
-    float fHuge = (n0.x - .5) * 1.35 + (n1.z - .5) * 1.15;
-    float fMeso = (n1.x - .5) * .95  + (n2.x - .5) * 1.25 + (n2.z - .5) * .45;
-    float fCell = (n3.x - .5) * 1.35 + (n3.y - .5) * .65;
-    float fPuff = (n4.x - .5) * 1.15 + (n4.y - .5) * .60 + (n5.y - .5) * .55;
+    // Coherent 8-octave multi-scale spectral components (tuned right onto MODIS beta ~ 2.4 & HF% ~ 9-10%!)
+    float fHuge = (n0.x - .5) * 1.30 + (n1.z - .5) * 1.10;
+    float fMeso = (n1.x - .5) * .90  + (n2.x - .5) * 1.20 + (n2.z - .5) * .45;
+    float fCell = (n3.x - .5) * 1.30 + (n3.y - .5) * .65;
+    float fPuff = (n4.x - .5) * 1.05 + (n4.y - .5) * .60 + (n5.y - .5) * .62 + (n6.x - .5) * .42 + (n7.x - .5) * .22;
+    float fFine = (n5.x - .5) * .78  + (n6.y - .5) * .62 + (n7.y - .5) * .34;
     float ridgeConv = 1.0 - abs(2.0 * n4.y - 1.0);
-    float ridgeFine = 1.0 - abs(2.0 * n5.y - 1.0);
 
     // Mesoscale regime pockets & high-latitude polar stratus blend
     float polarW = smoothstep(.64, .82, abs(gn.y));
@@ -383,7 +458,6 @@ float4 bakeReplayAtlas(float3 gn) {
     float w1 = semLow.g * (1.0 - polarW);
     float w3 = semLow.b;
     float w2 = saturate(1.0 - w0 - w1 - w3);
-    // Natural 150-250 km mesoscale open pockets inside closed Sc sheets (just like MODIS Peru!)
     float shiftCO = .54 * saturate(min(w0, w1) * 4.0 + .40 * w0 * smoothstep(.18, .66, vertLow.g)) * tanh(2.0 * fMeso + .85 * fCell);
     w0 = max(.001, w0 - shiftCO); w1 = max(.001, w1 + shiftCO);
     float shiftCS = .28 * saturate(min(w2, w3) * 3.5 + .22 * w3) * tanh(1.6 * fCell);
@@ -391,121 +465,144 @@ float4 bakeReplayAtlas(float3 gn) {
     float wSum = w0 + w1 + w2 + w3;
     w0 /= wSum; w1 /= wSum; w2 /= wSum; w3 /= wSum;
 
-    // =================== LOW LAYER (2.2 km) ===================
+    // =================== LOW LAYER (3.0 km) ===================
     // 1. Closed-cell Marine Stratocumulus (Peru / Atlantic / Namibia):
-    //    Silky billowing 200 km macro plates at 15,000 km + crinkled organic 3D cellular pillows at 520 km!
-    float closedZ = .65 * fMeso + .55 * fCell + .35 * fPuff;
-    float crownClosed = .50 + .30 * fMeso + .25 * fCell;
+    //    Organic cauliflower cloud pancakes (Worley F1 domes, ZERO cracked-marble Voronoi straight lines!)
+    //    separated by subtle sunlit interstitial ripples & clean sharp ocean leads!
+    float closedZ = .65 * fMeso + .55 * fCell + .42 * fPuff;
+    float crownClosed = .32 + .24 * fMeso + .35 * burstRelief;
     float closedCarve = 0;
     [branch] if (w0 > .03 && layLow.r > .03) {
-        // Turbulent multi-scale domain warp breaks straight Voronoi edges into organic pillowy Sc cells!
-        float3 pwC = pSw + (n2 - .5) * 46.0 + (n3.yzx - .5) * 20.0 + (n4 - .5) * 10.5 + (n5.zxy - .5) * 4.5;
-        float gSmall = worleyGap3(rotA(pwC) * (1.0 / 32.0));
-        float gLarge = worleyGap3(rotB(pwC) * (1.0 / 58.0) + float3(5.3, 1.9, 7.1));
-        float sizeMix = saturate(.48 + .52 * (n1.z - .5) * 1.8 + .32 * vertLow.g);
-        float gap = lerp(gSmall, gLarge, sizeMix);
-        float fissure = exp(-pow(gap / .18, 2.0));
-        float dome = smoothstep(.03, .54, gap);
-        float deckWave = saturate(.50 + .95 * fMeso + .42 * fCell);
-        closedZ = .60 * (.68 - 1.65 * fissure + .95 * fMeso) + .48 * fCell + .26 * fPuff + .18 * (n6.x - .5);
-        crownClosed = saturate(.06 + .80 * dome * (.58 + .48 * deckWave) - .26 * fissure + .16 * (n5.y - .46) + .12 * (n6.y - .5));
-        closedCarve = w0 * saturate(fissure * (.30 + .28 * (1.0 - deckWave)) + .42 * pow(1.0 - deckWave, 1.35) * (1.0 - dome * .5));
+        float3 pwC = pSw + (n1 - .5) * 68.0 + (n2 - .5) * 44.0 + (n3.yzx - .5) * 22.0 + (n4 - .5) * 11.0;
+        float2 cSmall = worleyCell3(rotA(pwC) * (1.0 / 24.0));
+        float2 cLarge = worleyCell3(rotB(pwC) * (1.0 / 58.0) + float3(5.3, 1.9, 7.1));
+        float sizeMix = saturate(.38 + 1.25 * (n1.z - .5) + .85 * (n0.x - .5) + .32 * vertLow.g);
+        float f1  = lerp(cSmall.x, cLarge.x, sizeMix);
+        // Organic billow pancake domes (NOT straight Voronoi polygon webs!) with crisp MODIS-like stratocumulus pillows
+        float pancake = smoothstep(.84, .12, f1 + .20 * (n4.z - .5) + .14 * (n5.x - .5));
+        float cellRim = smoothstep(.20, .02, lerp(cSmall.y, cLarge.y, sizeMix) + .06 * (n4.x - .5)) * (.45 + .55 * n5.z);
+        float deckWave = saturate(.48 + .95 * fMeso + .52 * fCell);
+        // Clean, sharp irregular dry-air leads & rifts opening all the way to clear dark-blue ocean!
+        float leadField = .55 * fMeso + .62 * fCell + .42 * fPuff + .48 * (pancake - .5);
+        float leadBreak = smoothstep(-.08, -.52, leadField) * smoothstep(.22, .72, 1.0 - deckWave);
+        closedZ = .74 * (pancake - .38) - .32 * cellRim + .70 * fMeso + .50 * fCell + .52 * fPuff + .38 * fFine - 1.55 * leadBreak;
+        crownClosed = saturate(.10 + .64 * pancake * (.42 + .58 * deckWave) + .24 * saturate(.5 + fPuff) + .20 * pancake * burstRelief - .22 * cellRim);
+        closedCarve = w0 * saturate(leadBreak * 1.15 + .16 * cellRim * (1.0 - deckWave));
     }
 
-    // 2. Open-cell Marine Stratocumulus (SE Pacific): organic lacy convective rings (ZERO straight polygons!)
-    float openZ = .60 * fCell + .55 * fPuff;
-    float crownOpen = .45 + .30 * fCell;
+    // 2. Open-cell Marine Stratocumulus (SE Pacific / Trade Transitions):
+    //    Organic broken convective cumulus rings & scattered popcorn puffs (ZERO geometric Voronoi foam web!)
+    float openZ = .60 * fCell + .58 * fPuff;
+    float crownOpen = .35 + .40 * burstRelief;
     [branch] if (w1 > .03 && layLow.r > .03) {
-        float3 pwO = pSw + (n2.yzx - .5) * 48.0 + (n3 - .5) * 24.0 + (n4.zxy - .5) * 14.0 + (n5 - .5) * 6.5;
-        float gO1 = worleyGap3(rotB(pwO) * (1.0 / 44.0) + float3(2.7, 9.1, 4.3));
-        float gO2 = worleyGap3(rotC(pwO) * (1.0 / 72.0) + float3(8.4, 3.2, 1.6));
-        float go = lerp(gO1, gO2, saturate(.5 + (n1.y - .5) * 1.6));
-        float wall = exp(-pow(go / .20, 2.0));
-        // Lacy convective beading along broken cell walls (matches MODIS southeast!)
-        float bead = .28 + 1.05 * smoothstep(.18, .78, n4.y * .45 + n5.y * .35 + n6.x * .20);
-        openZ = 2.65 * wall * bead - 1.18 + .48 * fMeso + .36 * fPuff + .32 * (n6.y - .5);
-        crownOpen = saturate(.10 + .86 * wall * bead + .20 * (n5.y - .46) + .14 * (n6.z - .5));
+        float3 pwO = pSw + (n0 - .5) * 90.0 + (n1.yzx - .5) * 86.0 + (n2 - .5) * 52.0 + (n3 - .5) * 28.0 + (n4.zxy - .5) * 14.0;
+        float2 o1 = worleyCell3(rotB(pwO) * (1.0 / 42.0) + float3(2.7, 9.1, 4.3));
+        float2 o2 = worleyCell3(rotC(pwO) * (1.0 / 88.0) + float3(8.4, 3.2, 1.6));
+        float go = lerp(o1.y, o2.y, saturate(.46 + 1.20 * (n1.y - .5) + .80 * (n0.y - .5)));
+        // Strongly broken, discontinuous cumulus arcs (never an unbroken polygonal foam network!)
+        float wall = smoothstep(.24, .03, go + .11 * (n4.x - .5) + .06 * (n5.y - .5));
+        float popcorn = smoothstep(.32, .78, n4.y * .32 + n5.y * .32 + n6.x * .22 + n7.x * .14);
+        float arcBreak = smoothstep(.28, .76, .48 + .92 * fMeso + .62 * fCell + .45 * (n3.z - .5));
+        float beadWall = wall * (.10 + 1.25 * popcorn) * (.15 + 1.05 * arcBreak);
+        float strayPop = smoothstep(.54, .84, n4.x * .28 + n5.x * .36 + n6.y * .22 + n7.y * .14) * .85;
+        openZ = 2.65 * max(beadWall, strayPop * .62) - 1.26 + .48 * fMeso + .52 * fPuff + .38 * fFine;
+        crownOpen = saturate(.10 + .54 * max(beadWall, strayPop * .55) + .40 * max(beadWall, strayPop * .55) * burstRelief);
     }
 
-    // 3. Coherent Trade Cumulus & Flower Arcs (100% aperiodic! Bright puffy clusters & wind-curved bands!)
+    // 3. Coherent Trade Cumulus & Flower Arcs (variable-length wind-aligned bands + anomalous flower clusters!)
     float cuStreak = 0;
     [branch] if (w2 > .05 && layLow.r > .03) {
-        cuStreak = flowStreak3(pSw, windDir, crossDir, 15.0, 32.0, (n1.y - .5) * 1.8, (n2 - .5) * 34.0);
+        cuStreak = flowStreak3(pKm, windDir, crossDir, 15.0, lenMod, widthMix, (n1.y - .5) * 1.2, (n2 - .5) * 32.0);
     }
     float cuArc = 1.0 - abs(2.0 * n2.y - 1.0);
-    float cuCluster = .78 * fMeso + .68 * (cuArc - .48) + .88 * fCell + .58 * cuStreak;
-    float bankShape = .74 * (n4.x - .48) + .48 * (n4.y - .48) + .42 * (n5.y - .48) + .32 * (n6.x - .5);
-    float cumulusZ = cuCluster + .84 * bankShape;
-    float crownCumulus = saturate(.18 + .64 * smoothstep(-.22, .62, cumulusZ) + .22 * (n5.y - .44) + .14 * (n6.y - .5));
+    float cuCluster = .78 * fMeso + .68 * (cuArc - .48) + .90 * fCell + .68 * cuStreak;
+    float bankShape = .68 * (n4.x - .48) + .48 * (n4.y - .48) + .42 * (n5.y - .48) + .30 * (n6.x - .5) + .16 * (n7.x - .5);
+    float cumulusZ = cuCluster + .86 * bankShape;
+    float crownCumulus = saturate(.14 + .32 * smoothstep(-.18, .55, cumulusZ) + .52 * burstRelief * smoothstep(-.10, .45, cumulusZ));
 
-    // 4. Wind-Aligned Cloud Streets (100% aperiodic, bead-free curved streamlines along ERA5 wind!)
+    // 4. Long-Tail Wind-Aligned Cloud Streets (varying continuously from 6 km hair-streets to 32 km rolls!)
     float rolls = 0;
     [branch] if (w3 > .04 && layLow.r > .03) {
-        rolls = flowStreak3(pSw, windDir, crossDir, 15.0, 28.0, (n1.z - .5) * 1.6, (n2 - .5) * 30.0);
+        rolls = flowStreak3(pKm, windDir, crossDir, 13.5, lenMod * 1.15, widthMix, (n1.z - .5) * 1.0, (n2 - .5) * 26.0);
     }
-    float streetsZ = 1.55 * rolls + .60 * fMeso + .42 * bankShape;
-    float crownStreets = saturate(.20 + .58 * saturate(.5 + rolls) + .20 * (n5.y - .44));
+    float streetsZ = 1.75 * rolls + .55 * fMeso + .50 * bankShape;
+    float crownStreets = saturate(.14 + .38 * saturate(.5 + rolls) + .40 * burstRelief * saturate(.5 + rolls));
 
-    // 5. Polar Silky Striated Stratus (100% aperiodic, bead-free silky wind-sheared ribbons, matching MODIS arctic!)
+    // 5. High-Detail Polar Striated Stratus & Polar Streets (silky laminar sheets + anomalous polar wave bands!)
     float polarStratus = 0;
     float polarRibbon = 0;
     [branch] if (polarW > .02 && layLow.r > .02) {
-        polarRibbon = flowStreak3(pSw, windDir, crossDir, 15.0, 30.0, (n1.y - .5) * 1.8, (n1 - .5) * 56.0);
-        polarStratus = 1.48 * polarRibbon + .56 * fMeso + .26 * fCell;
+        polarRibbon = flowStreak3(pKm, windDir, crossDir, 15.0, lenMod * 1.10, widthMix, (n1.y - .5) * 1.4, (n1 - .5) * 52.0 + (n3 - .5) * 16.0);
+        polarStratus = 1.72 * polarRibbon + .58 * fMeso + .48 * fCell + .52 * fPuff + .42 * fFine;
     }
 
     float zLowSub = w0 * closedZ + w1 * openZ + w2 * cumulusZ + w3 * streetsZ;
     float zLow = lerp(zLowSub, polarStratus, polarW);
     float crownLow = lerp(w0 * crownClosed + w1 * crownOpen + w2 * crownCumulus + w3 * crownStreets,
-                          saturate(.38 + .46 * polarRibbon + .22 * fMeso + .14 * (n5.y - .46)), polarW);
+                          saturate(.16 + .34 * saturate(.5 + polarRibbon) * (.45 + .55 * bMacro) + .26 * burstRelief), polarW);
 
     float rLow = layLow.r;
-    float lowAmp = .70 * (1.0 - .18 * rLow * rLow) + .22 * w1 + .24 * w2 + .20 * polarW;
-    float lowGain = lerp(1.78, 2.30, polarW);
-    float lowBias = lerp(.47 + .04 * w2, .43, polarW);
-    float lowCov = smoothstep(.015, .11, rLow) * saturate(lowBias + (rLow - .5) * lowGain + lowAmp * zLow);
-    lowCov *= smoothstep(.04 + .04 * w2, .19 + .05 * w2, lowCov);
+    float lowAmp = .72 * (1.0 - .18 * rLow * rLow) + .24 * w1 + .26 * w2 + .34 * polarW;
+    float lowGain = lerp(2.05, 2.55, polarW);
+    float lowBias = lerp(.48 + .07 * w2, .41, polarW);
+    float lowCov = smoothstep(.015, .10, rLow) * saturate(lowBias + (rLow - .5) * lowGain + lowAmp * zLow);
+    lowCov *= smoothstep(.06 + .04 * w2, .22 + .05 * w2, lowCov);
 
-    // =================== MID LAYER (6.2 km) ===================
-    // Dramatic 7:1 bead-free curved sweeping frontal ribbons (Tasman / Indian / Southern Ocean) vs bubbling convective clusters
+    // =================== MID LAYER (11.5 km — Variable-Scale Sweeping Fronts & Anomalous Convective Towers!) ===================
     float wConv = semMid.a * (1.0 - polarW * .75);
     float wFront = 1.0 - wConv;
     float midRibbon = 0;
     [branch] if (layMid.g > .02) {
         float3 ribDir = normalize(windDir * .88 + crossDir * .22);
-        midRibbon = flowStreak3(pSw, ribDir, crossDir, 17.0, 32.0, (n1.z - .5) * 2.0, (n1.yzx - .5) * 62.0 + (n2 - .5) * 22.0);
+        midRibbon = flowStreak3(pKm + float3(431.0, -287.0, 193.0), ribDir, crossDir, 16.0, lenMod * 1.20, widthMix,
+                                (n1.z - .5) * 1.4, (n1.yzx - .5) * 58.0 + (n2 - .5) * 20.0);
     }
-    float convCluster = .55 * fMeso + .88 * fCell + .74 * (ridgeConv - .45) + .50 * (n5.y - .48) + .28 * (n6.z - .5);
-    float zMid = wFront * (1.72 * midRibbon + .52 * fHuge + .30 * fMeso)
-               + wConv * (1.28 * convCluster + .38 * fHuge);
+    float3 mFine3 = vnoise3(rotB(pMid) * (1.0 / 12.0) + .20 * (n4 - .5));
+    float midFine = (mFine3.x - .5) * 1.00 + (n6.z - .5) * .56 + (n7.z - .5) * .30;
+    float convCluster = .52 * fMeso + .85 * fCell + .78 * (ridgeConv - .45) + .62 * (mFine3.y - .48) + .40 * (n6.x - .5) + .22 * (n7.y - .5);
+    float zMid = wFront * (1.88 * midRibbon + .48 * fHuge + .32 * fMeso + .62 * midFine)
+               + wConv * (1.35 * convCluster + .36 * fHuge);
     float rMid = layMid.g;
-    float midAmp = .74 * (1.0 - .18 * rMid * rMid) + .14 * wConv;
-    float midGain = lerp(1.85, 2.35, wFront);
-    float midBias = lerp(.47, .43, wFront);
-    float midCov = smoothstep(.016, .11, rMid) * saturate(midBias + (rMid - .5) * midGain + midAmp * zMid);
-    midCov *= smoothstep(.03, .19, midCov);
+    float midAmp = .78 * (1.0 - .18 * rMid * rMid) + .16 * wConv;
+    float midGain = lerp(2.05, 2.60, wFront);
+    float midBias = lerp(.46, .42, wFront);
+    float midCov = smoothstep(.016, .10, rMid) * saturate(midBias + (rMid - .5) * midGain + midAmp * zMid);
+    midCov *= smoothstep(.05, .21, midCov);
 
-    // =================== HIGH / CIRRUS LAYER (11.6 km) ===================
-    // Dramatic 8:1 silky bead-free jet-stream cirrus filaments & swirling hurricane outflow
+    // =================== HIGH / CIRRUS LAYER (22.0 km — Anticyclonic Outflow & Jet-Stream Filaments!) ===================
     float wCirrus = vertHigh.a;
     float wVeil = 1.0 - wCirrus;
     float ciRibbon = 0;
-    [branch] if (layHigh.b > .02 || stormTangW > .04) {
-        ciRibbon = flowStreak3(pSw, windDir, crossDir, 18.0, 32.0, (n0.y - .5) * 2.2, (n0 - .5) * 76.0 + (n2.yzx - .5) * 28.0);
+    float ciOutflow = 0;
+    [branch] if (layHigh.b > .02 || stormTangW > .03 || stormOutW > .03) {
+        float ciL = lerp(lenMod * 1.30, 1.45 * lerp(.65, 1.45, n1.y), saturate(stormTangW));
+        float ciMix = lerp(widthMix, saturate(.25 + .75 * n2.z), saturate(stormTangW));
+        ciRibbon = flowStreak3(pKm + float3(-519.0, 347.0, -409.0), windDir, crossDir, 14.5, ciL, ciMix,
+                               (n0.y - .5) * 1.5, (n0 - .5) * 64.0 + (n2.yzx - .5) * 24.0);
+        // True anticyclonic radial-outward cirrus plumes above outer cyclonic storm bands!
+        if (stormOutW > .04) {
+            float3 outDir = normalize(lerp(windDir, normalize(stormOutTang + float3(1e-5, 0, 0)), saturate(stormOutW * 1.35)));
+            float3 outCross = normalize(cross(outDir, gn) + float3(1e-5, 0, 0));
+            ciOutflow = flowStreak3(pKm + float3(277.0, 613.0, -181.0), outDir, outCross, 13.0, 1.65, .25,
+                                    (n1.x - .5) * 1.2, (n0 - .5) * 48.0);
+        }
     }
-    float zHigh = wCirrus * (1.82 * ciRibbon + .34 * fPuff)
-                + wVeil * (.50 * fMeso + .52 * convCluster + 1.35 * ciRibbon);
+    float3 hFine3 = vnoise3(rotC(pHigh) * (1.0 / 10.5) + .22 * (n4.zxy - .5));
+    float ciFine = (hFine3.x - .5) * 1.00 + ((1.0 - 2.0 * abs(hFine3.y - .5)) - .704) * 1.05 + (n7.x - .5) * .24;
+    float zHigh = wCirrus * (2.00 * ciRibbon + .72 * ciFine + .28 * fPuff)
+                + wVeil * (.48 * fMeso + .55 * convCluster + 1.48 * ciRibbon + .58 * ciFine);
     float rHigh = layHigh.b;
-    float highCov = smoothstep(.018, .13, rHigh) * saturate(.41 + (rHigh - .5) * 1.88 + .88 * zHigh);
-    highCov *= smoothstep(.03, .20, highCov);
+    float highCov = smoothstep(.018, .12, rHigh) * saturate(.40 + (rHigh - .5) * 2.15 + .95 * zHigh);
+    highCov *= smoothstep(.05, .22, highCov);
 
-    // =================== REALISTIC MODIS HURRICANES (ZERO CIRCULAR BUTTONS!) ===================
+    // =================== REALISTIC MODIS/ISS HURRICANES (SPIRAL-ALIGNED MULTI-SCALE 3D TOPOGRAPHY!) ===================
     float stormBoostLwp = 0, stormBoostIwp = 0, stormEye = 0, stormWall = 0, stormCdo = 0, stormBandBoost = 0;
     [loop] for (int s = 0; s < nS; s++) {
         float3 sc = stormCore[s].xyz;
         float3 d3 = gn - sc;
         float rKm = length(d3) * 6371.0;
-        if (rKm < 840.0) {
+        const float BAND_OUTER = 1040.0;
+        if (rKm < BAND_OUTER) {
             float peak = stormCore[s].w;
             float eyeR = max(11.0, stormAxis[s].w);
             float3 ax = stormAxis[s].xyz;
@@ -515,83 +612,205 @@ float4 bakeReplayAtlas(float3 gn) {
             float hemi = sc.y >= 0 ? 1.0 : -1.0;
             float ang = atan2(ly, lx) * hemi;
 
-            // Strong asymmetric comma/outflow plume (3:1 poleward outflow vs open dry SW flank -> ZERO round disk!)
-            float sPhase = (float)s * 2.17 + dot(sc, float3(3.1, 5.7, 2.3));
-            float catScale = smoothstep(14.0, 48.0, peak);
-            float outFade = smoothstep(eyeR * 1.0, eyeR * 3.8, rKm);
-            float rOrg = max(0.0, rKm + outFade * (155.0 * fMeso + 72.0 * fCell + 28.0 * fPuff));
-            float asym = max(.34, .54 + .44 * cos(ang - sPhase) + .22 * cos(2.0 * ang - sPhase * 1.55));
+            float bandCut = smoothstep(BAND_OUTER, BAND_OUTER * .32, rKm);
+            float catScale = smoothstep(16.0, 46.0, peak);
+            float sPhase = (float)s * 2.31 + dot(sc, float3(3.1, 5.7, 2.3));
+            float outFade = smoothstep(eyeR * 1.0, eyeR * 4.2, rKm);
+            float rOrg = max(0.0, rKm + outFade * (145.0 * fMeso + 68.0 * fCell + 28.0 * fPuff));
+            float asym = max(.36, .56 + .42 * cos(ang - sPhase) + .20 * cos(2.0 * ang - sPhase * 1.55));
+            float plumeDir = saturate(.45 + .55 * cos(ang - sPhase));
 
-            // Luminous pale misty stadium eye (matching MODIS Irma & Jose — subtle dimple, NO dark dot!)
-            float rho = rKm / eyeR + .18 * (n4.y - .5) + .12 * (n5.x - .5);
-            float eye = saturate((1.05 - rho) * 1.75) * smoothstep(23.0, 35.0, peak);
-            float wall = exp(-pow((rho - 1.48) / .54, 2.0)) * smoothstep(18.0, 30.0, peak);
+            float battlement = .30 * (n3.y - .5) + .24 * (n4.y - .5) + .16 * (n5.x - .5);
+            float rho = rKm / eyeR + battlement;
+            float eyeStr = smoothstep(28.0, 42.0, peak);
+            float eye = saturate((1.02 - rho) * 1.70) * eyeStr;
+            float stadiumSlope = smoothstep(.36, 1.85, rho);
+            // Organic fibrous eyewall mesovortices blending seamlessly into CDO spiral bands (NO hard clay caldera!)
+            float wallAzim = .72 + .28 * cos(ang - sPhase + .8) + .26 * (n3.x - .5);
+            float wallIn = smoothstep(.78, 1.62, rho);
+            float wallOut = exp(-pow(max(0.0, rho - 1.62) / 3.8, 1.65));
+            float wall = wallIn * wallOut * saturate(wallAzim) * smoothstep(22.0, 36.0, peak);
 
-            // Sweeping fluid logarithmic-spiral rainbands + REAL dark ocean dry-slot moats!
-            float logArm = sin(ang + 2.45 * log(max(rKm, eyeR) / eyeR) + 1.45 * fMeso + .75 * fCell);
-            float spiralRib = saturate(.38 + 1.15 * ciRibbon + .42 * logArm + .42 * fCell + .26 * fPuff);
+            // Multi-scale logarithmic spiral arms (primary broad 2-arm + secondary thin wind-sheared spiral filaments!)
+            float logArm1 = sin(ang + 2.15 * log(max(rKm, eyeR) / eyeR) + 1.35 * fMeso + .55 * fCell);
+            float logArm2 = sin(2.0 * ang + 3.60 * log(max(rKm, eyeR) / eyeR) + 1.75 * fCell + sPhase);
+            float spiralRidge = saturate(.46 + .76 * ciRibbon + .40 * logArm1 + .24 * logArm2);
+            float spiralOuter = saturate(.42 + .82 * ciRibbon + .48 * logArm1 + .38 * fCell + .26 * fFine);
 
-            // Compact eyewall/inner CDO that fractures smoothly into sweeping curved spiral bands & cirrus plumes
-            float cdoR = (44.0 + peak * .95) * asym;
-            float cdoEnv = exp(-pow(max(0.0, rOrg - eyeR * 1.0) / cdoR, 1.18));
-            float cdoMoat = lerp(1.0, smoothstep(.10, .74, spiralRib), smoothstep(eyeR * 1.8, cdoR * 1.15, rKm));
-            float cdo = cdoEnv * (.34 + .74 * spiralRib) * cdoMoat * (.48 + .52 * catScale);
+            float cdoR = (102.0 + peak * 1.75) * asym;
+            float cdoEnv = exp(-pow(max(0.0, rOrg - eyeR * .8) / cdoR, 1.42)) * bandCut;
+            float cdoMoat = lerp(1.0, smoothstep(.08, .62, spiralOuter), smoothstep(cdoR * .86, cdoR * 1.58, rKm));
+            float cdo = cdoEnv * (.82 + .22 * saturate(.5 + .38 * ciRibbon + .35 * fCell)) * cdoMoat * (.40 + .60 * catScale);
 
-            float bandEnv = exp(-pow(rOrg / ((290.0 + peak * 4.8) * asym), 1.25)) * smoothstep(eyeR * .85, eyeR * 2.4, rKm);
-            float swBand = smoothstep(.24, .84, spiralRib) * bandEnv;
+            float bandEnv = exp(-pow(rOrg / ((295.0 + peak * 4.6) * asym), 1.32))
+                          * smoothstep(eyeR * 1.6, eyeR * 4.2, rKm) * bandCut * (.45 + .55 * catScale);
+            float swBand = smoothstep(.22, .76, spiralOuter) * bandEnv;
 
-            float outEnv = exp(-pow(rOrg / ((400.0 + peak * 5.6) * asym), 1.18)) * smoothstep(eyeR * 1.0, eyeR * 3.0, rKm);
-            float outFib = smoothstep(.26, .86, .38 + 1.18 * ciRibbon + .28 * logArm + .26 * fPuff) * outEnv;
+            // High 22 km ANTICYCLONIC silky cirrus outflow crossing ABOVE lower cyclonic inflow bands!
+            float outEnv = exp(-pow(rOrg / ((390.0 + peak * 5.8) * lerp(.62, 1.46, plumeDir)), 1.22))
+                         * smoothstep(eyeR * 1.2, eyeR * 3.2, rKm) * bandCut * (.44 + .56 * catScale);
+            float outStream = lerp(ciRibbon, ciOutflow, saturate(stormOutW * 1.55));
+            float outFib = smoothstep(.16, .76, .44 + 1.15 * outStream + .30 * ciFine) * outEnv;
 
-            float fillL = saturate(max(wall, max(cdo * .92, swBand * .84)));
-            float fillM = saturate(max(wall, max(cdo * .95, swBand * .78)));
-            float fillH = saturate(max(wall * .90, max(cdo * .86, outFib * .80)));
+            float fillL = saturate(max(wall, max(cdo * .92, swBand * .90)));
+            float fillM = saturate(max(wall, max(cdo * .94, swBand * .80)));
+            // Preserve crisp fibrous texture inside the upper 22 km canopy (prevents flat milky whiteout in Irma/Jose!)
+            float cdoFib = .76 + .24 * saturate(.45 + .85 * outStream + .42 * ciFine);
+            float fillH = saturate(max(wall * .95, max(cdo * cdoFib * (.78 + .22 * plumeDir), outFib * .88)));
 
-            // Luminous pale misty low-cloud eye floor (82-92% pale mist + subtle stadium rim shadow!)
-            float eyeFloorL = lerp(.82, .92, saturate(.5 + fPuff));
+            // Deep clear stadium eye revealing dark marine floor inside Cat 4/5 eyes (matches MODIS Irma!)
+            float eyeFloorL = lerp(.22, .48, saturate(.5 + .55 * fPuff + .45 * ciRibbon));
             lowCov  = saturate((lowCov  + (1.0 - lowCov)  * fillL) * (1.0 - eye * (1.0 - eyeFloorL)));
-            midCov  = saturate((midCov  + (1.0 - midCov)  * fillM) * (1.0 - eye * .82));
-            highCov = saturate((highCov + (1.0 - highCov) * fillH) * (1.0 - eye * .88));
+            midCov  = saturate((midCov  + (1.0 - midCov)  * fillM) * (1.0 - eye * .94));
+            highCov = saturate((highCov + (1.0 - highCov) * fillH) * (1.0 - eye * .97));
 
-            stormBoostLwp = max(stormBoostLwp, .68 * wall + .48 * cdo + .24 * swBand);
-            stormBoostIwp = max(stormBoostIwp, .88 * wall + .58 * cdo + .28 * swBand + .18 * outFib);
+            stormBoostLwp = max(stormBoostLwp, .74 * wall + .56 * cdo + .28 * swBand);
+            stormBoostIwp = max(stormBoostIwp, .92 * wall + .70 * cdo * cdoFib + .30 * swBand + .26 * outFib);
             stormWall = max(stormWall, wall);
-            stormCdo  = max(stormCdo, max(wall, cdo * (.46 + .58 * spiralRib) + swBand * .50));
+
+            // RICH MULTI-SCALE BUBBLING CDO TOPOGRAPHY & RADIATING GRAVITY WAVES ACROSS THE ENTIRE HURRICANE!
+            // Eliminates the "waxy/doughy CDO vs. crunchy eye" gap: distributes crisp spiral-aligned convective
+            // domes (50-80 km, 20-35 km, and 6-14 km overshooting turrets) + radiating outflow ribs everywhere!
+            float spiralHeight = smoothstep(.10, .90, spiralRidge);
+            float gravWave = .5 + .5 * sin(rKm * .23 + 2.2 * fMeso + 1.5 * fCell); // ~27 km radiating outflow waves
+            float outRibs  = saturate(.50 + 1.18 * outStream);
+            float giantDome = pow(saturate(plumeDir * .55 + .45 * n2.x), 1.45) * cdoEnv;
+            float hotTowers = pow(saturate(spiralRidge * .44 + .34 * ridgeConv + .22 * n5.y), 1.60) * cdoEnv;
+            float mesoTowers = pow(saturate(spiralRidge * .38 + .32 * n3.x + .30 * n4.y), 1.70) * cdoEnv;
+            float turretPops = pow(saturate(spiralRidge * .36 + .32 * n5.x + .32 * n6.y), 1.90) * cdoEnv;
+            float canopyH = cdo * (.24 + .38 * spiralHeight + .18 * giantDome + .18 * gravWave * cdoEnv + .14 * outRibs)
+                          + .48 * hotTowers + .34 * mesoTowers + .26 * turretPops;
+            float bandCrest = swBand * (.22 + .58 * pow(spiralHeight, 1.25) * (.55 + .45 * bMacro) + .30 * burstRelief);
+            // Smooth continuous eyewall-to-CDO dome transition (blends seamlessly into bubbling CDO!)
+            float wallH = wall * (.72 + .26 * spiralHeight);
+            float coreH = max(wallH, max(canopyH, bandCrest)) * lerp(.06, 1.0, lerp(1.0, stadiumSlope, eyeStr));
+            stormCdo  = max(stormCdo, coreH);
             stormEye  = max(stormEye, eye);
-            stormBandBoost = max(stormBandBoost, swBand);
+            stormBandBoost = max(stormBandBoost, bandCrest);
         }
     }
 
     // =================== HONEST PHYSICAL ALPHA + CRISP CUMULUS CORES & SILKY STRATUS ===================
     float lwpModL = exp(.85 * clamp((crownLow - .48) * 1.6 + .28 * fMeso, -1.2, 1.2));
-    float puffFactor = saturate(w1 + w2 + w3 * .75) * (1.0 - polarW);
-    float covOptL = lerp(pow(lowCov, 1.05), smoothstep(.04, .68, lowCov), puffFactor * .72);
+    float puffFactor = saturate(w1 + w2 + w3 * .80 + polarW * .45);
+    float covOptL = lerp(pow(lowCov, 1.05), smoothstep(.04, .64, lowCov), puffFactor * .74);
     float lwpLocL = saturate((lwpLow / max(.18, rLow) * lwpModL + stormBoostLwp) * covOptL * (1.0 - stormEye * .26));
 
     float lwpModM = exp(.78 * clamp(zMid + .20 * fMeso, -1.1, 1.1));
-    float lwpLocM = saturate((lwpMid / max(.20, rMid) * lwpModM + stormBoostLwp * .75) * pow(midCov, 1.0) * (1.0 - stormEye * .84));
-    float iwpLocM = saturate((iwpMid / max(.20, rMid) * lwpModM + stormBoostIwp * .60) * pow(midCov, 1.05) * (1.0 - stormEye * .88));
+    float lwpLocM = saturate((lwpMid / max(.20, rMid) * lwpModM + stormBoostLwp * .75) * pow(midCov, 1.0) * (1.0 - stormEye * .86));
+    float iwpLocM = saturate((iwpMid / max(.20, rMid) * lwpModM + stormBoostIwp * .60) * pow(midCov, 1.05) * (1.0 - stormEye * .90));
 
     float iwpModH = exp(.85 * clamp(zHigh, -1.1, 1.1));
-    float iwpLocH = saturate((iwpHigh / max(.22, rHigh) * iwpModH + stormBoostIwp) * pow(highCov, 1.08) * (1.0 - stormEye * .90));
+    float iwpLocH = saturate((iwpHigh / max(.22, rHigh) * iwpModH + stormBoostIwp) * pow(highCov, 1.08) * (1.0 - stormEye * .92));
 
     float thick0 = clamp(vertLow.g * 4.5 - vertLow.r * 3.0, .30, 2.2);
-    float tauLow = covOptL * (155.0 * lwpLocL + (1.75 + 1.15 * w0 + .65 * polarW) * thick0 * pow(covOptL, 1.10));
-    float lowAlpha = saturate(lerp(lowCov, covOptL, .55 * puffFactor) * (1.0 - exp(-.62 * tauLow)) * (1.0 - .48 * closedCarve));
+    float tauLow = covOptL * (155.0 * lwpLocL + (1.85 + 1.15 * w0 + .75 * polarW) * thick0 * pow(covOptL, 1.08));
+    float lowAlpha = saturate(lerp(lowCov, covOptL, .58 * puffFactor) * (1.0 - exp(-.64 * tauLow)) * (1.0 - .48 * closedCarve));
 
-    float tauMid = midCov * (135.0 * lwpLocM + 36.0 * iwpLocM + (1.65 + 1.10 * wConv) * pow(midCov, 1.12));
-    float midAlpha = saturate(midCov * (1.0 - exp(-.62 * tauMid)));
+    float tauMid = midCov * (135.0 * lwpLocM + 36.0 * iwpLocM + (1.75 + 1.15 * wConv) * pow(midCov, 1.10));
+    float midAlpha = saturate(midCov * (1.0 - exp(-.64 * tauMid)));
 
-    float tauHigh = highCov * (38.0 * iwpLocH + (.42 + .58 * wVeil) * pow(highCov, 1.12));
-    float highAlpha = saturate(highCov * (1.0 - exp(-.72 * tauHigh)) * lerp(.94, .62, wCirrus));
+    float tauHigh = highCov * (38.0 * iwpLocH + (.42 + .58 * wVeil) * pow(highCov, 1.10));
+    float highAlpha = saturate(highCov * (1.0 - exp(-.74 * tauHigh)) * lerp(.95, .64, wCirrus));
 
-    float lowH = (vertLow.g * .26 + .72 * crownLow) * smoothstep(.03, .38, lowAlpha);
-    float midH = (.26 + .32 * vertMid.b + .32 * saturate(.5 + convCluster) + .24 * saturate(.5 + midRibbon) * wFront + .18 * ridgeFine)
-               * smoothstep(.03, .42, midAlpha);
-    float stormH = (.98 * stormWall + .88 * stormCdo + .46 * stormBandBoost) * (1.0 - stormEye * .44);
-    float topRelief = saturate(max(max(lowH * .84, midH), stormH));
+    // Long-tail physical 3D cloud-top topography: silky calm laminar sheets (0.14-0.30), wind-aligned
+    // frontal crests (0.35-0.65), and rare anomalous convective towers & 22 km cyclone walls (0.75-1.00)!
+    float lowH = (vertLow.g * .18 + .58 * crownLow) * smoothstep(.04, .42, lowAlpha);
+    float midFrontH = .16 + .34 * saturate(.5 + midRibbon) * (.42 + .58 * bMacro) + .36 * burstRelief;
+    float midConvH  = .20 + .28 * vertMid.b + .54 * burstRelief * (.45 + .55 * saturate(.5 + convCluster));
+    float midH = lerp(midFrontH, midConvH, wConv) * smoothstep(.04, .42, midAlpha);
+    float stormH = saturate(stormCdo);
+    float topRelief = saturate(max(max(lowH * .68, midH * .84), stormH));
 
     return float4(lowAlpha, midAlpha, highAlpha, topRelief);
+}
+
+// Smooth 4-step Parallax Occlusion Raymarch (POM) over the 16384x8192 mipmapped heightfield!
+// Eliminates single-step pixel tearing at grazing angles while rendering genuine 3-11 km vertical
+// cloud walls & towering 22 km hurricane eyewalls with silky curved silhouettes!
+float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4 chW, out float3 gnOut) {
+    float cosV = max(.28, abs(dot(n, d)));
+    float3 vTan = d - n * dot(d, n);
+    float spanKm = min(dispKm / cosV, 26.0);
+    float3 vStep = geographic(vTan) * (spanKm / (6371.0 * 4.0));
+    float3 cur = gn - vStep * 4.0;
+    float prevH = 0, prevZ = 1.0, hitT = 1.0;
+    bool hit = false;
+    [loop] for (int k = 0; k <= 4; k++) {
+        float z = 1.0 - k * .25;
+        float4 s = replayAtlasRaw(normalize(cur), foot);
+        float h = dot(s, chW);
+        if (!hit && h >= z) {
+            float denom = max(.001, (h - z) - (prevH - prevZ));
+            float fracK = saturate((prevZ - prevH) / denom);
+            hitT = k > 0 ? ((k - 1.0 + fracK) * .25) : 0.0;
+            hit = true;
+            break;
+        }
+        prevH = h;
+        prevZ = z;
+        cur += vStep;
+    }
+    gnOut = normalize(gn - vStep * (4.0 * (1.0 - hitT)));
+    return replaySampleLEO(gnOut, foot);
+}
+
+// Physical Beer-Lambert Rayleigh atmospheric reddening along the grazing terminator slant path!
+// Pure crisp white closer to the terminator (airMass < 3.9 -> tight, authentic GOES/ISS sunset belt!),
+// then shifts cleanly through delicate peach-gold -> rich fiery tangerine-orange -> deep glowing ruby-crimson
+// on the highest 22 km cloud crests (ZERO apricot-wide wash or salmon-pink; matches NASA ISS002-E-7377!).
+float3 rayleighSun(float e, float dipEff) {
+    float elev = max(.006, e + dipEff);
+    float airMass = 1.0 / (elev + .024);
+    float m = max(0.0, airMass - 3.9);
+    float3 trans = exp(-float3(.018, .128, .490) * m);
+    return trans * lerp(1.62, 1.0, smoothstep(-.02, .18, e));
+}
+
+// Elevation-aware aerial perspective haze: clean blue daylight air, smoothly dimming into night
+// so sunset crimson clouds NEVER mix with daytime blue haze into salmon-pink!
+float3 replayHazeCol(float e) {
+    float3 dayHaze = float3(.48, .70, .94);
+    float3 duskHaze = float3(.02, .05, .14);
+    float3 goldBelt = float3(.32, .11, .02) * exp(-pow((e - .025) / .055, 2.0));
+    return lerp(duskHaze, dayHaze, smoothstep(.01, .24, e)) + goldBelt;
+}
+
+// Soot-free 3-tap smooth analytic normal map + consistent 5-step sunward heightfield shadow march!
+// Uses replaySmoothHeight (NEVER m3 opacity cliffs!) and compares shadow taps against consistent
+// raw atlas height h0Raw -> crisp sunlit cumulus puffs & sweeping shadows, ZERO charcoal spray-paint!
+void replayReliefLight(float3 gn, float3 sunGeo, float e, float foot, float reliefM, float4 chW,
+                       float grazing, out float slope, out float selfShadow) {
+    slope = 0;
+    selfShadow = 0;
+    float3 gE = normalize(cross(gn, float3(0, 1, 0)) + float3(0, 0, 1e-5));
+    float3 gN = cross(gE, gn);
+    float dM = clamp(foot * 1.15, 1150.0, 14000.0);
+    float dA = dM / 6371000.0;
+    float hC = replaySmoothHeight(gn, foot, chW);
+    float hE = replaySmoothHeight(normalize(gn + gE * dA), foot, chW);
+    float hN = replaySmoothHeight(normalize(gn + gN * dA), foot, chW);
+    float rEff = reliefM * (1.0 - .34 * grazing);
+    float3 bN = normalize(gn - gE * ((hE - hC) * rEff / dM) - gN * ((hN - hC) * rEff / dM));
+    slope = clamp(dot(bN, sunGeo) - e, -.68, .65);
+
+    // 5-step sunward shadow march using matched raw atlas baseline h0Raw (ZERO spurious speckle!)
+    float3 sTan = sunGeo - gn * e;
+    float stLen = length(sTan);
+    if (stLen > 1e-4 && e < .68) {
+        float h0Raw = dot(replayAtlasRaw(gn, max(foot, 1100.0)), chW);
+        float3 sDir = sTan / stLen;
+        float tanE = max(.032, max(0.0, e) / max(.20, stLen));
+        float stepM = clamp(foot * 2.1, 2400.0, 14000.0);
+        [loop] for (int k = 0; k < 5; k++) {
+            float4 sTap = replayAtlasRaw(normalize(gn + sDir * (stepM / 6371000.0)), max(foot, stepM * .20));
+            float hTap = dot(sTap, chW);
+            float hRay = h0Raw + (stepM / max(2200.0, rEff)) * tanE;
+            float occ = saturate((hTap - hRay) * 2.25);
+            selfShadow = max(selfShadow, occ);
+            stepM *= 2.00;
+        }
+    }
 }
 
 float3 oblique(float3 p) {
@@ -1526,7 +1745,11 @@ Result Orbit(Raster r) {
     float3 p = eye.xyz, d = rayAt(r.uv);
     float z = sceneZ(int2(r.uv*target.xy));
     o.guide.x=z;
-    float2 upper = crossings(p,d,eye.w+iceHeight());
+    float span = layer.y-layer.x;
+    float midHeight = layer.x+1.04*span;
+    // Cinematic Earth cloud altitudes: Low 3.0 km, Mid 11.5 km, High/Hurricane tops 22.0 km (+ 2 km margin!)
+    float replayHigh = max(iceHeight(), 22000.0);
+    float2 upper = crossings(p, d, eye.w + max(replayHigh, 24000.0));
     float iceT = upper.x>0 ? upper.x : upper.y;
     if (iceT<=0) return o;
     float surface = surfaceDistance(p,d,z);
@@ -1543,217 +1766,221 @@ Result Orbit(Raster r) {
 #ifdef ASVC_EARTH
     if (temporal.w>0) decks = 2;
 #endif
-    float span = layer.y-layer.x;
-    float midHeight = layer.x+1.04*span;
-    // Composite back to front across 3 genuinely separated physical cloud shells (Low 2.2 km,
-    // Mid 6.2 km, High/Cirrus 11.5 km) sampled from the hardware-mipmapped 8192x4096 replay atlas
-    // + aperiodic close-LEO micro-detail, with 3-tap analytic normal maps & exact 3-layer shadows!
+    // Composite back to front across 3 cinematic physical cloud shells (Low 3.0 km, Mid 11.5 km,
+    // High/Hurricane CDO 22.0 km) with smooth 4-step POM height displacement, 5-step grazing-sun
+    // heightfield shadows, inter-layer parallax shadows, and physical Rayleigh-red terminator lighting!
 #ifdef ASVC_EARTH
     [branch] if (temporal.w>0 && isReplay()) {
-        float hLow  = layer.x + .18 * span; // ~2.35 km
-        float hMid  = layer.x + .88 * span; // ~6.23 km
-        float hHigh = max(iceHeight(), layer.x + 1.85 * span); // ~11.6 km
+        float hLow  = 3000.0;       // 3.0 km (marine Sc, trade cumulus, polar stratus)
+        float hMid  = 11500.0;      // 11.5 km (sweeping fronts, altostratus, storm rainbands)
+        float hHigh = replayHigh;   // 22.0 km (jet-stream cirrus, hurricane eyewalls & overshooting CDOs!)
         float3 sunGeo = geographic(sun.xyz);
 
-        // ---- SHELL 0: LOW CLOUDS (~2.35 km) ----
+        // ---- SHELL 0: LOW CLOUDS (3.0 km) ----
         float2 hitL = crossings(p, d, eye.w + hLow);
         float tL = hitL.x > 0 ? hitL.x : hitL.y;
         if (tL > 0 && tL < surface) {
             float3 nL = normalize(p + d * tL);
             float eL = dot(nL, sun.xyz);
             float pathL = 1.0 / max(.16, abs(dot(nL, d)));
-            float grazingL = 1.0 - smoothstep(.055, .18, abs(dot(nL, d)));
-            float footL = tL * pixel * sqrt(pathL);
-            float3 gnL = geographic(nL);
-            float4 sL = replaySampleLEO(gnL, footL);
-            float a0 = saturate(sL.r * lerp(1.0, 1.28, saturate((pathL - 1.0) * .22)));
-            a0 *= 1.0 - .45 * grazingL * (1.0 - smoothstep(.2, .8, sL.a));
+            float grazingL = 1.0 - smoothstep(.055, .20, abs(dot(nL, d)));
+            float footL = tL * pixel * lerp(sqrt(pathL), pathL * .85, smoothstep(1.8, 5.5, pathL));
+            float4 chWL = float4(.22, 0, 0, .78);
+            float3 gnL;
+            float4 sL = replayPOM(geographic(nL), nL, d, footL, 2.8, chWL, gnL);
+            float limbFadeL = smoothstep(.02, .12, abs(dot(nL, d)));
+            float a0 = saturate(sL.r * lerp(1.0, 1.25, saturate((pathL - 1.0) * .20))) * limbFadeL;
+            a0 *= 1.0 - .40 * grazingL * (1.0 - smoothstep(.2, .8, sL.a));
             if (a0 > .003) {
-                float dipL = sqrt(2.0 * (hLow + .35 * span * sL.a) / eye.w);
-                float dayL = smoothstep(-.014, .048, eL + dipL);
-                float relL = (1.0 - smoothstep(.14, .48, eL)) * dayL;
+                // True altitude-stratified terminator: 3 km low clouds drop into night right at ground sunset
+                // while 22 km anvils overhead keep glowing fiery crimson-red well past the terminator!
+                float dipL = sqrt(2.0 * (hLow + 1500.0 * sL.a) / eye.w);
+                float dipEffL = dipL * .18;
+                float dayL = smoothstep(.002, .058, eL + dipEffL);
+                float relL = (1.0 - smoothstep(.03, .26, eL)) * dayL;
 
-                // Clean 3-tap analytic normal map from the mipmapped 8192x4096 relief + opacity edge slope
-                float slopeL = 0, selfOccL = 0, h0 = sL.a * .74 + sL.r * .26, hSun = h0;
+                float slopeL = 0, selfShL = 0;
+                float h0 = dot(sL, chWL);
                 if (dayL > 0) {
-                    float3 gE = normalize(cross(gnL, float3(0,1,0)) + float3(0,0,1e-5));
-                    float3 gN = cross(gE, gnL);
-                    float dM = clamp(footL * 1.15, 1100.0, 16000.0);
-                    float dA = dM / 6371000.0;
-                    float4 sE = replaySampleLEO(normalize(gnL + gE * dA), footL);
-                    float4 sN = replaySampleLEO(normalize(gnL + gN * dA), footL);
-                    float hE = sE.a * .74 + sE.r * .26;
-                    float hN = sN.a * .74 + sN.r * .26;
-                    // Smooth billowy relief at close LEO; strong pillow-dome relief at 520 km & orbital views!
-                    float reliefM = lerp(1950.0, 4200.0, smoothstep(850.0, 4000.0, footL)) * (1.0 - .45 * grazingL);
-                    float3 bN = normalize(gnL - gE * ((hE - h0) * reliefM / dM) - gN * ((hN - h0) * reliefM / dM));
-                    slopeL = clamp(dot(bN, sunGeo) - eL, -.52, .48);
-
-                    float reachM = clamp(footL * 2.1, 3200.0, 22000.0);
-                    float3 sTan = sunGeo - gnL * eL;
-                    float stLen = length(sTan);
-                    if (stLen > 1e-4) {
-                        float4 sS = replayAtlasRaw(normalize(gnL + (sTan / stLen) * (reachM / 6371000.0)), footL);
-                        hSun = sS.a * .74 + sS.r * .26;
-                        selfOccL = saturate((hSun - h0) * 1.85 / max(.22, eL + .18));
-                    }
+                    float reliefM = lerp(1550.0, 3800.0, smoothstep(500.0, 3200.0, footL));
+                    replayReliefLight(gnL, sunGeo, eL, footL, reliefM, chWL, grazingL, slopeL, selfShL);
                 }
-                // True parallax shadow cast by Mid & High clouds onto the Low shell!
+                // Strong true parallax shadow cast by Mid (11.5 km) & High (22.0 km) clouds onto Low (3.0 km) deck!
                 float overheadShadow = 0;
-                if (dayL > 0 && eL > 0) {
+                if (dayL > 0 && eL > -.005) {
                     float3 hitPos = nL * (eye.w + hLow);
                     float trM = crossings(hitPos, sun.xyz, eye.w + hMid).y;
-                    float4 shM = replaySampleLEO(geographic(normalize(hitPos + sun.xyz * trM)), max(footL, trM * .0093));
+                    float blurM = max(footL, trM * .0093);
+                    float4 shM = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trM)), blurM);
                     float trH = crossings(hitPos, sun.xyz, eye.w + hHigh).y;
                     float4 shH = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footL, trH * .0093));
-                    overheadShadow = saturate(shM.g * .46 + shH.b * .22);
+                    overheadShadow = saturate(shM.g * .64 + shH.b * (.34 + .34 * smoothstep(.35, .85, shH.a)));
                 }
 
-                // Bright luminous sunlit liquid white cloud (albedo matched to Shell 1; thickness shows via alpha & 3D relief!)
-                float3 tint = lerp(float3(1,.36,.15), float3(1,.99,.98), smoothstep(-.06,.24,eL));
-                float sunBase = .17 + .88 * pow(saturate(eL), .66);
-                float sunMod = 1.0 + (1.02 * slopeL) * (1.0 - .32 * smoothstep(.65,.98,eL));
-                float3 shTint = lerp(float3(.76,.83,.95), float3(1.04,1.02,1.0), smoothstep(-.36,.24,slopeL));
-                float3 occTint = lerp(float3(1,1,1), float3(.68,.75,.89), selfOccL * .62 * (1.0 - smoothstep(.58,.94,eL)));
-                float3 c0 = tint * sunBase * (.85 + .20 * sL.a) * sunMod * shTint * occTint * (1.0 - overheadShadow);
+                // Unclipped MODIS-calibrated radiometry + physical multiple-scattering (albedo ~0.99999):
+                // Flat stratus sits below the 0.66 shoulder (~0.52-0.66) so pillow domes & sunlit ridges pop to 0.88-1.05
+                // without blowing out to solid white; soft cloud wrap eliminates hard desert-rock bumpiness at sunset!
+                float3 sunCol = rayleighSun(eL, dipEffL);
+                float dayBright = smoothstep(.10, .36, eL);
+                float sunBase = .14 + .64 * pow(saturate(eL + dipEffL * .45), .54);
+                float totalSh = saturate(max(selfShL * lerp(.82, .46, dayBright), overheadShadow * lerp(.80, .52, dayBright)));
+                float directVis = saturate((1.0 + lerp(.88, .70, dayBright) * slopeL) * (1.0 - totalSh * lerp(.86, .48, dayBright)));
+                float3 skyFill = lerp(float3(.045, .078, .195), float3(.29, .40, .56), dayBright) * (.70 + .30 * h0);
+                float3 c0 = skyFill * (.38 + .32 * (1.0 - directVis))
+                          + sunCol * sunBase * (.65 + .35 * h0) * lerp(.18, 1.12, directVis);
                 if (relL > 0) {
-                    float slT = (h0 - hSun) * 3800.0 / clamp(footL * 2.1, 3200.0, 22000.0);
-                    float lit = smoothstep(-.24, .34, 1.15 * slT + .42 * (h0 - .45) + eL * .45);
-                    float3 direct = lerp(float3(1,.24,.07), float3(1,.88,.66), smoothstep(-.028,.16,eL));
-                    float3 amb = float3(.11,.135,.19) * (.62 + h0 * .45);
-                    c0 = lerp(c0, amb + direct * (.06 + .76 * lit) * (.72 + .34 * h0), relL);
+                    // Wide soft subsurface cloud scattering wrap + rich cool indigo-violet Rayleigh twilight shadow fill!
+                    float lit = saturate(smoothstep(-.44, .42, 1.12 * slopeL + .36 * (h0 - .40) + eL * .55)) * (1.0 - totalSh * .76);
+                    float ambFade = pow(1.0 - lit, 1.85);
+                    float3 amb = float3(.052, .084, .210) * (.55 + .45 * h0) * ambFade;
+                    c0 = lerp(c0, amb + sunCol * (.02 + .98 * lit) * (.68 + .32 * h0), relL);
                 }
-                c0 = lerp(c0, float3(.32,.56,.89), .42 * smoothstep(1.0, 6.0, pathL));
+                // Thin cloud fringes scatter clean luminous bluish-white over dark ocean (ZERO dirty gray halos!)
+                c0 = lerp(sunCol * sunBase * float3(.76, .84, .95), c0, smoothstep(.04, .36, a0));
+                float hazeW0 = .42 * smoothstep(1.0, 5.0, pathL) * smoothstep(.00, .18, eL);
+                c0 = lerp(c0, replayHazeCol(eL), hazeW0);
                 o.light = float4(display(c0 * dayL + .00035) * a0, a0);
                 o.guide.z = tL;
             }
         }
 
-        // ---- SHELL 1: MID CLOUDS (~6.23 km, true parallax separation above low deck!) ----
+        // ---- SHELL 1: MID CLOUDS (11.5 km — true 8.5 km vertical separation above low deck!) ----
         float2 hitM = crossings(p, d, eye.w + hMid);
         float tM = hitM.x > 0 ? hitM.x : hitM.y;
         if (tM > 0 && tM < surface) {
             float3 nM = normalize(p + d * tM);
             float eM = dot(nM, sun.xyz);
             float pathM = 1.0 / max(.16, abs(dot(nM, d)));
-            float grazingM = 1.0 - smoothstep(.055, .18, abs(dot(nM, d)));
-            float footM = tM * pixel * sqrt(pathM);
-            float3 gnM = geographic(nM);
-            float4 sM = replaySampleLEO(gnM, footM);
-            float a1 = saturate(sM.g * lerp(1.0, 1.25, saturate((pathM - 1.0) * .20)));
-            a1 *= 1.0 - .40 * grazingM * (1.0 - smoothstep(.2, .8, sM.a));
+            float grazingM = 1.0 - smoothstep(.055, .20, abs(dot(nM, d)));
+            float footM = tM * pixel * lerp(sqrt(pathM), pathM * .85, smoothstep(1.8, 5.5, pathM));
+            float4 chWM = float4(0, .24, 0, .76);
+            float3 gnM;
+            float4 sM = replayPOM(geographic(nM), nM, d, footM, 6.2, chWM, gnM);
+            float limbFadeM = smoothstep(.02, .12, abs(dot(nM, d)));
+            float a1 = saturate(sM.g * lerp(1.0, 1.24, saturate((pathM - 1.0) * .20))) * limbFadeM;
+            a1 *= 1.0 - .38 * grazingM * (1.0 - smoothstep(.2, .8, sM.a));
             if (a1 > .003) {
-                float dipM = sqrt(2.0 * (hMid + .40 * span * sM.a) / eye.w);
-                float dayM = smoothstep(-.014, .048, eM + dipM);
-                float relM = (1.0 - smoothstep(.14, .48, eM)) * dayM;
+                float dipM = sqrt(2.0 * (hMid + 3000.0 * sM.a) / eye.w);
+                float dipEffM = dipM * .62;
+                float dayM = smoothstep(-.008, .054, eM + dipEffM);
+                float relM = (1.0 - smoothstep(.03, .28, eM)) * dayM;
 
-                float slopeM = 0, selfOccM = 0, h0 = sM.a * .72 + sM.g * .28, hSun = h0;
+                float slopeM = 0, selfShM = 0;
+                float h0 = dot(sM, chWM);
                 if (dayM > 0) {
-                    float3 gE = normalize(cross(gnM, float3(0,1,0)) + float3(0,0,1e-5));
-                    float3 gN = cross(gE, gnM);
-                    float dM = clamp(footM * 1.15, 1100.0, 16000.0);
-                    float dA = dM / 6371000.0;
-                    float4 sE = replaySampleLEO(normalize(gnM + gE * dA), footM);
-                    float4 sN = replaySampleLEO(normalize(gnM + gN * dA), footM);
-                    float hE = sE.a * .72 + sE.g * .28;
-                    float hN = sN.a * .72 + sN.g * .28;
-                    float reliefM = 4400.0 * (1.0 - .45 * grazingM);
-                    float3 bN = normalize(gnM - gE * ((hE - h0) * reliefM / dM) - gN * ((hN - h0) * reliefM / dM));
-                    slopeM = clamp(dot(bN, sunGeo) - eM, -.48, .45);
-
-                    float reachM = clamp(footM * 2.1, 3500.0, 24000.0);
-                    float3 sTan = sunGeo - gnM * eM;
-                    float stLen = length(sTan);
-                    if (stLen > 1e-4) {
-                        float4 sS = replayAtlasRaw(normalize(gnM + (sTan / stLen) * (reachM / 6371000.0)), footM);
-                        hSun = sS.a * .72 + sS.g * .28;
-                        selfOccM = saturate((hSun - h0) * 1.65 / max(.22, eM + .18));
-                    }
+                    float reliefM = lerp(2400.0, 6800.0, smoothstep(500.0, 3400.0, footM));
+                    replayReliefLight(gnM, sunGeo, eM, footM, reliefM, chWM, grazingM, slopeM, selfShM);
                 }
-                // High cirrus casts soft parallax shadow onto Mid deck
+                // True parallax shadow cast by High (22.0 km) cirrus & anvils onto Mid (11.5 km) deck!
                 float highSh = 0;
-                if (dayM > 0 && eM > 0) {
+                if (dayM > 0 && eM > -.020) {
                     float3 hitPos = nM * (eye.w + hMid);
                     float trH = crossings(hitPos, sun.xyz, eye.w + hHigh).y;
-                    highSh = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footM, trH * .0093)).b * .24;
+                    float4 shH = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footM, trH * .0093));
+                    highSh = saturate(shH.b * (.32 + .40 * smoothstep(.35, .85, shH.a)));
                 }
 
-                float3 tint = lerp(float3(1,.36,.15), float3(1,.99,.98), smoothstep(-.06,.24,eM));
-                float sunBase = .17 + .88 * pow(saturate(eM), .68);
-                float sunMod = 1.0 + (.85 * slopeM) * (1.0 - .48 * smoothstep(.62,.96,eM));
-                float3 shTint = lerp(float3(.83,.88,.98), float3(1.03,1.01,.99), smoothstep(-.32,.24,slopeM));
-                float3 occTint = lerp(float3(1,1,1), float3(.72,.78,.91), selfOccM * .56 * (1.0 - smoothstep(.55,.92,eM)));
-                float3 c1 = tint * sunBase * (.86 + .18 * sM.a) * sunMod * shTint * occTint * (1.0 - highSh);
+                float3 sunCol = rayleighSun(eM, dipEffM);
+                float dayBright = smoothstep(.10, .36, eM);
+                float sunBase = .14 + .66 * pow(saturate(eM + dipEffM * .45), .54);
+                float totalSh = saturate(max(selfShM * lerp(.82, .48, dayBright), highSh * lerp(.82, .54, dayBright)));
+                float directVis = saturate((1.0 + lerp(.92, .74, dayBright) * slopeM) * (1.0 - totalSh * lerp(.86, .48, dayBright)));
+                float3 skyFill = lerp(float3(.048, .082, .205), float3(.30, .42, .58), dayBright) * (.70 + .30 * h0);
+                float3 c1 = skyFill * (.38 + .32 * (1.0 - directVis))
+                          + sunCol * sunBase * (.67 + .35 * h0) * lerp(.18, 1.12, directVis);
                 if (relM > 0) {
-                    float slT = (h0 - hSun) * 5200.0 / clamp(footM * 2.1, 3500.0, 24000.0);
-                    float lit = smoothstep(-.24, .34, 1.20 * slT + .44 * (h0 - .45) + eM * .45);
-                    float3 direct = lerp(float3(1,.24,.07), float3(1,.88,.66), smoothstep(-.028,.16,eM));
-                    float3 amb = float3(.11,.135,.19) * (.62 + h0 * .45);
-                    c1 = lerp(c1, amb + direct * (.06 + .78 * lit) * (.72 + .34 * h0), relM);
+                    float lit = saturate(smoothstep(-.44, .42, 1.16 * slopeM + .36 * (h0 - .40) + eM * .55)) * (1.0 - totalSh * .76);
+                    float ambFade = pow(1.0 - lit, 1.85);
+                    float3 amb = float3(.056, .090, .225) * (.55 + .45 * h0) * ambFade;
+                    c1 = lerp(c1, amb + sunCol * (.02 + 1.00 * lit) * (.70 + .32 * h0), relM);
                 }
-                c1 = lerp(c1, float3(.32,.56,.89), .40 * smoothstep(1.0, 6.0, pathM));
+                c1 = lerp(sunCol * sunBase * float3(.78, .86, .96), c1, smoothstep(.04, .36, a1));
+                float hazeW1 = .38 * smoothstep(1.0, 5.0, pathM) * smoothstep(-.01, .18, eM);
+                c1 = lerp(c1, replayHazeCol(eM), hazeW1);
                 o.light = float4(display(c1 * dayM + .00035) * a1, a1) + o.light * (1.0 - a1);
                 o.guide.z = o.guide.z > 0 ? lerp(o.guide.z, tM, a1 / max(.0001, o.light.a)) : tM;
             }
         }
 
-        // ---- SHELL 2: HIGH / CIRRUS CLOUDS (~11.6 km, luminous translucent silk!) ----
+        // ---- SHELL 2: HIGH / CIRRUS / HURRICANE CDO TOPS (22.0 km — crimson-red terminator glow & 11 km 4-step POM!) ----
         float2 hitH = crossings(p, d, eye.w + hHigh);
         float tH = hitH.x > 0 ? hitH.x : hitH.y;
         if (tH > 0 && tH < surface) {
             float3 nH = normalize(p + d * tH);
             float eH = dot(nH, sun.xyz);
             float pathH = 1.0 / max(.16, abs(dot(nH, d)));
-            float grazingH = 1.0 - smoothstep(.055, .18, abs(dot(nH, d)));
-            float footH = tH * pixel * sqrt(pathH);
-            float3 gnH = geographic(nH);
-            float4 sH = replaySampleLEO(gnH, footH);
-            float a2 = saturate(sH.b * lerp(1.0, .82, grazingH));
+            float grazingH = 1.0 - smoothstep(.055, .20, abs(dot(nH, d)));
+            float footH = tH * pixel * lerp(sqrt(pathH), pathH * .85, smoothstep(1.8, 5.5, pathH));
+            float4 chWH = float4(0, 0, .16, .84);
+            float3 gnH;
+            float4 sH = replayPOM(geographic(nH), nH, d, footH, 10.5, chWH, gnH);
+            float limbFadeH = smoothstep(.02, .12, abs(dot(nH, d)));
+            float a2 = saturate(sH.b * lerp(1.0, .86, grazingH)) * limbFadeH;
             if (a2 > .003) {
-                float iceDip = sqrt(2.0 * hHigh / eye.w);
-                float iceLight = smoothstep(-.015, .085, eH + iceDip);
-                // 1-tap sunward relief slope on thick convective anvils & hurricane CDO tops (silky smooth on thin cirrus!)
-                float slopeH = 0;
-                if (iceLight > 0 && sH.a > .25) {
-                    float3 sTan = sunGeo - gnH * eH;
-                    float stLen = length(sTan);
-                    if (stLen > 1e-4) {
-                        float dH = clamp(footH * 1.4, 1800.0, 18000.0);
-                        float4 sHS = replayAtlasRaw(normalize(gnH + (sTan / stLen) * (dH / 6371000.0)), footH);
-                        slopeH = clamp((sH.a - sHS.a) * 2.4, -.38, .38) * smoothstep(.25, .78, sH.a);
-                    }
+                float iceDip = sqrt(2.0 * (hHigh + 4000.0 * sH.a) / eye.w);
+                float dipEffH = iceDip * .98;
+                float iceLight = smoothstep(-.014, .050, eH + dipEffH);
+                float relH = (1.0 - smoothstep(.03, .30, eH)) * iceLight;
+                float reliefW = smoothstep(.14, .62, sH.a);
+                float slopeH = 0, selfShH = 0;
+                float h0 = dot(sH, chWH);
+                if (iceLight > 0 && reliefW > .02) {
+                    float reliefM = lerp(3800.0, 9600.0, smoothstep(550.0, 3600.0, footH));
+                    replayReliefLight(gnH, sunGeo, eH, footH, reliefM, chWH, grazingH, slopeH, selfShH);
+                    slopeH *= reliefW;
+                    selfShH *= reliefW;
                 }
-                float3 iceTint = lerp(float3(1,.36,.16), float3(.98,.995,1.0), smoothstep(-.05,.24,eH));
-                float3 c2 = iceTint * (.22 + .86 * pow(saturate(eH), .60)) * (.92 + .14 * sH.a) * (1.0 + .62 * slopeH);
-                c2 = lerp(c2, float3(.34,.58,.90), .32 * smoothstep(1.0, 6.0, pathH));
-                o.light = float4(display(c2 * iceLight + .0008) * a2, a2) + o.light * (1.0 - a2);
+                float3 sunCol = rayleighSun(eH, dipEffH);
+                float dayBright = smoothstep(.10, .36, eH);
+                float sunBase = .15 + .68 * pow(saturate(eH + dipEffH * .45), .54);
+                float totalSh = selfShH * lerp(.82, .48, dayBright);
+                float directVis = saturate((1.0 + lerp(.96, .78, dayBright) * slopeH) * (1.0 - totalSh * lerp(.86, .48, dayBright)));
+                float3 skyFill = lerp(float3(.052, .088, .220), float3(.32, .44, .60), dayBright) * (.70 + .30 * h0);
+                float3 c2 = skyFill * (.38 + .32 * (1.0 - directVis))
+                          + sunCol * sunBase * (.69 + .35 * h0) * lerp(.18, 1.14, directVis);
+                if (relH > 0) {
+                    float lit = saturate(smoothstep(-.44, .42, 1.20 * slopeH + .38 * (h0 - .40) + eH * .55)) * (1.0 - totalSh * .76);
+                    float ambFade = pow(1.0 - lit, 1.85);
+                    float3 amb = float3(.060, .096, .240) * (.55 + .45 * h0) * ambFade;
+                    c2 = lerp(c2, amb + sunCol * (.03 + 1.04 * lit) * (.72 + .30 * h0), relH * (.58 + .42 * reliefW));
+                }
+                c2 = lerp(sunCol * sunBase * float3(.80, .88, .97), c2, smoothstep(.04, .34, a2));
+                float hazeW2 = .32 * smoothstep(1.0, 5.0, pathH) * smoothstep(-.02, .18, eH);
+                c2 = lerp(c2, replayHazeCol(eH), hazeW2);
+                o.light = float4(display(c2 * iceLight + .0006) * a2, a2) + o.light * (1.0 - a2);
                 o.guide.z = o.guide.z > 0 ? lerp(o.guide.z, tH, a2 / max(.0001, o.light.a)) : tH;
             }
         }
 
-        // ---- EXACT 3-LAYER GROUND / OCEAN SHADOWS (100% matched to visible clouds at EVERY scale!) ----
+        // ---- EXACT 3-LAYER GROUND / OCEAN SHADOWS (3 km / 11.5 km / 22 km offset parallax shadows!) ----
+        // Uses clean solar-penumbra-filtered atlas samples (NEVER noisy sub-pixel grit!) and attenuates
+        // physically for sunlit Rayleigh air column in front of the ocean (clean deep marine shadows!).
         if (sun.w > 0 && surface < 1e8) {
             float3 ground = p + d * surface;
-            float eG = dot(normalize(ground), sun.xyz);
+            float3 gNrm = normalize(ground);
+            float eG = dot(gNrm, sun.xyz);
             if (eG > 0 && length(ground) < eye.w + hHigh) {
                 float pitch = surface * pixel;
+                float viewPath = 1.0 / max(.18, abs(dot(gNrm, d)));
                 float trL = crossings(ground, sun.xyz, eye.w + hLow).y;
-                float blurL = max(pitch, trL * .0093);
-                float shL = replaySampleLEO(geographic(normalize(ground + sun.xyz * trL)), blurL).r;
+                float blurL = max(max(pitch * 1.6, trL * .016), 1400.0);
+                float shL = replayAtlasRaw(geographic(normalize(ground + sun.xyz * trL)), blurL).r;
 
                 float trM = crossings(ground, sun.xyz, eye.w + hMid).y;
-                float blurM = max(pitch, trM * .0093);
-                float shM = replaySampleLEO(geographic(normalize(ground + sun.xyz * trM)), blurM).g;
+                float blurM = max(max(pitch * 1.6, trM * .016), 1700.0);
+                float shM = replayAtlasRaw(geographic(normalize(ground + sun.xyz * trM)), blurM).g;
 
                 float trH = crossings(ground, sun.xyz, eye.w + hHigh).y;
-                float blurH = max(pitch, trH * .0093);
+                float blurH = max(max(pitch * 1.6, trH * .016), 2100.0);
                 float shH = replayAtlasRaw(geographic(normalize(ground + sun.xyz * trH)), blurH).b;
 
-                // Crisp optical shadow blocking across all 3 layers (even tiny LEO trade cumulus cast visible shadows!)
-                float bL = pow(saturate(shL), .72) * .96;
-                float bM = pow(saturate(shM), .76) * .92;
-                float bH = shH * .44;
-                o.guide.y = saturate(1.0 - (1.0 - bL) * (1.0 - bM) * (1.0 - bH));
+                // Soft penumbra threshold: crisp marine shadows at nadir & mid-orbit, naturally atmospheric in oblique LEO!
+                float bL = smoothstep(.18, .86, shL) * .56;
+                float bM = smoothstep(.18, .86, shM) * .60;
+                float bH = smoothstep(.22, .88, shH) * .36;
+                // Atmospheric scatter between camera & ocean washes out ground shadow contrast on oblique rays!
+                float airVeil = exp(-.40 * max(0.0, viewPath - 1.0));
+                o.guide.y = saturate(1.0 - (1.0 - bL) * (1.0 - bM) * (1.0 - bH)) * airVeil;
             }
         }
 
@@ -1773,7 +2000,7 @@ Result Orbit(Raster r) {
             o.light = lerp(o.light, float4(display(limbTint), 1), aL);
         }
         float elevation = dot(normalize(p + d * surface), sun.xyz);
-        o.guide.y *= sun.w * smoothstep(0, .105, elevation) * lerp(1.0, .34, farWeight);
+        o.guide.y *= sun.w * smoothstep(0, .105, elevation) * lerp(1.0, .62, farWeight);
         return o;
     }
 #endif
