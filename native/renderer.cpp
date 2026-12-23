@@ -860,7 +860,7 @@ struct Renderer {
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
             ID3D11ShaderResourceView* lightView=next.bound ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
-            ctx->PSSetShaderResources(18,1,&blueNoise.p);
+            ctx->PSSetShaderResources(20,1,&blueNoise.p);
             if (stride>1) {
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float((rh+stride-1)/stride),0,1};
                 ctx->RSSetViewports(1,&compact);

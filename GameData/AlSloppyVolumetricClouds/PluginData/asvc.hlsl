@@ -17,7 +17,7 @@ Texture2D<float4> weatherB : register(t9);
 Texture2D<float4> fxOnWhite : register(t16);
 Texture2D<float4> exhaust : register(t11);
 Texture3D<float4> lightVolume : register(t17);
-Texture2D<float2> blueNoise : register(t18);
+Texture2D<float2> blueNoise : register(t20);
 SamplerState wrapLinear : register(s0);
 
 struct Raster { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
