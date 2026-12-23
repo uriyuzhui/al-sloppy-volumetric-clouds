@@ -40,7 +40,8 @@ struct Guard {
 };
 static char message[4096] = "Waiting for camera";
 // Development switch (Configure): bit0 lighting volume, bit1 density field,
-// bit2 fixed-resolution integration, bit3 shell unification, bit4 STBN.
+// bit2 fixed-resolution integration, bit3 shell unification, bit4 STBN,
+// bit5 keep the sparse sub-grid during FOV zoom (A/B for the zoom policy).
 // Default: the lighting volume (stage 1), which passed its gates.
 static int experiment = 1;
 struct Params {
@@ -57,6 +58,11 @@ struct Params {
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
     return x*x+y*y+z*z;
+}
+static float directionDot(const float* a,const float* b) {
+    float aa=a[0]*a[0]+a[1]*a[1]+a[2]*a[2], bb=b[0]*b[0]+b[1]*b[1]+b[2]*b[2];
+    if (aa<1e-12f || bb<1e-12f) return -1.f;
+    return (a[0]*b[0]+a[1]*b[1]+a[2]*b[2])/sqrtf(aa*bb);
 }
 struct Target {
     Ref<ID3D11RenderTargetView> write;
@@ -607,7 +613,18 @@ struct Renderer {
         // path stays available through Configure(0) for A/B captures.
         bool slow=request ? !previewEarth && fabs(request->time-earth->schedule.previous)<.5 :
             fabsf(p.style[2]-previous.style[2])<.00015f;
-        if (!(experiment & 4) && slow && filter && age>=2 &&
+        // A pure FOV zoom keeps the eye and forward axis fixed while the view
+        // basis scales. The sparse sub-grid then mixes observations from older
+        // projections, softening edges while zooming. Treat any visible FOV
+        // change like other view motion and trace the full grid on those frames.
+        float upNow=p.up[0]*p.up[0]+p.up[1]*p.up[1]+p.up[2]*p.up[2];
+        float upOld=previous.up[0]*previous.up[0]+previous.up[1]*previous.up[1]+previous.up[2]*previous.up[2];
+        bool fovChange=!(experiment & 32) && filter && age && upOld>1e-12f &&
+            distanceSquared(p.camera,previous.camera)<1e-4f &&
+            distanceSquared(p.forward,previous.forward)<1e-8f &&
+            directionDot(p.right,previous.right)>.99999f && directionDot(p.up,previous.up)>.99999f &&
+            upOld>upNow*1.075f; // fast zoom-in only
+        if (!fovChange && !(experiment & 4) && slow && filter && age>=2 &&
             distanceSquared(p.camera,previous.camera)<10000 &&
             distanceSquared(p.forward,previous.forward)<.0025f &&
             distanceSquared(p.up,previous.up)<.0025f &&
@@ -623,7 +640,7 @@ struct Renderer {
         // On settled views with enough spatial support, spread a refresh
         // over 16 frames (<1.5 m/frame, <7 deg/s). Keep denser updates on
         // motion and while settling the paused image (pause cache waits 12 frames).
-        if (!(experiment & 4) && stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
+        if (!fovChange && !(experiment & 4) && stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
             distanceSquared(p.camera,previous.camera)<2.25f &&
             distanceSquared(p.forward,previous.forward)<.000004f &&
             distanceSquared(p.up,previous.up)<.000004f &&

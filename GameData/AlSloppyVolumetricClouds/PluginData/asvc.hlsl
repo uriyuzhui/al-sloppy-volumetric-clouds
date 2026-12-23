@@ -1530,6 +1530,9 @@ Result Volume(Raster r) {
     warp *= exp2(-6.26*grid);
     float stable = inside*smoothstep(700,1700,span/style.x)*smoothstep(12,24,stepCount);
     stable *= 1-descent;
+    // Long grazing paths are not near-field rays: forcing the first intervals onto
+    // the metre-scale near ladder leaves irregular jumps through the 10-60 km deck.
+    stable *= 1-smoothstep(12000,30000,span/style.x);
     float t = start;
     float mu = dot(d,sun.xyz);
     float transmission = 1;
@@ -1572,7 +1575,7 @@ Result Volume(Raster r) {
         int samples = stride>150*style.x ? 2 : 1;
         if (t<16000*style.x && inside>.1)
             samples = min(t<8000*style.x ? 5 : 4, 1+(int)(stride/(78*style.x)));
-        samples = max(samples,min(5,(int)ceil(grid*stride/(style.x*1050))));
+        samples = max(samples,min(12,(int)ceil(grid*stride/(style.x*400))));
         if (inside>0 && t<850*style.x)
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
         float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
@@ -1929,6 +1932,7 @@ Result Accumulate(Raster r) {
     confidence *= 1-.86*refresh;
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
     float motion = length((uv-r.uv)*size);
+    float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
     [branch] if (orbit.z>=2 && motion>.005 && old.w>=2 && (old.z<.8*old.x || distant)) {
         float4 cubic = sampleHistory(uv,size);
         // Limit ringing and keep empty pixels transparent.
@@ -1944,7 +1948,6 @@ Result Accumulate(Raster r) {
     // Under translation, viewing geometry and lighting evolve along the ray
     // even on opaque clouds. Shorten the history window so fresh rays converge
     // quickly without forcing non-fresh pixels onto blurry spatial fallbacks.
-    float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
     float drift = parallax*(1+3*spread) + fovDelta*28;
     float translate = smoothstep(.35,2.2,drift);
     float maxAge = lerp(temporal.x,.85,translate);

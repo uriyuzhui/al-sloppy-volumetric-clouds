@@ -6,12 +6,56 @@ sys.path.insert(0, '.build/deps')
 import numpy as np
 from scipy.ndimage import binary_erosion, gaussian_filter, map_coordinates
 
-CASES = ['zoom_near', 'zoom_mid', 'zoom_high', 'fov_zoom', 'fov_high',
-         'rotate_yaw', 'rotate_pitch', 'warp_fast',
-         'shadow_dolly', 'shadow_lowsun', 'shadow_pan']
 CASES32 = ['zoom_near', 'zoom_mid', 'zoom_high', 'fov_zoom', 'fov_high',
            'rotate_yaw', 'rotate_pitch', 'warp_fast', 'zoom_ceil', 'zoom_far',
            'shadow_dolly', 'shadow_lowsun', 'shadow_pan']
+CASES = CASES32
+# Regression caps anchored to the r3 candidate run (V9 + E2 sub-sampling).
+GATES32 = {
+    'zoom_near': dict(lag_mae=0.55, lag_p99=4.8, step_w=0.05, step_p99=0.5, floor2=1.25),
+    'zoom_mid': dict(lag_mae=1.85, lag_p99=20.0, step_w=1.75, step_p99=20.5, floor2=2.50),
+    'zoom_high': dict(lag_mae=2.00, lag_p99=22.5, step_w=1.55, step_p99=20.5, floor2=2.65),
+    'fov_zoom': dict(lag_mae=1.70, lag_p99=10.0, step_w=0.36, step_p99=2.9, floor2=1.90),
+    'fov_high': dict(lag_mae=1.50, lag_p99=21.0, step_w=0.92, step_p99=10.4, floor2=2.40),
+    'rotate_yaw': dict(lag_mae=0.80, lag_p99=4.0, step_w=0.20, step_p99=2.0, floor2=1.55),
+    'rotate_pitch': dict(lag_mae=0.80, lag_p99=7.5, step_w=0.20, step_p99=2.2, floor2=1.30),
+    'warp_fast': dict(lag_mae=1.25, lag_p99=9.5, step_w=2.10, step_p99=3.2, floor2=1.95),
+    'zoom_ceil': dict(lag_mae=2.05, lag_p99=18.5, step_w=3.25, step_p99=30.5, floor2=3.00),
+    'zoom_far': dict(lag_mae=3.90, lag_p99=33.5, step_w=1.85, step_p99=17.5, floor2=4.30),
+    'shadow_dolly': dict(lag_mae=1.05, lag_p99=16.5, step_w=0.25, step_p99=2.2, floor2=1.65),
+    'shadow_lowsun': dict(lag_mae=0.55, lag_p99=11.0, step_w=0.12, step_p99=1.4, floor2=2.15),
+    'shadow_pan': dict(lag_mae=3.95, lag_p99=23.5, step_w=0.15, step_p99=2.5, floor2=2.45),
+}
+GATES = {
+    'zoom_near': dict(mae=1.25, p99=13.0),
+    'zoom_mid': dict(mae=2.70, p99=32.0),
+    'zoom_high': dict(mae=2.80, p99=26.0),
+    'fov_zoom': dict(mae=2.40, p99=15.0),
+    'fov_high': dict(mae=2.95, p99=27.0),
+    'rotate_yaw': dict(mae=1.35, p99=9.5),
+    'rotate_pitch': dict(mae=1.20, p99=13.0),
+    'warp_fast': dict(mae=2.15, p99=15.0),
+    'zoom_ceil': dict(mae=3.10, p99=26.0),
+    'zoom_far': dict(mae=4.35, p99=43.0),
+    'shadow_dolly': dict(mae=1.55, p99=15.0),
+    'shadow_lowsun': dict(mae=1.90, p99=20.0),
+    'shadow_pan': dict(mae=4.70, p99=26.0),
+}
+
+
+def gate(tag, found, gates):
+    """Return False and list the first offenders when a metric exceeds its cap."""
+    fails = []
+    for name, limits in gates.items():
+        for key, cap in limits.items():
+            value = found.get(name, {}).get(key)
+            if value is not None and value > cap:
+                fails.append(f'{name}.{key}={value:.2f}>{cap}')
+    if fails:
+        print(f'FAIL [{tag}] ' + '; '.join(fails))
+        return False
+    print(f'PASS [{tag}]')
+    return True
 REFS = [0, 8, 12, 16, 23]
 LUMA = np.array([.21, .72, .07], dtype='f')
 
@@ -88,6 +132,7 @@ def edge_strength(img):
 def inspect_fast32(capture):
     capture = Path(capture)
     print(f'{"case":12s} | {"lag_mae":>7s} {"lag_p99":>7s} | {"step_w":>6s} {"step99":>6s} | {"long_w":>6s} {"long99":>6s} | {"std":>5s} {"edge":>5s} | {"extra":s}')
+    found = {}
     for name in CASES32:
         live_p = capture / f'cons_{name}.rgba'
         set_p = capture / f'cons_{name}_set32.rgba'
@@ -96,6 +141,9 @@ def inspect_fast32(capture):
         live = np.memmap(live_p, np.uint8, 'r', shape=(24, 720, 1280, 4))[:, :, :, :3].astype('f')
         nset = 3 if name == 'zoom_near' else 2
         s32 = np.memmap(set_p, np.uint8, 'r', shape=(nset, 720, 1280, 4))[:, :, :, :3].astype('f')
+        ref2_p = capture / f'cons_{name}_ref2.rgba'
+        ref2 = (np.memmap(ref2_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
+                if ref2_p.exists() else None)
         # Temporal lag: live[12] vs settled 32-step at identical pose t=12
         dlag = np.abs(live[12] - s32[1])
         lag_mae = float(dlag.mean())
@@ -107,6 +155,17 @@ def inspect_fast32(capture):
         edge12 = edge_strength(live[12])
         step_w = step_p99 = long_w = long_p99 = 0.0
         extra = f'cold_vs_set={cold_mae:.2f}'
+        floor2 = None
+        if ref2 is not None:
+            d2 = np.abs(s32[1] - ref2[2])
+            floor2 = (float(d2.mean()), float(np.percentile(d2.max(2), 99)))
+            extra += f' floor2={floor2[0]:.2f}/{floor2[1]:.1f}'
+        extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(s32[1]):.1f}/' + (
+            f'{edge_strength(ref2[2]):.1f}' if ref2 is not None else '0.0')
+        if name == 'zoom_mid' and ref2 is not None:
+            band = np.abs(live[12] - ref2[2])[200:330]
+            band2 = np.abs(s32[1] - ref2[2])[200:330]
+            extra += f' band={band.mean():.2f}/{band2.mean():.2f}'
 
         if name in ('fov_zoom', 'fov_high', 'zoom_far'):
             span = 0.55 if name == 'fov_zoom' else 0.60
@@ -254,6 +313,9 @@ def inspect_fast32(capture):
             extra += f' shd_lag={shd_lag:.2f} shd_max_step={max(ws) if ws else 0:.2f}@{int(np.argmax(ws)) if ws else 0}'
 
         print(f'{name:13s} | {lag_mae:7.2f} {lag_p99:7.1f} | {step_w:6.2f} {step_p99:6.1f} | {long_w:6.2f} {long_p99:6.1f} | {std12:5.1f} {edge12:5.1f} | {extra}')
+        found[name] = dict(lag_mae=lag_mae, lag_p99=lag_p99, step_w=step_w, step_p99=step_p99,
+                           floor2=floor2[0] if floor2 else 0.0)
+    return gate('fast32', found, GATES32)
 
 
 def warp_fov(img, src_scale, dst_scale):
@@ -328,6 +390,7 @@ def inspect_dir(capture, sheet_dir=None):
         sheet_dir = Path(sheet_dir)
         sheet_dir.mkdir(parents=True, exist_ok=True)
     print(f'{"case":13s} | {"vs_ref_mae":>10s} {"p99":>6s} {"blotch":>7s} {"ecorr":>6s} | {"step_warp":>9s} {"warp_p99":>8s} | {"extra":s}')
+    found = {}
     for name in CASES:
         live_p = capture / f'cons_{name}.rgba'
         ref_p = capture / f'cons_{name}_ref.rgba'
@@ -335,6 +398,9 @@ def inspect_dir(capture, sheet_dir=None):
             continue
         live = np.memmap(live_p, np.uint8, 'r', shape=(24, 720, 1280, 4))[:, :, :, :3].astype('f')
         ref = np.memmap(ref_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
+        ref2_p = capture / f'cons_{name}_ref2.rgba'
+        ref2 = (np.memmap(ref2_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
+                if ref2_p.exists() else None)
         ref_stats = [metrics(live[REFS[i]], ref[i]) for i in range(5)]
         mae = np.mean([s[0] for s in ref_stats])
         p99 = np.mean([s[1] for s in ref_stats])
@@ -405,7 +471,16 @@ def inspect_dir(capture, sheet_dir=None):
         else:
             extra = f'ref_p99s={[round(s[1],1) for s in ref_stats]}'
 
+        if ref2 is not None:
+            stats2 = [metrics(live[REFS[i]], ref2[i]) for i in range(5)]
+            extra += f' vs_ref2={np.mean([q[0] for q in stats2]):.2f}/{np.mean([q[1] for q in stats2]):.1f}'
+        if name == 'zoom_mid':
+            band = [np.abs(live[REFS[i]] - ref[i])[200:330].mean() for i in range(5)]
+            extra += f' band={np.mean(band):.2f}'
+        extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(ref[2]):.1f}/' + (
+            f'{edge_strength(ref2[2]):.1f}' if ref2 is not None else '0.0')
         print(f'{name:13s} | {mae:10.2f} {p99:6.1f} {blotch:7.2f} {ecorr:6.3f} | {step_mae:9.2f} {step_p99:8.1f} | {extra}')
+        found[name] = dict(mae=mae, p99=p99)
 
         if sheet_dir:
             # Contact sheet: 3 poses (0, 12, 23): [live, 160-step ref, 6x |live - ref|]
@@ -416,13 +491,15 @@ def inspect_dir(capture, sheet_dir=None):
                 d = np.clip(np.abs(live[REFS[ri]] - ref[ri]) * 6, 0, 255).astype(np.uint8)[::2, ::2]
                 rows.append(np.concatenate([a, b, d], axis=1))
             Image.fromarray(np.concatenate(rows, axis=0)).save(sheet_dir / f'{name}.png')
+    return gate('consistency', found, GATES)
 
 
 if __name__ == '__main__':
     if '--fast32' in sys.argv:
         args = [a for a in sys.argv[1:] if a != '--fast32']
-        inspect_fast32(args[0] if args else '.build')
+        ok = inspect_fast32(args[0] if args else '.build')
     else:
         cap = sys.argv[1] if len(sys.argv) > 1 else '.build'
         sheets = sys.argv[2] if len(sys.argv) > 2 else None
-        inspect_dir(cap, sheets)
+        ok = inspect_dir(cap, sheets)
+    sys.exit(0 if ok else 1)
