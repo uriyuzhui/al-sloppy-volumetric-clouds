@@ -337,32 +337,33 @@ static bool runFlight(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Te
 // history) so shape drift during motion cannot hide behind settled return frames.
 static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Texture2D* read,
                            ID3D11RenderTargetView* target, ID3D11DepthStencilView* dsv,
-                           ID3D11Query* clock) {
+                           ID3D11Query* clock, bool fast32) {
     const char* cases[]={"zoom_near","zoom_mid","zoom_high","fov_zoom","fov_high",
-                         "rotate_yaw","rotate_pitch","warp_fast"};
+                         "rotate_yaw","rotate_pitch","warp_fast","zoom_ceil","zoom_far"};
+    const int ncases = fast32 ? 10 : 8;
     const int warm=24, moving=24;
     const int refs[]={0,8,12,16,23};
     const float sky[]={.16f,.31f,.45f,1};
     puts("case frame total_ms stride");
     int base=1200000;
-    for (int ci=0; ci<8; ci++) {
+    for (int ci=0; ci<ncases; ci++) {
         auto pose=[&](int tick, bool truth) {
             float alt=3100, pitch=-.08f, yaw=0, fovScale=1.f, phase=0, sunY=.65f, cover=.65f, scale=1.65f, dolly=0;
             float camX=0, camZ=0, lon=.53f;
             if (ci==0) { // zoom_near: pull back from 300 m to 2100 m across the 550-1250 m front band
                 alt=1900; pitch=.075f; yaw=-.5f; cover=.56f; camX=462; camZ=-443; lon=0;
                 dolly=75.f*tick;
-            } else if (ci==1) { // zoom_mid: smooth flight dolly out above deck (7.4 -> 13.4 km)
+            } else if (ci==1) { // zoom_mid: smooth flight dolly out above deck (7.4 -> 8.2 km)
                 alt=7400; pitch=-.14f; cover=.55f; sunY=.47f; lon=0;
                 dolly=250.f*tick;
-            } else if (ci==2) { // zoom_high: high-altitude sunset zoom out (35 -> 83 km)
+            } else if (ci==2) { // zoom_high: high-altitude sunset zoom out (35 -> 56 km)
                 alt=35000; pitch=-.47f; cover=.72f; sunY=.08f; scale=2.f; lon=0;
                 dolly=2000.f*tick;
             } else if (ci==3) { // fov_zoom: pure FOV zoom in & out (1.0 -> 0.45 -> 1.0) at fixed eye
                 alt=5200; pitch=-.22f; cover=.62f; sunY=.45f;
                 float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
                 fovScale=1.f - .55f*u;
-            } else if (ci==4) { // fov_high: high-altitude FOV zoom (1.0 -> 0.40 -> 1.0) across LOD band
+            } else if (ci==4) { // fov_high: high-altitude FOV zoom (1.0 -> 0.40 -> 1.0)
                 alt=55000; pitch=-.45f; cover=.68f; sunY=.12f; scale=2.f; lon=0;
                 float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
                 fovScale=1.f - .60f*u;
@@ -373,6 +374,13 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             } else if (ci==7) { // warp_fast: rapid weather phase evolution at fixed camera
                 alt=4800; pitch=-.18f; cover=.65f; sunY=.42f;
                 phase=.008f*tick;
+            } else if (ci==8) { // zoom_ceil: dolly crossing ceiling() 12.5 km (8.5 -> 20 km) & descent->overhead
+                alt=8500; pitch=-.36f; cover=.65f; sunY=.25f; lon=0;
+                dolly=1400.f*tick;
+            } else if (ci==9) { // zoom_far: oblique high-alt FOV zoom crossing lod & farBlend
+                alt=65000; pitch=-.24f; cover=.70f; sunY=.18f; scale=1.65f; lon=0;
+                float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
+                fovScale=1.f - .60f*u;
             }
             float c=cosf(pitch), s=sinf(pitch), cy=cosf(yaw), sy=sinf(yaw);
             Params p={{camX,6371000+alt,camZ,6371000},
@@ -418,19 +426,43 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
         char name[96];
         snprintf(name,sizeof name,".build/cons_%s.rgba",cases[ci]);
         FILE* out=fopen(name,"wb");
-        snprintf(name,sizeof name,".build/cons_%s_ref.rgba",cases[ci]);
-        FILE* ref=fopen(name,"wb");
-        if (!out || !ref) return false;
+        if (!out) return false;
         for (int k=0;k<warm+moving;k++) {
             int tick=k<warm ? 0 : k-warm;
             if (!frame(pose(tick,false),base+k,k<warm ? nullptr : out,k>=warm)) return false;
         }
-        // Cold 160-step native ground truth at each reference tick (unique non-consecutive IDs).
-        for (int ri=0;ri<5;ri++) {
-            int id=base+2000+ri*10;
-            if (!frame(pose(refs[ri],true),id,ref,false)) return false;
+        fclose(out);
+        if (fast32) {
+            // Fast 32-step settled reference at tick=12 (plus cold frame at tick=12) to isolate temporal lag.
+            snprintf(name,sizeof name,".build/cons_%s_set32.rgba",cases[ci]);
+            FILE* s32=fopen(name,"wb");
+            if (!s32) return false;
+            Params p12=pose(12,false);
+            for (int k=0;k<16;k++) {
+                if (!frame(p12,base+4000+k,(k==0 || k==15) ? s32 : nullptr,false)) return false;
+            }
+            // For zoom_near, also render a matched-size Hitchcock dolly pair (t=0 wide vs t=16 narrowed)
+            // aimed at the foreground cloud (~900 m at t=0 -> ~2100 m at t=16, ratio 900/2100 = 0.4286).
+            if (ci==0) {
+                Params pDolly=pose(16,false);
+                float f=900.f/2100.f;
+                for (int a=0;a<3;a++) { pDolly.right[a]*=f; pDolly.up[a]*=f; }
+                for (int k=0;k<16;k++) {
+                    if (!frame(pDolly,base+5000+k,k==15 ? s32 : nullptr,false)) return false;
+                }
+            }
+            fclose(s32);
+        } else {
+            snprintf(name,sizeof name,".build/cons_%s_ref.rgba",cases[ci]);
+            FILE* ref=fopen(name,"wb");
+            if (!ref) return false;
+            // Cold 160-step native ground truth at each reference tick (unique non-consecutive IDs).
+            for (int ri=0;ri<5;ri++) {
+                int id=base+2000+ri*10;
+                if (!frame(pose(refs[ri],true),id,ref,false)) return false;
+            }
+            fclose(ref);
         }
-        fclose(out); fclose(ref);
         puts(message); fflush(stdout);
         base+=10000;
     }
@@ -490,7 +522,8 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
     if (motion==1) return runMotion(device.p,ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
     if (motion==2) return runFlight(ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
-    if (motion==3) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
+    if (motion==3) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,false);
+    if (motion==4) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,true);
     if (!sequence && !benchmark && !detail && !uhd &&
         !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
@@ -976,7 +1009,8 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--highlimb")) scene=Sequence::highLimb;
     if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
     bool sweep=!strcmp(mode,"--sweep");
-    int motion=!strcmp(mode,"--motion") ? 1 : !strcmp(mode,"--flight") ? 2 : !strcmp(mode,"--consistency") ? 3 : 0;
+    int motion=!strcmp(mode,"--motion") ? 1 : !strcmp(mode,"--flight") ? 2 :
+               !strcmp(mode,"--consistency") ? 3 : !strcmp(mode,"--consistency32") ? 4 : 0;
     bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
                 scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion);
     puts(message);

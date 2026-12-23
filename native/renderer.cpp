@@ -320,9 +320,13 @@ struct Renderer {
 
     bool continues(const Params& p) const {
         // Reject cuts, time warp, relighting and changes to cloud geometry.
+        // Scale the translation cutoff above the cloud deck so high-altitude
+        // zoom steps (small screen shift) retain 2-frame temporal anti-aliasing.
         const Params& q=previous;
         float dt=p.style[2]-q.style[2];
-        return p.camera[3]==q.camera[3] && distanceSquared(p.camera,q.camera)<1000*1000
+        float alt=sqrtf(p.camera[0]*p.camera[0]+p.camera[1]*p.camera[1]+p.camera[2]*p.camera[2])-p.camera[3];
+        float cut=1000.f + .10f*fmaxf(0.f, alt - p.layer[1]);
+        return p.camera[3]==q.camera[3] && distanceSquared(p.camera,q.camera)<cut*cut
             && distanceSquared(p.forward,q.forward)<.05f && distanceSquared(p.sun,q.sun)<.0001f
             && dt>-.002f && dt<.002f && p.style[0]==q.style[0] && p.style[1]==q.style[1]
             && !memcmp(p.effects,q.effects,sizeof p.effects)

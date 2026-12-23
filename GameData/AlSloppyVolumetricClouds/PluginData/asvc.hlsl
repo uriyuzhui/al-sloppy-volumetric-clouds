@@ -222,7 +222,7 @@ Cell emptyCell() {
 
 // Intersect a jittered 3D lattice with the sphere. The entire cell, including
 // its downwind anvil, fits within its tile, so no neighbour search is needed.
-float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
+float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     if (options.w<=layer.y || abs(p.y)>.99*length(p)) return 0;
     float storm = (options.w-layer.x)/(layer.y-layer.x);
     if (h>=storm) return 0;
@@ -273,13 +273,13 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
     float4 shape = noise3(uv);
     float4 detail = noise3(uv*3.61+.038*shape.abr);
     float folds = (detail.g-.5)*.063+(detail.r-.5)*.032;
-    if (fine) {
+    if (fine>0) {
         float4 tuft = noise3(uv*11.8+.036*detail.abr);
         // Small lobes gather on protruding, actively rising folds.
         float relief = smoothstep(.22,.72,detail.g+.21*(shape.a-.5));
-        folds += (tuft.g-.5)*lerp(.016,.035,relief)+(tuft.r-.5)*.008;
+        folds += fine*((tuft.g-.5)*lerp(.016,.035,relief)+(tuft.r-.5)*.008);
         float4 bead = noise3(uv*38+.045*tuft.abr);
-        folds += (bead.g-.5)*lerp(.003,.008,relief);
+        folds += saturate(fine*2-1)*(bead.g-.5)*lerp(.003,.008,relief);
     }
     float edge = (shape.r-.5)*.094+(shape.g-.5)*.068+folds;
     // A mature column loses its smaller protrusions as it feeds
@@ -338,9 +338,9 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
     // Fray the outflow along the wind. Thin wisps modulate opacity
     // much more than the height of the anvil top.
     float fiber = (detail.a-.5)*.45 + (shape.g-.48)*.16;
-    if (fine && z>.53) {
+    if (fine>0 && z>.53) {
         float4 strands = noise3(streak*10.3+seed.bra+up*z*2.9+ice.abr*.32);
-        fiber += smoothstep(.53,.68,z)*(strands.r-.5+.31*(strands.g-.48));
+        fiber += fine*smoothstep(.53,.68,z)*(strands.r-.5+.31*(strands.g-.48));
     }
     float feather = ice.r-.5+.38*(ice.g-.48)+.37*fiber;
     float fringe = rim-.41*(buds.a-.5)-.44*feather-.23*(shape.b-.5);
@@ -360,7 +360,7 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
         smoothstep(.10,.38,energy)*(1-smoothstep(.09,.14,d2));
 }
 
-float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, float cone) {
+float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, float cone) {
     if (h>=shellHeight()) return 0;
     float tower = convection(p,h,fine,cell,cone);
     bool hasMid = w.w>.54 && h>.65;
@@ -378,9 +378,9 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
         float thickness = .055+.14*smoothstep(.54,.81,w.w);
         float depth = abs(h-level)/thickness;
         float wet = mid.r+.34*(mid.g-.48)+1.6*(w.w-.65)-.48;
-        if (fine && depth<1) {
+        if (fine>0 && depth<1) {
             float4 ripples = noise3(q.zxy*3.2+mid.bra*.13);
-            wet += (ripples.g-.48)*.14+(ripples.r-.5)*.085;
+            wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
         tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
                     *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
@@ -482,10 +482,6 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
     float rim = (1-interior)*crownLift*smoothstep(.18,.58,w.x);
     crisp = lerp(crisp,1,.28*rim);
     float support = smoothstep(-.023,.09,mass);
-    // In a close fly-by the kilometre-scale shape spans most of the
-    // screen. Resolve its outer folds down to a few tens of metres.
-    float range = length(p-eye.xyz)/style.x;
-    float front = 1-smoothstep(550,1250,range);
     // Advect the fine scales with the larger lobes, turning each
     // octave away from the axes of the repeating cellular texture.
     float3 flowUV = q + (n.abr-.5)*.019 + (group.abr-.5)*.039;
@@ -496,8 +492,9 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
     float calm = interior*(1-.48*smoothstep(.48,.79,folds.b));
     mass += lerp(relief,(folds.r-.5)*.21,calm)*(1-.46*organized);
     // Skip high-frequency erosion when mass is already outside the range
-    // where fine detail can move bank/support off 0 or 1.
-    [branch] if (fine && (front>0 ? mass<.35 : (mass>-.03 && mass<.29))) {
+    // where fine detail can move bank/support off 0 or 1. Fade bead before
+    // edge so subpixel 35 m tufts cannot sparkle near the distant horizon.
+    [branch] if (fine>0 && mass>-.03 && mass<.29) {
         float3 detailUV = flowUV*9.63 + (folds.abr-.5)*.127;
         float4 edge = noise3(mul(float3x3(.8,-.6,0,.48,.64,-.6,.36,.48,.8),detailUV));
         float erosion = (edge.g-.485)*lerp(.13,.16,crisp) + (edge.r-.5)*.05;
@@ -506,28 +503,21 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
         erosion = lerp(erosion,(edge.a-.5)*.057,calm);
         float3 beadUV = detailUV.zxy*3.53 + (edge.bra-.5)*.115;
         float4 bead = noise3(beadUV);
-        mass += front*((bead.g-.54)*.045+(edge.g-.51)*.034)*(1-.45*calm);
-        [branch] if (range<320) {
-            float4 tuft = noise3(beadUV.yzx*2.62+(bead.bra-.5)*.09);
-            mass += (tuft.g-.52)*.035*(1-smoothstep(70,320,range));
-        }
-        erosion += (bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
-        mass += (min(0,erosion)+max(0,erosion)*smoothstep(-.03,.06,mass))*
+        erosion += saturate(fine*2-1)*(bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
+        mass += fine*(min(0,erosion)+max(0,erosion)*smoothstep(-.03,.06,mass))*
                 (1-.37*organized)*(1-.41*calm);
     }
-    // Narrow the density ramp on rising crowns, keeping soft layer bases.
+    // Narrow the density ramp on rising crowns and drier broken banks while
+    // keeping humid overcast decks soft, completely independent of camera distance.
+    float dryAir = 1-smoothstep(.76,.92,w.x);
     float edgeSharpness = max(crisp,.68*rim);
-    float bank = smoothstep(lerp(.018,.063,edgeSharpness),lerp(.145,.082,edgeSharpness),mass);
-    // Let the detailed surface carry opacity at close range. The broad
-    // support mask alone suppresses the protruding parts of each lobe.
-    bank = lerp(bank,smoothstep(lerp(.050,.063,edgeSharpness),lerp(.064,.08,edgeSharpness),mass),front);
-    support = lerp(support,smoothstep(.005,.060,mass),.75*front);
-    bank *= 1+front*(2.35-1.55*crisp);
+    float bank = smoothstep(lerp(lerp(.018,.038,dryAir),.063,edgeSharpness),
+                            lerp(lerp(.145,.112,dryAir),.082,edgeSharpness),mass);
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
-    return max(tower,bank*(.035+.965*support)*(1+5.3*crisp*crisp)*taper*saturate(w.x*3));
+    return max(tower,bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3));
 }
 
-float density(float3 p, float h, float4 w, bool fine, inout Cell cell) {
+float density(float3 p, float h, float4 w, float fine, inout Cell cell) {
     return sampleDensity(p,h,w,fine,cell,0);
 }
 
@@ -1320,6 +1310,27 @@ float flightHeight(float3 q, float travel, float slope, float height) {
     return lerp((local-layer.x)/(layer.y-layer.x),altitude(q),smoothstep(600,1800,travel));
 }
 
+// Exact near-chord intersection with planet-centred altitude shell eye.w + h.
+// Uses (rad - rMid)*(rad + rMid) to avoid float32 R^2 cancellation at Earth radius.
+float shellCrossing(float along, float rMid, float h, float start, float end) {
+    float rad = eye.w + h;
+    float disc = (rad - rMid) * (rad + rMid);
+    float t = disc > 0 ? along - sqrt(disc) : start;
+    return clamp(t, start, end);
+}
+
+// Fixed world-altitude ladder for descending planet-hitting rays: concentrates
+// 75% of outer steps inside the active cloud deck [layer.x, layer.y] while
+// staying 100% invariant to camera altitude, ceiling crossings and FOV.
+float shellAltitude(float u) {
+    float hCeil = ceiling();
+    float hTop = min(hCeil, layer.y + .22*(layer.y - layer.x));
+    float hBot = max(0, layer.x - .06*(layer.y - layer.x));
+    if (u <= .125) return lerp(hCeil, hTop, u * 8);
+    if (u <= .875) return lerp(hTop, hBot, (u - .125) / .75);
+    return lerp(hBot, 0, (u - .875) * 8);
+}
+
 Result Volume(Raster r) {
     Result o;
     if (style.w==5) {
@@ -1354,13 +1365,11 @@ Result Volume(Raster r) {
     else start = max(start,inner.y);
     if (end <= start) return o;
 
-    // Base distant LOD on the display pixel (matching Orbit()), so changing
-    // divisor does not prematurely shrink step budget or swap to distantDeck.
-    float footprint = start*2*length(dy.xyz)/target.y;
-    // Fade out unresolved ray detail before switching entirely to
-    // the filtered deck. Keep near and grazing flight views unchanged.
-    float lod = smoothstep(95,650,footprint/style.x);
-    float farBlend = smoothstep(180,1050,footprint/style.x);
+    // Keep volumetric LOD and far-deck handoff strictly independent of camera
+    // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
+    // cloud models mid-zoom.
+    float refFootprint = start * .00075;
+    float farBlend = smoothstep(320000,1200000,start/style.x);
     float4 distant = 0;
     if (farBlend>0) {
         // A tangent ray can traverse both sides of the shell. Keep
@@ -1372,7 +1381,7 @@ Result Volume(Raster r) {
         float t = min(bank.x,closest);
         float tangent = length(p+d*closest)-eye.w;
         float visible = 1-smoothstep(mid,layer.y,tangent);
-        distant = distantDeck(p+d*clamp(t,start,end),d,footprint)*visible;
+        distant = distantDeck(p+d*clamp(t,start,end),d,refFootprint)*visible;
         if (farBlend>=1) {
             distant += air*(1-distant.a);
             o.light = ice + distant*(1-ice.a);
@@ -1400,16 +1409,28 @@ Result Volume(Raster r) {
     // bracket the layer. Randomly moving the interval grid also moves
     // its weather anchors by kilometres during a zoom without history.
     float overhead = smoothstep(ceiling(),2*ceiling(),height);
-    // Keep low-deck step concentration continuous above ceiling() on
-    // planet-hitting rays until distantDeck takes over (zero extra samples).
-    float deckBias = descent + overhead * (1-smoothstep(-.115,-.042,slope)) * step(0,inner.x) * (1-smoothstep(.35,.75,lod));
+    // Continuous planet-surface incidence cosine: 0 at sea tangent on any
+    // body radius, invariant to camera distance along the ray and to FOV.
+    float groundCos = inner.x > 0 ? saturate(-dot(normalize(p + d * inner.x), d)) : 0;
+    float shellWeight = smoothstep(layer.y - .15*(layer.y - layer.x), layer.y + .08*(layer.y - layer.x), height)
+                      * smoothstep(.04, .16, groundCos) * (1 - farBlend);
+    float alongRay = -dot(p, d);
+    float rMid = length(p + d * alongRay);
+    // Keep weather anchors locked on shellWeight>0, while retaining gentle
+    // blue-noise sub-step/shell dithering so sloping cloud domes never show
+    // iso-altitude contour rings (even at 96-160 steps), without speckling
+    // low-budget cold frames that have no temporal history.
+    float rawJitter = frac(bn.x + temporal.y*.75487767);
+    float rawPhase = frac(bn.y + temporal.y*.56984029);
+    float dither = max(saturate(temporal.x/3), smoothstep(64,128,style.y));
+    float shellShift = (rawJitter - .5) * lerp(.05,.80,dither);
+    float deckBias = descent + overhead * (1-smoothstep(-.115,-.042,slope)) * step(0,inner.x) * (1-farBlend);
     jitter = lerp(jitter,.5,descent*.91);
-    phase = lerp(phase,.5,descent*.58);
+    phase = lerp(rawPhase,.5,max(descent*.58, max(lerp(.82,.35,dither)*shellWeight, .86*overhead*(1-shellWeight))));
     jitter = lerp(jitter,.5,.965*overhead);
-    phase = lerp(phase,.5,.86*overhead);
     float span = end-start;
-    float budget = lerp(style.y,max(12,style.y*.38),max(lod,orbit.x));
-    float stepCount = min(budget,max(1,span/(style.x*lerp(42,156,lod))));
+    float budget = lerp(style.y,max(12,style.y*.38),orbit.x);
+    float stepCount = min(budget,max(1,span/(style.x*42)));
     // For long paths starting in cloud, shorten the first steps even
     // further. Otherwise the near wall is lit in visible horizontal slices.
     float inside = smoothstep(layer.x-200,layer.x,height)*(1-smoothstep(layer.y,ceiling()+200,height));
@@ -1430,7 +1451,7 @@ Result Volume(Raster r) {
     // A neighbouring sky ray can be hundreds of km longer than a sea ray.
     // Blend into cubic spacing over the first 120 scaled km, then
     // stretch only the last intervals to cover the rest of the shell.
-    float grid = smoothstep(16000,48000,span/style.x)*(1-smoothstep(15000,32000,height/style.x));
+    float grid = smoothstep(10000,56000,span/style.x)*(1-smoothstep(15000,32000,height/style.x));
     // Above the deck, the lower cloud layer is at the far end of a
     // descending ray. Avoid spending its budget on empty air near the eye.
     grid *= 1-descent;
@@ -1461,27 +1482,36 @@ Result Volume(Raster r) {
     float ta = start, tb = start;
     Cell cell = emptyCell();
     float visibility = 0, firstHit = -1, rangeSum = 0, range2Sum = 0;
-    float lastLit = -1e6;
     float3 radiance = 0;
+    float prevT = start;
+    bool prevEmpty = true;
     [loop] for(int i=0;i<(int)style.y && t<end;i++) {
         float u = rayFraction(i+1,stepCount,shift,bias,close,warp,anchor,nearRate);
         u += .46*deckBias*u*(1-u);
-        float next = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
+        float baseNext = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
+        float suBase = saturate((i+1)/budget);
+        float su = i+1>=budget ? 1 : saturate((i+1+shellShift)/budget);
+        float next = shellWeight>0 ? lerp(baseNext, shellCrossing(alongRay,rMid,shellAltitude(su),start,end), shellWeight) : baseNext;
         float stride = max(next-t,0);
         if ((i&3)==0) {
             float boundary = rayFraction(i+4,stepCount,shift,bias,close,warp,anchor,nearRate);
             boundary += .46*deckBias*boundary*(1-boundary);
-            ta = tb;
-            wa = wb;
-            tb = start + nearBoundary(i+4,extent*boundary + tail*pow(boundary,8),stable);
-            wb = weather(p+d*tb);
+            float baseB = min(end, start + nearBoundary(i+4,extent*boundary + tail*pow(boundary,8),stable));
+            float nextB = shellWeight>0 ? lerp(baseB, shellCrossing(alongRay,rMid,shellAltitude(saturate((i+4)/budget)),start,end), shellWeight) : baseB;
+            if (nextB > tb) {
+                ta = tb;
+                wa = wb;
+                tb = nextB;
+                wb = weather(p+d*tb);
+            }
         }
+        if (stride<=0) continue;
         // Integrate transmittance front to back. Keep the representative
         // lighting point on the first cloud even if a second bank is denser.
         float invSpan = rcp(max(.01,tb-ta));
         // Subdivide nearby long intervals before testing for a hit.
-        // Cap work near walls independently of output resolution.
-        int samples = stride>150*style.x && jitter>smoothstep(.58,.86,lod) ? 2 : 1;
+        // Cap work near walls independently of output resolution or FOV.
+        int samples = stride>150*style.x ? 2 : 1;
         if (t<16000*style.x && inside>.1)
             samples = min(4,1+(int)(stride/(72*style.x)));
         // Only subdivide long intervals. The probes share a single
@@ -1489,51 +1519,68 @@ Result Volume(Raster r) {
         samples = max(samples,min(5,(int)ceil(grid*stride/(style.x*1050))));
         if (inside>0 && t<850*style.x)
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
-        // At low budgets a single probe can stand in for a kilometre
-        // of cloud. Split those intervals before deciding they are empty.
-        samples = max(samples,min(5,(int)ceil(descent*stride/(155*style.x))));
+        // Keep dense sub-sampling continuous across descent and overhead inside
+        // the active cloud deck [hBot, hTop], without wasting sub-steps in empty upper air.
+        float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
+        samples = max(samples,min(4,(int)ceil(subWeight*stride/(195*style.x))));
         float ds = stride/samples;
         float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
         bool needFine = transmission>.15;
         [loop] for (int j=0;j<samples;j++) {
             float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
-            offset = lerp(offset,.5,grid*.84);
+            offset = lerp(offset,.5,lerp(grid,smoothstep(.55,.95,grid),inside)*.84);
             float sampleT = t+(j+offset)*ds;
+            float cellEnd = t+(j+1)*ds;
             float3 q = p+d*sampleT;
             float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
-            float rho = density(q,flightHeight(q,sampleT,slope,height),w,needFine && sampleT<70000,cell);
-            // Refine visible, optically thick intervals before extinction saturates.
-            // During high zoom the visible cloud top can lie beyond
-            // the local refinement radius. Resolve that first hit too,
-            // until the distant coverage model takes over.
-            if (transmission>.25 && ds>105*style.x && rho*ds*layer.w>.105 &&
-                (sampleT<38000*style.x || (overhead>.5 && lod<.65))) {
-                int count = ds<250*style.x ? 2 : 3;
-                float sub = ds/count;
-                [loop] for (int k=0;k<count;k++) {
-                    float pos = t+j*ds+(k+.25+.5*phase)*sub;
-                    float3 x = p+d*pos;
-                    float local = density(x,flightHeight(x,pos,slope,height),w,sampleT<70000 || overhead<.5,cell);
+            float fineW = needFine ? 1-smoothstep(26000,56000,sampleT/style.x) : 0;
+            float rho = density(q,flightHeight(q,sampleT,slope,height),w,fineW,cell);
+            if (rho<=0) {
+                prevT = sampleT;
+                prevEmpty = true;
+            } else {
+                bool refineZone = sampleT<38000*style.x || shellWeight>.5 || overhead>.5;
+                bool backBracket = prevEmpty && transmission>.25 && ds>90*style.x && refineZone;
+                bool midRefine = !backBracket && transmission>.25 && ds>105*style.x &&
+                                 rho*ds*layer.w>.105 && refineZone;
+                [branch] if (backBracket || midRefine) {
+                    // Single lexical refinement loop keeps FXC register pressure low:
+                    // on cloud entry, bracket [prevT, cellEnd] so sunlit crowns between
+                    // the last empty probe and sampleT are never skipped.
+                    float segStart = backBracket ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
+                    float segSpan = backBracket ? max(ds, cellEnd - segStart) : ds;
+                    int count = backBracket ? (segSpan<260*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
+                    float sub = segSpan/count;
+                    float jitterK = .25+.5*offset;
+                    [loop] for (int k=0;k<count;k++) {
+                        float pos = segStart + (k+jitterK)*sub;
+                        float3 x = p+d*pos;
+                        float4 wk = backBracket ? lerp(wa,wb,saturate((pos-ta)*invSpan)) : w;
+                        float fineK = needFine ? 1-smoothstep(26000,56000,pos/style.x) : 0;
+                        float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
+                        if (local>0) {
+                            float remain = 1-opacity;
+                            float weight = remain*(1-exp(-local*sub*layer.w));
+                            float lw = weight*remain;
+                            travel += pos*weight;
+                            litTravel += pos*lw;
+                            litWeight += lw;
+                            opacity += weight;
+                            if (opacity>.96) break;
+                        }
+                    }
+                    prevT = backBracket ? cellEnd : sampleT;
+                } else {
                     float remain = 1-opacity;
-                    float weight = remain*(1-exp(-local*sub*layer.w));
-                    // Weight the lighting evaluation point by front-surface
-                    // transmittance so coarse strides do not drag sunlit crowns
-                    // deep into shadow or sweep contour rings during zoom.
+                    float weight = remain*(1-exp(-rho*ds*layer.w));
                     float lw = weight*remain;
-                    travel += pos*weight;
-                    litTravel += pos*lw;
+                    travel += sampleT*weight;
+                    litTravel += sampleT*lw;
                     litWeight += lw;
                     opacity += weight;
-                    if (opacity>.96) break;
+                    prevT = sampleT;
                 }
-            } else if (rho>0) {
-                float remain = 1-opacity;
-                float weight = remain*(1-exp(-rho*ds*layer.w));
-                float lw = weight*remain;
-                travel += sampleT*weight;
-                litTravel += sampleT*lw;
-                litWeight += lw;
-                opacity += weight;
+                prevEmpty = false;
             }
             if (opacity>.96) break;
         }
@@ -1545,14 +1592,7 @@ Result Volume(Raster r) {
             float h = altitude(q);
             float4 w = lerp(wa,wb,saturate((litHit-ta)*invSpan));
             float airPath = lerp(litHit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
-            // Share a light ray across adjacent samples inside the same
-            // lobe. Keep the first visible surface and separated banks fresh.
-            // In the deck the first lit sample can be much brighter than
-            // the adjacent interior. Reusing it biases the entire ray.
-            if (orbit.z<2 || inside>0 || litHit-lastLit>style.x*lerp(75,235,1-transmission)) {
-                radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,overhead));
-                lastLit = litHit;
-            }
+            radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,max(overhead,shellWeight*.85)));
             float hitWeight = transmission*opacity;
             light += radiance*hitWeight;
             if (firstHit < 0) firstHit = hit;
@@ -1827,7 +1867,8 @@ Result Accumulate(Raster r) {
     // Under translation, viewing geometry and lighting evolve along the ray
     // even on opaque clouds. Shorten the history window so fresh rays converge
     // quickly without forcing non-fresh pixels onto blurry spatial fallbacks.
-    float drift = parallax*(1+3*spread);
+    float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
+    float drift = parallax*(1+3*spread) + fovDelta*28;
     float translate = smoothstep(.35,2.2,drift);
     float maxAge = lerp(temporal.x,.85,translate);
     // A spatial fallback (old.w == 0) must not poison translated clouds; under
