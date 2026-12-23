@@ -583,16 +583,52 @@ float2 sunUV(float3 p) {
     return .5+float2(dot(p-origin,x),dot(p-origin,y))/mapWidth();
 }
 
+// Cancellation-free upward exit distance to planet-centred sphere eye.w + h.
+float sunShellExit(float along, float rMid, float h) {
+    float rad = eye.w + h;
+    float disc = (rad - rMid) * (rad + rMid);
+    return disc > 0 ? along + sqrt(disc) : -1e10;
+}
+
+// Monotonic exponential air-mass column along a monotonic-altitude ray segment:
+// exact dist below layer.y, saturating smoothly above with scale height 1800 m.
+float airSegment(float hA, float hB, float dist) {
+    if (dist <= 0) return 0;
+    float hRef = layer.y;
+    float hLo = min(hA, hB), hHi = max(hA, hB);
+    float dh = max(1e-3, hHi - hLo);
+    float fLow = hHi <= hRef ? 1 : hLo >= hRef ? 0 : (hRef - hLo) / dh;
+    float z0 = max(0, hLo - hRef), dz = max(0, hHi - max(hLo, hRef));
+    float u = dz * (1.0 / 1800.0);
+    float phi = u < .02 ? 1 - u * (.5 - u / 6.0) : (1 - exp(-u)) / u;
+    return dist * (fLow + (1 - fLow) * exp(-z0 * (1.0 / 1800.0)) * phi);
+}
+
+// Split grazing chords at closest approach to the planet so limb rays
+// integrate the dense lower atmosphere near the tangent instead of under-hazing.
+float airColumn(float hA, float hB, float dist, float alongRay, float rMid) {
+    if (alongRay > 0 && alongRay < dist) {
+        float hMid = max(0.0, rMid - eye.w);
+        return airSegment(hA, hMid, alongRay) + airSegment(hMid, hB, dist - alongRay);
+    }
+    return airSegment(hA, hB, dist);
+}
+
 // Store direct sunlight at cloud base and three heights above it.
-// Integrate the sunward shell only, even when the eye is above the deck.
+// Integrate the sunward shell only, using the same cloud-layer bounds and
+// optical-depth compression as shadowAt() so shafts match ground footprints.
 float4 Transmission(Raster r) : SV_Target {
     float3 x,y,origin;
     sunBasis(x,y,origin);
     float3 p = origin + mapWidth()*(x*(r.uv.x-.5)+y*(r.uv.y-.5));
-    float start = crossings(p,sun.xyz,eye.w).y;
-    if (start < -1e9) return 1;
-    float end = crossings(p,sun.xyz,eye.w+ceiling()).y;
-    float ds = min((end-start)/24,2400*style.x);
+    float along = -dot(p,sun.xyz);
+    float rMid = length(p+sun.xyz*along);
+    if (sunShellExit(along,rMid,0) < -1e9) return 1;
+    float hBot = max(0.0, layer.x - .20*(layer.y-layer.x));
+    float start = sunShellExit(along,rMid,hBot);
+    float end = sunShellExit(along,rMid,ceiling());
+    if (end <= start) return 1;
+    float ds = (end-start)/24;
     float4 tau=0;
     Cell cell=emptyCell();
     float4 w=0;
@@ -627,30 +663,54 @@ float irradiance(float3 p) {
     return lerp(sky,.5,smoothstep(.36,.47,max(edge.x,edge.y)));
 }
 
+// World-space-exact ground shadow integrator: spans [hBot, ceiling()] with
+// path-length-adaptive steps (camera-, altitude- and FOV-invariant) and
+// solar-penumbra cone softening at low sun so shadows never band, streak or pop.
 float shadowAt(float3 p) {
     float elev = dot(normalize(p),sun.xyz);
     if (elev<=0 || altitude(p)>shellHeight()) return 0;
-    // Reuse the same blockers under a shaft and at its footprint.
-    float blend=0, cached=0;
-    if (temporal.z>0 && altitude(p)<0) {
-        float2 uv = sunUV(p);
-        blend = localWeight()*mapWeight(uv)*smoothstep(.01,.1,elev);
-        cached = sun.w*smoothstep(0,.22,elev)*(1-sunMap.SampleLevel(wrapLinear,uv,0).x);
-        if (blend>=1) return cached;
-    }
-    float2 span = crossings(p,sun.xyz,eye.w+ceiling());
-    float start = max(0,crossings(p,sun.xyz,eye.w).y);
-    float ds = min((span.y-start)/12,1400*style.x);
-    float4 w = 0;
+    float along = -dot(p,sun.xyz);
+    float rMid = length(p+sun.xyz*along);
+    float span = layer.y-layer.x;
+    float hBot = max(0.0, layer.x - .20*span);
+    float hTop = min(ceiling(), layer.y + .22*span);
+    float tBot = max(0.0, sunShellExit(along,rMid,hBot));
+    float tTop = max(tBot, sunShellExit(along,rMid,hTop));
+    float tCeil = max(tTop, sunShellExit(along,rMid,ceiling()));
+    if (tCeil <= tBot) return 0;
+    int lowN = style.y>=128 ? 48 : clamp((int)ceil((tTop-tBot)/(560*style.x)), 10, 22);
+    int hiN = (tCeil>tTop+100 && options.w>layer.y) ? (style.y>=128 ? 12 : 4) : 0;
+    int totalN = lowN + hiN;
+    float dsLow = (tTop-tBot)/lowN;
+    float dsHi = hiN>0 ? (tCeil-tTop)/hiN : 0;
+    float aaCone = style.y>=128 ? 0 : smoothstep(450,2200,dsLow/style.x)*.045;
     Cell cell = emptyCell();
-    float tau=0;
-    [loop] for(int i=0;i<12;i++) {
-        float3 q = p + sun.xyz*(start+(i+.5)*ds);
-        if ((i%4)==0) w = weather(q);
-        float rho = density(q,altitude(q),w,false,cell);
-        tau += rho/(1+.56*ds*layer.w*rho);
+    float4 wa = weather(p+sun.xyz*tBot), wb = wa;
+    float ta = tBot, tb = tBot;
+    float tau = 0;
+    [loop] for (int i=0;i<totalN;i++) {
+        bool inLow = i < lowN;
+        float ds = inLow ? dsLow : dsHi;
+        float dist = inLow ? (tBot + (i+.5)*dsLow) : (tTop + (i-lowN+.5)*dsHi);
+        if ((i&3)==0) {
+            int nextI = min(i+4, totalN);
+            float nextT = nextI<=lowN ? (tBot + nextI*dsLow) : (tTop + (nextI-lowN)*dsHi);
+            if (nextT > tb) {
+                ta = tb; wa = wb;
+                tb = nextT; wb = weather(p+sun.xyz*tb);
+            }
+        }
+        float3 q = p + sun.xyz*dist;
+        float4 w = lerp(wa,wb,saturate((dist-ta)/max(1.0,tb-ta)));
+        // Physical solar-disk penumbra grows with distance along the sun ray,
+        // plus step-spacing softening at low sun to prevent discrete shadow bands.
+        float cone = clamp(.022 + dist*(.0000032/style.x) + (inLow ? aaCone : 0), .022, .11);
+        float rho = sampleDensity(q,altitude(q),w,0,cell,cone);
+        float opt = rho*ds*layer.w;
+        tau += opt/(1+.24*opt);
+        if (tau > 4.2) break;
     }
-    return lerp(sun.w*smoothstep(0,.22,elev)*(1-exp(-tau*ds*layer.w*.68)),cached,blend);
+    return sun.w*smoothstep(0,.22,elev)*(1-exp(-tau));
 }
 
 // Bake one radial-altitude slice of the local tangent-space lighting volume.
@@ -673,7 +733,7 @@ float4 LightSlice(Raster r) : SV_Target {
     hv = (hv ^ (hv >> 16)) * 2246822519u;
     hv = (hv ^ (hv >> 13)) * 3266489917u;
     float phase = (hv >> 8) / 16777216.0;
-    float2 path = optical(p, w, cell, smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x), phase, .3);
+    float2 path = optical(p, w, cell, orbit.x, phase, .3);
     float cover = 0;
     float openUnder = 1;
     [branch] if (path.x > .10) {
@@ -691,24 +751,27 @@ float4 LightSlice(Raster r) : SV_Target {
             openUnder = exp(-.91 * density(below, altitude(below), w, false, cell));
         }
     }
-    return float4(path.x, path.y, cover, openUnder);
+    // Store sun-path and remote-occluder transmittances so trilinear filtering
+    // across 250 m cloud boundaries preserves sunlit edges without washing out
+    // shadowed wall crevices. path.y enters radiance linearly via exp(-path.y).
+    return float4(exp(-.65*path.x), exp(-path.y), cover, openUnder);
 }
 
-float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell, float sunPhase) {
+float3 lighting(float3 p, float h, float4 w, float mu, float distance, float geomDist, Cell cell, float sunPhase) {
     float elev = dot(normalize(p),sun.xyz);
     float day = smoothstep(-.105,.10,elev);
     float warm = 1-smoothstep(.045,.30,elev);
     float3 sunlight = lerp(float3(1.14,.99,.81),float3(1.83,1.01,.124),warm);
     float3 ambient = lerp(float3(.085,.197,.37),float3(.20,.465,.83),smoothstep(-.1,1.20,h));
     float fade = 0;
-    float4 cached = float4(0,0,0,1);
+    float4 cached = float4(1,1,0,1);
     if (lightInfo.w > 0 && lightEast.w > 0) {
         float3 rel = p - lightUp.xyz * eye.w;
         float2 uv = float2(dot(rel, lightEast.xyz), dot(rel, lightNorth.xyz)) / lightEast.w + .5;
         float edge = max(abs(uv.x - .5), abs(uv.y - .5));
         // Close hits keep the procedural march: a 250 m horizontal voxel is too
         // coarse to carry the local shadow gradient across a nearby bank.
-        fade = (1 - smoothstep(.40,.49,edge)) * smoothstep(2500,5000,distance)
+        fade = (1 - smoothstep(.40,.49,edge)) * smoothstep(2500,5000,geomDist)
              * step(0, dot(p, lightUp.xyz));
         if (fade > 0) {
             float alt = length(p) - eye.w;
@@ -716,11 +779,12 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
             cached = lightVolume.SampleLevel(wrapLinear, float3(uv, wz), 0);
         }
     }
-    float2 path = cached.rg;
+    float2 path = -log(max(cached.rg, 1e-4)) * float2(1.0/.65, 1);
     [branch] if (fade < 1) {
-        float2 direct = optical(p,w,cell,smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x),
-                                sunPhase,.3*smoothstep(1500,5500,distance/style.x));
-        path = lerp(direct, cached.rg, fade);
+        float2 direct = optical(p,w,cell,orbit.x,
+                                sunPhase,.3*smoothstep(1500,5500,geomDist/style.x));
+        float2 blendT = lerp(exp(-direct * float2(.65, 1)), cached.rg, fade);
+        path = -log(max(blendT, 1e-4)) * float2(1.0/.65, 1);
     }
     float tau = path.x;
     float cast = 1-exp(-path.y);
@@ -1350,11 +1414,7 @@ Result Volume(Raster r) {
     float surface = surfaceDistance(p,d,z);
     float height = length(p)-eye.w;
     float above = smoothstep(layer.y,layer.y+24000,height);
-    float shadow=0;
-    if (surface < 1e8 && sun.w>0) {
-        shadow = shadowAt(p+d*surface) * lerp(exp(-surface/46000),.82,above);
-    }
-    o.guide = float4(z,shadow,0,0);
+    o.guide = float4(z,0,0,0);
     float4 ice = cirrus(p,d,surface,above);
     float2 outer = crossings(p,d,eye.w+ceiling());
     float2 inner = crossings(p,d,eye.w);
@@ -1363,32 +1423,32 @@ Result Volume(Raster r) {
     float start = max(0,outer.x), end = min(surface,outer.y);
     if (inner.x>0) end = min(end,inner.x);
     else start = max(start,inner.y);
-    if (end <= start) return o;
-
-    // Keep volumetric LOD and far-deck handoff strictly independent of camera
-    // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
-    // cloud models mid-zoom.
-    float refFootprint = start * .00075;
-    float farBlend = smoothstep(320000,1200000,start/style.x);
-    float4 distant = 0;
-    if (farBlend>0) {
-        // A tangent ray can traverse both sides of the shell. Keep
-        // the projected bank on the near chord even when the ray just
-        // clears sea level. Limit unresolved coverage to the deck.
-        float mid = layer.x+.36*(layer.y-layer.x);
-        float2 bank = crossings(p,d,eye.w+mid);
-        float closest = -dot(p,d);
-        float t = min(bank.x,closest);
-        float tangent = length(p+d*closest)-eye.w;
-        float visible = 1-smoothstep(mid,layer.y,tangent);
-        distant = distantDeck(p+d*clamp(t,start,end),d,refFootprint)*visible;
-        if (farBlend>=1) {
+    float alongRay = -dot(p, d);
+    float rMid = length(p + d * alongRay);
+    float farBlend = 0;
+    [branch] if (end > start) {
+        // Keep volumetric LOD and far-deck handoff strictly independent of camera
+        // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
+        // cloud models mid-zoom.
+        float refFootprint = start * .00075;
+        farBlend = smoothstep(320000,1200000,start/style.x);
+        float4 distant = 0;
+        if (farBlend>0) {
+            // A tangent ray can traverse both sides of the shell. Keep
+            // the projected bank on the near chord even when the ray just
+            // clears sea level. Limit unresolved coverage to the deck.
+            float mid = layer.x+.36*(layer.y-layer.x);
+            float2 bank = crossings(p,d,eye.w+mid);
+            float closest = -dot(p,d);
+            float t = min(bank.x,closest);
+            float tangent = length(p+d*closest)-eye.w;
+            float visible = 1-smoothstep(mid,layer.y,tangent);
+            distant = distantDeck(p+d*clamp(t,start,end),d,refFootprint)*visible;
+        }
+        [branch] if (farBlend>=1) {
             distant += air*(1-distant.a);
             o.light = ice + distant*(1-ice.a);
-            o.guide.y *= .28;
-            return o;
-        }
-    }
+        } else {
     float2 position = r.pos.xy + effects.zw; // Global pixel in a tiled reference render.
     uint2 pixel = uint2(int2(floor(position)));
     // 64x64 RG8 void-and-cluster blue noise tile, paired with R2 temporal rotation below.
@@ -1414,8 +1474,6 @@ Result Volume(Raster r) {
     float groundCos = inner.x > 0 ? saturate(-dot(normalize(p + d * inner.x), d)) : 0;
     float shellWeight = smoothstep(layer.y - .15*(layer.y - layer.x), layer.y + .08*(layer.y - layer.x), height)
                       * smoothstep(.04, .16, groundCos) * (1 - farBlend);
-    float alongRay = -dot(p, d);
-    float rMid = length(p + d * alongRay);
     // Keep weather anchors locked on shellWeight>0, while retaining gentle
     // blue-noise sub-step/shell dithering so sloping cloud domes never show
     // iso-altitude contour rings (even at 96-160 steps), without speckling
@@ -1467,89 +1525,89 @@ Result Volume(Raster r) {
     float tail = max(0,lerp(span,reach,grid)-extent);
     bias = lerp(bias,.993,grid);
     close = lerp(close,1,grid);
-    // Reduce displacement on the shared grid. A constant
-    // warp fraction moves adjacent probes kilometres apart at the limb.
-    warp *= lerp(1,.013,grid);
+    // Reduce displacement on the shared grid smoothly (exponential falloff avoids
+    // a sharp warp cliff just below the sea horizon as grid leaves 1.0).
+    warp *= exp2(-6.26*grid);
     float stable = inside*smoothstep(700,1700,span/style.x)*smoothstep(12,24,stepCount);
     stable *= 1-descent;
     float t = start;
     float mu = dot(d,sun.xyz);
     float transmission = 1;
     float3 light = 0;
-    // Interpolate weather in distance, including the secondary sample.
-    // Holding a value for four strides creates contours on long slanted rays.
-    float4 wa = 0, wb = weather(p+d*start);
+    // Bracket weather by world distance rather than a fixed 4-step cadence so
+    // long grazing steps never interpolate across curved fronts (invariant to style.y).
+    float4 wa = weather(p+d*start), wb = wa;
     float ta = start, tb = start;
     Cell cell = emptyCell();
     float visibility = 0, firstHit = -1, rangeSum = 0, range2Sum = 0;
     float3 radiance = 0;
     float prevT = start;
     bool prevEmpty = true;
-    [loop] for(int i=0;i<(int)style.y && t<end;i++) {
-        float u = rayFraction(i+1,stepCount,shift,bias,close,warp,anchor,nearRate);
+    float sunPhase = lerp(frac(jitter+phase),.5,max(overhead,shellWeight*.85));
+    int idx = 0, splits = 0;
+    [loop] for(int iter=0; iter<(int)style.y+2 && idx<(int)style.y && t<end; iter++) {
+        float u = rayFraction(idx+1,stepCount,shift,bias,close,warp,anchor,nearRate);
         u += .46*deckBias*u*(1-u);
-        float baseNext = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
-        float suBase = saturate((i+1)/budget);
-        float su = i+1>=budget ? 1 : saturate((i+1+shellShift)/budget);
+        float baseNext = min(end,start + nearBoundary(idx+1,extent*u + tail*pow(u,8),stable));
+        float suBase = saturate((idx+1)/budget);
+        float su = idx+1>=budget ? 1 : saturate((idx+1+shellShift)/budget);
         float next = shellWeight>0 ? lerp(baseNext, shellCrossing(alongRay,rMid,shellAltitude(su),start,end), shellWeight) : baseNext;
         float stride = max(next-t,0);
-        if ((i&3)==0) {
-            float boundary = rayFraction(i+4,stepCount,shift,bias,close,warp,anchor,nearRate);
-            boundary += .46*deckBias*boundary*(1-boundary);
-            float baseB = min(end, start + nearBoundary(i+4,extent*boundary + tail*pow(boundary,8),stable));
-            float nextB = shellWeight>0 ? lerp(baseB, shellCrossing(alongRay,rMid,shellAltitude(saturate((i+4)/budget)),start,end), shellWeight) : baseB;
-            if (nextB > tb) {
+        if (stride<=0) { idx++; continue; }
+        if (next > tb) {
+            if (t < tb) {
+                wa = lerp(wa, wb, saturate((t-ta)*rcp(max(.01,tb-ta))));
+                ta = t;
+            } else {
                 ta = tb;
                 wa = wb;
-                tb = nextB;
-                wb = weather(p+d*tb);
             }
+            tb = min(end, max(next, t + 600*style.x));
+            wb = weather(p+d*tb);
         }
-        if (stride<=0) continue;
-        // Integrate transmittance front to back. Keep the representative
-        // lighting point on the first cloud even if a second bank is denser.
+        // Integrate transmittance front to back. Keep lighting() outside the j-loop
+        // (preserving FXC register occupancy), splitting a cloud-hitting outer step
+        // while transmission is still high so the sunlit entry skin and core each get lit.
         float invSpan = rcp(max(.01,tb-ta));
-        // Subdivide nearby long intervals before testing for a hit.
-        // Cap work near walls independently of output resolution or FOV.
         int samples = stride>150*style.x ? 2 : 1;
         if (t<16000*style.x && inside>.1)
-            samples = min(4,1+(int)(stride/(72*style.x)));
-        // Only subdivide long intervals. The probes share a single
-        // lighting evaluation and the same interpolated weather.
+            samples = min(t<8000*style.x ? 5 : 4, 1+(int)(stride/(78*style.x)));
         samples = max(samples,min(5,(int)ceil(grid*stride/(style.x*1050))));
         if (inside>0 && t<850*style.x)
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
-        // Keep dense sub-sampling continuous across descent and overhead inside
-        // the active cloud deck [hBot, hTop], without wasting sub-steps in empty upper air.
         float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
         samples = max(samples,min(4,(int)ceil(subWeight*stride/(195*style.x))));
         float ds = stride/samples;
         float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
         bool needFine = transmission>.15;
+        float stepEnd = next;
+        bool split = false;
         [loop] for (int j=0;j<samples;j++) {
             float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
-            offset = lerp(offset,.5,lerp(grid,smoothstep(.55,.95,grid),inside)*.84);
+            offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
             float sampleT = t+(j+offset)*ds;
             float cellEnd = t+(j+1)*ds;
             float3 q = p+d*sampleT;
             float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
             float fineW = needFine ? 1-smoothstep(26000,56000,sampleT/style.x) : 0;
             float rho = density(q,flightHeight(q,sampleT,slope,height),w,fineW,cell);
+            bool entered = false;
             if (rho<=0) {
                 prevT = sampleT;
                 prevEmpty = true;
             } else {
                 bool refineZone = sampleT<38000*style.x || shellWeight>.5 || overhead>.5;
-                bool backBracket = prevEmpty && transmission>.25 && ds>90*style.x && refineZone;
-                bool midRefine = !backBracket && transmission>.25 && ds>105*style.x &&
+                bool backBracket = prevEmpty && transmission>.25 && ds>75*style.x && refineZone;
+                bool midRefine = !backBracket && transmission>.25 && ds>100*style.x &&
                                  rho*ds*layer.w>.105 && refineZone;
+                entered = backBracket;
                 [branch] if (backBracket || midRefine) {
                     // Single lexical refinement loop keeps FXC register pressure low:
                     // on cloud entry, bracket [prevT, cellEnd] so sunlit crowns between
                     // the last empty probe and sampleT are never skipped.
                     float segStart = backBracket ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
                     float segSpan = backBracket ? max(ds, cellEnd - segStart) : ds;
-                    int count = backBracket ? (segSpan<260*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
+                    int count = backBracket ? (segSpan<240*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
                     float sub = segSpan/count;
                     float jitterK = .25+.5*offset;
                     [loop] for (int k=0;k<count;k++) {
@@ -1561,7 +1619,7 @@ Result Volume(Raster r) {
                         if (local>0) {
                             float remain = 1-opacity;
                             float weight = remain*(1-exp(-local*sub*layer.w));
-                            float lw = weight*remain;
+                            float lw = weight*remain*remain;
                             travel += pos*weight;
                             litTravel += pos*lw;
                             litWeight += lw;
@@ -1582,29 +1640,33 @@ Result Volume(Raster r) {
                 }
                 prevEmpty = false;
             }
+            if (transmission*(1-opacity)<.012) break;
+            if (j+1<samples && splits<2 && transmission>.22 && opacity>0 &&
+                (opacity>.96 || (entered && opacity>=.08) || opacity>=.38)) {
+                stepEnd = cellEnd;
+                split = true;
+                splits++;
+                break;
+            }
             if (opacity>.96) break;
         }
-        t = next;
+        t = stepEnd;
+        if (!split) idx++;
         if (opacity>0) {
             float hit = travel/opacity;
             float litHit = litWeight>1e-7 ? litTravel/litWeight : hit;
-            float3 q = p+d*litHit;
-            float h = altitude(q);
-            float4 w = lerp(wa,wb,saturate((litHit-ta)*invSpan));
-            float airPath = lerp(litHit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
-            radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,max(overhead,shellWeight*.85)));
+            float3 ql = p+d*litHit;
+            float hl = altitude(ql);
+            float4 wl = lerp(wa,wb,saturate((litHit-ta)*invSpan));
+            float airPath = airColumn(height, length(ql)-eye.w, litHit, alongRay, rMid);
+            radiance = lighting(ql,hl,wl,mu,airPath,litHit,cell,sunPhase);
             float hitWeight = transmission*opacity;
             light += radiance*hitWeight;
             if (firstHit < 0) firstHit = hit;
-            float dh = hit - firstHit;
-            rangeSum += dh*hitWeight;
-            range2Sum += dh*dh*hitWeight;
-            // Atmospheric perspective belongs in radiance. Preserve
-            // extinction through a thick bank in front of the sky/sea
-            // seam, then merge the most distant silhouettes into haze.
-            // A distant, optically thick tower must still hide the horizon.
-            // The longer sight line changes its colour, not its extinction.
-            float high = smoothstep(.82,1.16,h);
+            float dhHit = hit - firstHit;
+            rangeSum += dhHit*hitWeight;
+            range2Sum += dhHit*dhHit*hitWeight;
+            float high = smoothstep(.82,1.16,hl);
             float remote = smoothstep(95000,220000,airPath);
             visibility += transmission*opacity*(1-.87*remote*(1-high));
             transmission *= 1-opacity;
@@ -1619,12 +1681,19 @@ Result Volume(Raster r) {
         float var = max(0, range2Sum/a - meanOffset*meanOffset);
         o.guide.w = saturate(sqrt(var)/max(meanRange, 100));
     }
-    float3 c = light/max(a,1e-5);
-    float4 low = lerp(float4(display(c)*visibility,visibility),distant,farBlend);
-    o.guide.y *= 1-.72*farBlend;
-    if (height < layer.x) low = air+low*(1-air.a);
-    else low += air*(1-low.a);
-    o.light = height > iceHeight() ? ice+low*(1-ice.a) : low+ice*(1-low.a);
+        float3 c = light/max(a,1e-5);
+        float4 low = lerp(float4(display(c)*visibility,visibility),distant,farBlend);
+        if (height < layer.x) low = air+low*(1-air.a);
+        else low += air*(1-low.a);
+        o.light = height > iceHeight() ? ice+low*(1-ice.a) : low+ice*(1-low.a);
+        }
+    }
+    // Single lexical shadowAt() call site keeps FXC bytecode and VGPR count low.
+    // Skip under opaque clouds where (1 - sum.a) hides the ground shadow anyway.
+    [branch] if (surface < 1e8 && sun.w>0 && (style.w==3 || o.light.a<.99)) {
+        float3 gPos = p+d*surface;
+        o.guide.y = shadowAt(gPos) * exp(-airColumn(height, length(gPos)-eye.w, surface, alongRay, rMid)/46000) * (1-.72*farBlend);
+    }
     return o;
 }
 
@@ -1696,10 +1765,12 @@ float previousShadow(float2 uv, float2 size, float depthZ, float fallback) {
     float2 ndc = float2(dot(v,oldDx.xyz)/dot(oldDx.xyz,oldDx.xyz),
                         dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward;
     if (any(abs(ndc)>1-1/size)) return fallback;
-    float2 old = ranges.SampleLevel(wrapLinear,ndc*float2(.5,-.5)+.5,0).xy;
+    float2 sUV = ndc*float2(.5,-.5)+.5;
+    float oldDepth = ranges.Load(int3(clamp(int2(sUV*size),0,int2(size)-1),0)).x;
+    float oldShade = ranges.SampleLevel(wrapLinear,sUV,0).y;
     // A missing depth sample still receives shadows on the planet sphere.
     float expected = depthZ>=1e8 ? depthZ : forward;
-    return abs(old.x-expected)<.08*expected ? old.y : fallback;
+    return abs(oldDepth-expected)<.08*expected ? oldShade : fallback;
 }
 
 Result Accumulate(Raster r) {
@@ -1730,6 +1801,7 @@ Result Accumulate(Raster r) {
     float2 guides=0;
     float spreadSum=0;
     float rangeWeight=0;
+    float shadeTotal=0;
     float total=0;
     // Match March's centre calculation exactly. Interpolated UVs
     // round to opposite sides of an integer texel at even divisors.
@@ -1758,15 +1830,20 @@ Result Accumulate(Raster r) {
         // on the opposite side of a depth discontinuity, even on a cut.
         float2 delta = float2(i,j)-residualPixel;
         float k = exp2(-3*dot(delta,delta));
-        // A sky/terrain discontinuity behind an opaque cloud does
-        // not invalidate the cloud. Otherwise a sub-grid miss can
-        // leave a transparent line along the horizon.
-        bool inFront = range>0 && range<.75*min(sampleGuide.x,guide.x);
-        if (!inFront && abs(sampleGuide.x-guide.x)>.08*min(sampleGuide.x,guide.x)) k=0;
-        estimate += k*c;
-        guides += k*sampleGuide.yz;
-        if (range>0) { spreadSum+=k*sampleGuide.w; rangeWeight+=k; }
-        total += k;
+        // A sky/terrain discontinuity behind a cloud or across the distant planet
+        // limb does not invalidate the cloud; rejecting empty sky above the limb
+        // would give a lower cloud neighbour 100% weight and clone it into clear sky.
+        float zLow = min(sampleGuide.x,guide.x);
+        bool sameDepth = abs(sampleGuide.x-guide.x)<=.08*zLow;
+        bool inFront = zLow>80000 || (range>0 && range<.75*zLow);
+        float ck = (sameDepth || inFront) ? k : 0;
+        estimate += ck*c;
+        float sk = (sameDepth ? k : 0)*(style.w==3 ? 1 : 1-smoothstep(.95,.995,c.a));
+        guides.x += sk*sampleGuide.y;
+        guides.y += ck*sampleGuide.z;
+        shadeTotal += sk;
+        if (range>0) { spreadSum+=ck*sampleGuide.w; rangeWeight+=ck; }
+        total += ck;
         if (range>0) nearest=min(nearest,range);
     }
     current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
@@ -1783,11 +1860,11 @@ Result Accumulate(Raster r) {
             // A miss has zero opacity but no measured distance. Counting
             // its weight in the range average puts distant wisps next to
             // the camera and triggers a false parallax rejection in wind.
-            guide.y = guides.x/total;
+            guide.y = shadeTotal>.0001 ? guides.x/shadeTotal : 0;
             guide.z = rangeWeight>.0001 ? guides.y/rangeWeight : 0;
             spread = rangeWeight>.0001 ? spreadSum/rangeWeight : 0;
         }
-        if (sun.w>0 && orbit.x==0)
+        if (sun.w>0)
             guide.y = previousShadow(r.uv,size,guide.x,guide.y);
         o.guide = guide;
     }
@@ -1840,14 +1917,14 @@ Result Accumulate(Raster r) {
     float zNear = min(old.x,guide.x);
     bool distant = zNear>30000;
     if (!sameSurface && !(sparse && distant &&
-        max(old.z,guide.z)*dot(rayAt(r.uv),look.xyz)<.95*zNear)) return o;
+        (zNear>80000 || max(old.z,guide.z)*dot(rayAt(r.uv),look.xyz)<.95*zNear))) return o;
     float mismatch = abs(old.z-length(v))/max(100,min(old.z,guide.z));
     float parallax = length(shift)*size.y/max(100,guide.z*length(dy.xyz));
     float confidence = 1-smoothstep(.12,.75,mismatch*saturate(parallax*.5));
     // A single optical centroid cannot follow both the front and back
-    // of a translucent or multi-layer bank during translation. As their
-    // projections split, prefer fresh observations. Pure rotation has no split.
-    float separation = max(parallax*saturate(1-current.a*.75), parallax*spread*1.5);
+    // of a translucent or multi-layer bank during translation. Opaque
+    // single-surface clouds have exact reprojection; only split when translucent or dispersed.
+    float separation = max(parallax*(1-smoothstep(.35,.96,current.a)), parallax*spread*1.5);
     float refresh = smoothstep(1.5,12,separation);
     confidence *= 1-.86*refresh;
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
@@ -1882,7 +1959,6 @@ Result Accumulate(Raster r) {
         // without inventing fake observation count (old.w stays 0 until hit).
         weight = confidence;
         o.guide.w = old.w*confidence;
-        if (orbit.x>0 && sameSurface) o.guide.y = lerp(guide.y,old.y,weight);
         o.guide.z = lerp(guide.z,max(0,old.z-dot(shift,rayAt(r.uv))),weight);
     }
     o.light = lerp(current,prior,weight);
@@ -1902,9 +1978,10 @@ float4 composite(float4 sum,float shade,float z,float2 uv) {
         // A long grazing path through the lower atmosphere obscures the
         // surface contrast. Fade the volume shadow only, preserving the
         // orbital pass and the opacity of the cloud in front of the sky.
-        if (shade>0 && t>150000 && orbit.x<1 && length(eye.xyz)>eye.w+ceiling()) {
+        float highAlt = smoothstep(layer.y,ceiling()+4000,length(eye.xyz)-eye.w);
+        if (shade>0 && t>150000 && orbit.x<1 && highAlt>0) {
             float cosine = saturate(-dot(normalize(eye.xyz+d*t),d));
-            shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*smoothstep(150000,480000,t));
+            shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*highAlt*smoothstep(150000,480000,t));
         }
         [branch] if (options.z>0) {
             // Continue haze above the limb along the tangent to avoid a hard cutoff.
@@ -2012,10 +2089,12 @@ float4 Resolve(Raster r) : SV_Target {
             float4 sampleCloud = cloud.Load(int3(pix,0));
             float k = exp2(-full*dot(filter,filter));
             float surfaceWeight = k/(1+min(delta,1000)*24);
-            shade += surfaceWeight*g.y;
-            shadeWeight += surfaceWeight;
-            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
-            k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
+            float sw = surfaceWeight*(style.w==3 ? 1 : 1-smoothstep(.95,.995,sampleCloud.a));
+            shade += sw*g.y;
+            shadeWeight += sw;
+            float zLow = min(z,g.x);
+            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,zLow)) : 0;
+            k = lerp(surfaceWeight,k,max(smoothstep(60000,100000,zLow),foreground*smoothstep(.65,.95,sampleCloud.a)));
             // A rim has a consistent direction across the footprint.
             // Randomly scattered highlights have variance but little
             // net slope. Only narrow the filter for coherent edges.
@@ -2050,12 +2129,14 @@ float4 Resolve(Raster r) : SV_Target {
             radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
             float k = exp2(-radius*dot(filter,filter));
             float surfaceWeight = k/(1+min(delta,1000)*24);
-            shade += surfaceWeight*g.y;
-            shadeWeight += surfaceWeight;
+            float sw = surfaceWeight*(style.w==3 ? 1 : 1-smoothstep(.95,.995,sampleCloud.a));
+            shade += sw*g.y;
+            shadeWeight += sw;
             // When dense cloud sits well in front of both surfaces, a depth
             // discontinuity behind it should only affect the ground shadow.
-            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
-            k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
+            float zLow = min(z,g.x);
+            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,zLow)) : 0;
+            k = lerp(surfaceWeight,k,max(smoothstep(60000,100000,zLow),foreground*smoothstep(.65,.95,sampleCloud.a)));
             sum += k*sampleCloud;
             weight += k;
         }

@@ -339,59 +339,75 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
                            ID3D11RenderTargetView* target, ID3D11DepthStencilView* dsv,
                            ID3D11Query* clock, bool fast32) {
     const char* cases[]={"zoom_near","zoom_mid","zoom_high","fov_zoom","fov_high",
-                         "rotate_yaw","rotate_pitch","warp_fast","zoom_ceil","zoom_far"};
-    const int ncases = fast32 ? 10 : 8;
+                         "rotate_yaw","rotate_pitch","warp_fast","zoom_ceil","zoom_far",
+                         "shadow_dolly","shadow_lowsun","shadow_pan"};
+    const int ncases = fast32 ? 13 : 11;
     const int warm=24, moving=24;
     const int refs[]={0,8,12,16,23};
     const float sky[]={.16f,.31f,.45f,1};
     puts("case frame total_ms stride");
     int base=1200000;
     for (int ci=0; ci<ncases; ci++) {
+        // Full mode (--consistency) runs the 8 original cases + 3 shadow cases (skipping zoom_ceil/zoom_far).
+        int sc = (!fast32 && ci>=8) ? ci+2 : ci;
         auto pose=[&](int tick, bool truth) {
-            float alt=3100, pitch=-.08f, yaw=0, fovScale=1.f, phase=0, sunY=.65f, cover=.65f, scale=1.65f, dolly=0;
+            float R=6371000.f, layerX=1350.f, layerY=6900.f, ext=.0017f, stormTop=12500.f;
+            float alt=3100, pitch=-.08f, yaw=0, fovScale=1.f, phase=0, sunY=.65f, sunW=.25f;
+            float cover=.65f, scale=1.65f, dolly=0, shafts=.45f;
             float camX=0, camZ=0, lon=.53f;
-            if (ci==0) { // zoom_near: pull back from 300 m to 2100 m across the 550-1250 m front band
+            if (sc==0) { // zoom_near: pull back from 300 m to 2100 m across the 550-1250 m front band
                 alt=1900; pitch=.075f; yaw=-.5f; cover=.56f; camX=462; camZ=-443; lon=0;
                 dolly=75.f*tick;
-            } else if (ci==1) { // zoom_mid: smooth flight dolly out above deck (7.4 -> 8.2 km)
+            } else if (sc==1) { // zoom_mid: smooth flight dolly out above deck (7.4 -> 8.2 km)
                 alt=7400; pitch=-.14f; cover=.55f; sunY=.47f; lon=0;
                 dolly=250.f*tick;
-            } else if (ci==2) { // zoom_high: high-altitude sunset zoom out (35 -> 56 km)
+            } else if (sc==2) { // zoom_high: high-altitude sunset zoom out (35 -> 56 km)
                 alt=35000; pitch=-.47f; cover=.72f; sunY=.08f; scale=2.f; lon=0;
                 dolly=2000.f*tick;
-            } else if (ci==3) { // fov_zoom: pure FOV zoom in & out (1.0 -> 0.45 -> 1.0) at fixed eye
+            } else if (sc==3) { // fov_zoom: pure FOV zoom in & out (1.0 -> 0.45 -> 1.0) at fixed eye
                 alt=5200; pitch=-.22f; cover=.62f; sunY=.45f;
                 float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
                 fovScale=1.f - .55f*u;
-            } else if (ci==4) { // fov_high: high-altitude FOV zoom (1.0 -> 0.40 -> 1.0)
+            } else if (sc==4) { // fov_high: high-altitude FOV zoom (1.0 -> 0.40 -> 1.0)
                 alt=55000; pitch=-.45f; cover=.68f; sunY=.12f; scale=2.f; lon=0;
                 float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
                 fovScale=1.f - .60f*u;
-            } else if (ci==5) { // rotate_yaw: pure 90 deg/s yaw (zero translation)
+            } else if (sc==5) { // rotate_yaw: pure 90 deg/s yaw (zero translation)
                 alt=3100; pitch=-.08f; cover=.72f; yaw=1.5f*.017453293f*tick;
-            } else if (ci==6) { // rotate_pitch: pure pitch sweep (-0.25 -> +0.15 rad) across descent/horizon
+            } else if (sc==6) { // rotate_pitch: pure pitch sweep (-0.25 -> +0.15 rad) across descent/horizon
                 alt=4200; pitch=-.25f + (.40f/24.f)*tick; cover=.68f;
-            } else if (ci==7) { // warp_fast: rapid weather phase evolution at fixed camera
+            } else if (sc==7) { // warp_fast: rapid weather phase evolution at fixed camera
                 alt=4800; pitch=-.18f; cover=.65f; sunY=.42f;
                 phase=.008f*tick;
-            } else if (ci==8) { // zoom_ceil: dolly crossing ceiling() 12.5 km (8.5 -> 20 km) & descent->overhead
+            } else if (sc==8) { // zoom_ceil: dolly crossing ceiling() 12.5 km (8.5 -> 20 km) & descent->overhead
                 alt=8500; pitch=-.36f; cover=.65f; sunY=.25f; lon=0;
                 dolly=1400.f*tick;
-            } else if (ci==9) { // zoom_far: oblique high-alt FOV zoom crossing lod & farBlend
+            } else if (sc==9) { // zoom_far: oblique high-alt FOV zoom crossing lod & farBlend
                 alt=65000; pitch=-.24f; cover=.70f; sunY=.18f; scale=1.65f; lon=0;
                 float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
                 fovScale=1.f - .60f*u;
+            } else if (sc==10) { // shadow_dolly: Kerbin zoom out (5 -> 38 km) crossing above & sunMap localWeight
+                R=600000.f; layerX=1550.f; layerY=5550.f; ext=.0026f; stormTop=8950.f; scale=1.f;
+                alt=5000; pitch=-.65f; cover=.44f; sunY=.36f; sunW=.50f; shafts=0; lon=0;
+                dolly=2400.f*tick;
+            } else if (sc==11) { // shadow_lowsun: low-sun ocean shadows magnified via FOV zoom
+                alt=26000; pitch=-.48f; cover=.56f; sunY=.12f; sunW=.50f; scale=2.f; shafts=0; lon=0;
+                float u=tick<=12 ? tick/12.f : (24-tick)/12.f;
+                fovScale=1.f - .60f*u;
+            } else if (sc==12) { // shadow_pan: stride=2 horizontal flight + yaw crossing sunBasis snaps & mapWeight
+                alt=5500; pitch=-.42f; cover=.48f; sunY=.40f; sunW=.50f; shafts=0; lon=0;
+                camX=75.f*tick; yaw=.5f*.017453293f*tick;
             }
             float c=cosf(pitch), s=sinf(pitch), cy=cosf(yaw), sy=sinf(yaw);
-            Params p={{camX,6371000+alt,camZ,6371000},
+            Params p={{camX,R+alt,camZ,R},
                 {.96f*fovScale*cy,0,-.96f*fovScale*sy,.1f},
                 {-.54f*fovScale*s*sy,.54f*fovScale*c,-.54f*fovScale*s*cy,3000000},
                 {c*sy,s,c*cy,0},
-                {.6f,sunY,sqrtf(fmaxf(0.f,.64f-sunY*sunY)),.25f},
-                {1350,6900,cover,.0017f},
+                {.6f,sunY,sqrtf(fmaxf(0.f,.64f-sunY*sunY)),sunW},
+                {layerX,layerY,cover,ext},
                 {scale,truth ? 160.f : 32.f,phase,0},
-                {truth ? 1.f : 2.f,0,0,12500},
-                {.45f,.65f}};
+                {truth ? 1.f : 2.f,0,0,stormTop},
+                {shafts,.65f}};
             for (int a=0;a<3;a++) p.camera[a]-=p.forward[a]*dolly;
             if (lon!=0) equator(p,lon);
             return p;
@@ -415,7 +431,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
                    ctx->GetData(stamps[0].p,&a,sizeof a,0)==S_OK &&
                    ctx->GetData(stamps[4].p,&b,sizeof b,0)==S_OK;
                 const char* stride=strstr(message,"stride ");
-                if (ok) printf("%s %d %.4f %d\n",cases[ci],id-base-warm,1000.*(b-a)/data.Frequency,
+                if (ok) printf("%s %d %.4f %d\n",cases[sc],id-base-warm,1000.*(b-a)/data.Frequency,
                                stride ? atoi(stride+7) : 0);
             }
             for (int y=360;y<1080 && ok;y++)
@@ -424,7 +440,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             return ok;
         };
         char name[96];
-        snprintf(name,sizeof name,".build/cons_%s.rgba",cases[ci]);
+        snprintf(name,sizeof name,".build/cons_%s.rgba",cases[sc]);
         FILE* out=fopen(name,"wb");
         if (!out) return false;
         for (int k=0;k<warm+moving;k++) {
@@ -434,7 +450,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
         fclose(out);
         if (fast32) {
             // Fast 32-step settled reference at tick=12 (plus cold frame at tick=12) to isolate temporal lag.
-            snprintf(name,sizeof name,".build/cons_%s_set32.rgba",cases[ci]);
+            snprintf(name,sizeof name,".build/cons_%s_set32.rgba",cases[sc]);
             FILE* s32=fopen(name,"wb");
             if (!s32) return false;
             Params p12=pose(12,false);
@@ -443,7 +459,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             }
             // For zoom_near, also render a matched-size Hitchcock dolly pair (t=0 wide vs t=16 narrowed)
             // aimed at the foreground cloud (~900 m at t=0 -> ~2100 m at t=16, ratio 900/2100 = 0.4286).
-            if (ci==0) {
+            if (sc==0) {
                 Params pDolly=pose(16,false);
                 float f=900.f/2100.f;
                 for (int a=0;a<3;a++) { pDolly.right[a]*=f; pDolly.up[a]*=f; }
@@ -453,7 +469,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             }
             fclose(s32);
         } else {
-            snprintf(name,sizeof name,".build/cons_%s_ref.rgba",cases[ci]);
+            snprintf(name,sizeof name,".build/cons_%s_ref.rgba",cases[sc]);
             FILE* ref=fopen(name,"wb");
             if (!ref) return false;
             // Cold 160-step native ground truth at each reference tick (unique non-consecutive IDs).
