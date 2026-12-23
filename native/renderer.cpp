@@ -114,10 +114,11 @@ struct LightBasis {
     float span = 0;
 };
 struct LightState {
-    bool bound = false;
+    bool bound = false, bounce = false;
     int active = 0, build = -1, slices = 0;
     LightBasis activeBasis, buildBasis;
-    float phase = 0, blend = 0, sun[3] = {};
+    float activePhase = 0, activeBlend = 0, activeSun[3] = {};
+    float buildPhase = 0, buildBlend = 0, buildSun[3] = {};
     float layer[4] = {}, stormTop = 0, scale = 0, radius = 0, earth = 0;
 };
 static LightBasis makeLightBasis(const float* cam, float span) {
@@ -159,6 +160,7 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
 }
 
 #include "earth.h"
+#include "bluenoise.h"
 
 struct Renderer {
     EarthProvider* earth=nullptr;
@@ -176,7 +178,7 @@ struct Renderer {
     Ref<ID3D11DeviceContext> immediate, ctx;
     Ref<ID3D11Buffer> constants;
     Ref<ID3D11SamplerState> sampler;
-    Ref<ID3D11ShaderResourceView> noise, depthView;
+    Ref<ID3D11ShaderResourceView> noise, blueNoise, depthView;
     Ref<ID3D11Texture2D> depth;
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
@@ -268,6 +270,14 @@ struct Renderer {
         Ref<ID3D11Texture3D> volume;
         CHECK(device->CreateTexture3D(&tex,&data,&volume.p));
         CHECK(device->CreateShaderResourceView(volume.p,nullptr,&noise.p));
+        D3D11_TEXTURE2D_DESC bn = {};
+        bn.Width=bn.Height=64; bn.MipLevels=bn.ArraySize=1;
+        bn.Format=DXGI_FORMAT_R8G8_UNORM; bn.SampleDesc.Count=1;
+        bn.Usage=D3D11_USAGE_IMMUTABLE; bn.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA bnData = {blueNoise64,64*2,0};
+        Ref<ID3D11Texture2D> bnTex;
+        CHECK(device->CreateTexture2D(&bn,&bnData,&bnTex.p));
+        CHECK(device->CreateShaderResourceView(bnTex.p,nullptr,&blueNoise.p));
         D3D11_SAMPLER_DESC s = {};
         s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
         s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -323,9 +333,13 @@ struct Renderer {
 
     bool continues(const Params& p) const {
         // Reject cuts, time warp, relighting and changes to cloud geometry.
+        // Scale the translation cutoff above the cloud deck so high-altitude
+        // zoom steps (small screen shift) retain 2-frame temporal anti-aliasing.
         const Params& q=previous;
         float dt=p.style[2]-q.style[2];
-        return p.camera[3]==q.camera[3] && distanceSquared(p.camera,q.camera)<1000*1000
+        float alt=sqrtf(p.camera[0]*p.camera[0]+p.camera[1]*p.camera[1]+p.camera[2]*p.camera[2])-p.camera[3];
+        float cut=1000.f + .10f*fmaxf(0.f, alt - p.layer[1]);
+        return p.camera[3]==q.camera[3] && distanceSquared(p.camera,q.camera)<cut*cut
             && distanceSquared(p.forward,q.forward)<.05f && distanceSquared(p.sun,q.sun)<.0001f
             && dt>-.002f && dt<.002f && p.style[0]==q.style[0] && p.style[1]==q.style[1]
             && !memcmp(p.effects,q.effects,sizeof p.effects)
@@ -707,39 +721,78 @@ struct Renderer {
             bool skipped = !hadHistory || id != lastId + 1;
             bool structural = memcmp(p.layer, next.layer, sizeof next.layer) != 0 ||
                 p.options[3] != next.stormTop || p.style[0] != next.scale ||
-                p.camera[3] != next.radius || p.temporal[3] != next.earth;
-            float ds = (p.sun[0]-next.sun[0])*(p.sun[0]-next.sun[0])
-                     + (p.sun[1]-next.sun[1])*(p.sun[1]-next.sun[1])
-                     + (p.sun[2]-next.sun[2])*(p.sun[2]-next.sun[2]);
-            bool bigJump = (next.bound || next.build >= 0) &&
-                (fabsf(p.style[2]-next.phase) > .05f || ds > .01f);
-            bool hardReset = earthReset || skipped || structural || bigJump;
+                p.camera[3] != next.radius || p.temporal[3] != next.earth ||
+                (p.effects[1] > 0.f) != next.bounce;
+            auto sunDist2 = [&](const float* s) {
+                return (p.sun[0]-s[0])*(p.sun[0]-s[0])
+                     + (p.sun[1]-s[1])*(p.sun[1]-s[1])
+                     + (p.sun[2]-s[2])*(p.sun[2]-s[2]);
+            };
+            bool hardReset = earthReset || skipped || structural;
             if (hardReset) {
                 next.bound=false; next.build=-1; next.slices=0;
-            } else if (next.bound && lightDrifted(p.camera, next.activeBasis, .38f*lightExtent)) {
-                next.bound=false;
+            } else if (next.bound) {
+                // Drop the active volume if its own weather/sun/anchor has
+                // drifted too far (never sample an hours-old volume in time warp).
+                bool activeBad = lightDrifted(p.camera, next.activeBasis, .38f*lightExtent) ||
+                    fabsf(p.style[2]-next.activePhase) > .035f ||
+                    sunDist2(next.activeSun) > .01f ||
+                    fabsf(p.orbit[1]-next.activeBlend) > .08f;
+                if (activeBad) next.bound=false;
             }
             const LightBasis& refBasis = next.build >= 0 ? next.buildBasis : next.activeBasis;
+            float refPhase = next.build >= 0 ? next.buildPhase : next.activePhase;
+            float refBlend = next.build >= 0 ? next.buildBlend : next.activeBlend;
+            const float* refSun = next.build >= 0 ? next.buildSun : next.activeSun;
+            // Relax thresholds while a 6-frame rebuild is already in flight so
+            // steady cruise or time warp finishes fresh volumes instead of
+            // restarting forever.
+            float driftLimit = next.build >= 0 ? .34f*lightExtent : .18f*lightExtent;
+            float phaseLimit = next.build >= 0 ? .06f : .015f;
+            float sunLimit   = next.build >= 0 ? .01f : 1e-4f;
+            float blendLimit = next.build >= 0 ? .08f : .02f;
             bool drifted = (next.bound || next.build >= 0) &&
-                lightDrifted(p.camera, refBasis, .18f*lightExtent);
+                lightDrifted(p.camera, refBasis, driftLimit);
             bool stale = (next.bound || next.build >= 0) &&
-                (fabsf(p.style[2]-next.phase) > .015f || ds > 1e-4f ||
-                 fabsf(p.orbit[1]-next.blend) > .02f);
-            bool restart = (!next.bound && next.build < 0) || drifted || stale;
-            if (restart) {
-                next.buildBasis = makeLightBasis(p.camera, lightSpan);
-                next.phase=p.style[2]; next.blend=p.orbit[1];
-                next.sun[0]=p.sun[0]; next.sun[1]=p.sun[1]; next.sun[2]=p.sun[2];
+                (fabsf(p.style[2]-refPhase) > phaseLimit ||
+                 sunDist2(refSun) > sunLimit ||
+                 fabsf(p.orbit[1]-refBlend) > blendLimit);
+            // During extreme time warp (>0.004 phase/frame -> >0.024 across 6 frames),
+            // avoid burning build work on a volume that will already be stale on publish.
+            float phaseRate = (!hardReset && hadHistory && id == lastId + 1)
+                ? fabsf(p.style[2] - previous.style[2]) : 0.f;
+            bool extremeWarp = phaseRate > .005f;
+            bool restart = !extremeWarp && ((!next.bound && next.build < 0) || drifted || stale);
+            if (extremeWarp) {
+                next.bound = false; next.build = -1; next.slices = 0;
+            } else if (restart) {
+                float anchor[4] = { p.camera[0], p.camera[1], p.camera[2], p.camera[3] };
+                if (!hardReset && hadHistory && id == lastId + 1) {
+                    float dx = p.camera[0] - previous.camera[0];
+                    float dy = p.camera[1] - previous.camera[1];
+                    float dz = p.camera[2] - previous.camera[2];
+                    float step = sqrtf(dx*dx + dy*dy + dz*dz);
+                    if (step > 1.f && step < 4000.f) {
+                        float lead = fminf(3.f * step, 3500.f) / step;
+                        anchor[0] += dx * lead;
+                        anchor[1] += dy * lead;
+                        anchor[2] += dz * lead;
+                    }
+                }
+                next.buildBasis = makeLightBasis(anchor, lightSpan);
+                next.buildPhase=p.style[2]; next.buildBlend=p.orbit[1];
+                next.buildSun[0]=p.sun[0]; next.buildSun[1]=p.sun[1]; next.buildSun[2]=p.sun[2];
                 memcpy(next.layer, p.layer, sizeof next.layer);
                 next.stormTop=p.options[3]; next.scale=p.style[0];
                 next.radius=p.camera[3]; next.earth=p.temporal[3];
+                next.bounce=p.effects[1] > 0.f;
                 next.build=1-next.active; next.slices=0;
             }
             lightFilling=next.build >= 0;
         }
         if (lightFilling && !lightVolume[0].read.p) {
             for (int i=0;i<2;i++)
-                if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16_FLOAT)) return false;
+                if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
         }
         ASVC_STAMP(0);
         ASVC_STAMP(5);
@@ -763,7 +816,7 @@ struct Renderer {
                 p.lightInfo[0]=(float)z; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD; p.lightInfo[3]=0;
                 ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
                 Ref<ID3D11RenderTargetView> slice;
-                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16_FLOAT,0,z,slice))
+                if (!lightVolume[next.build].slice(device.p,DXGI_FORMAT_R16G16B16A16_FLOAT,0,z,slice))
                     return false;
                 ctx->OMSetRenderTargets(1,&slice.p,nullptr);
                 ctx->Draw(3,0);
@@ -773,6 +826,9 @@ struct Renderer {
             if (next.slices>=lightD) {
                 next.active=next.build;
                 next.activeBasis=next.buildBasis;
+                next.activePhase=next.buildPhase;
+                next.activeBlend=next.buildBlend;
+                for (int i=0;i<3;i++) next.activeSun[i]=next.buildSun[i];
                 next.bound=true; next.build=-1; next.slices=0;
             }
         }
@@ -804,6 +860,7 @@ struct Renderer {
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
             ID3D11ShaderResourceView* lightView=next.bound ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
+            ctx->PSSetShaderResources(18,1,&blueNoise.p);
             if (stride>1) {
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float((rh+stride-1)/stride),0,1};
                 ctx->RSSetViewports(1,&compact);

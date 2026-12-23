@@ -37,23 +37,42 @@ def timings(folder):
     return rows
 
 
+def ssim_luma(a, b):
+    # Global-window structural similarity on 0..255 luma (sigma=1.5 Gaussian).
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    ma, mb = gaussian_filter(a, 1.5), gaussian_filter(b, 1.5)
+    va = np.maximum(0.0, gaussian_filter(a * a, 1.5) - ma * ma)
+    vb = np.maximum(0.0, gaussian_filter(b * b, 1.5) - mb * mb)
+    cab = gaussian_filter(a * b, 1.5) - ma * mb
+    num = (2 * ma * mb + c1) * (2 * cab + c2)
+    den = (ma * ma + mb * mb + c1) * (va + vb + c2)
+    return float((num / np.maximum(den, 1e-6)).mean())
+
+
 def metrics(moving, still):
     out = []
     for i, r in enumerate(REFS):
         a, b = moving[r], still[i]
-        la, lb = gaussian_filter(a, 3), gaussian_filter(b, 3)
-        ha, hb = a - gaussian_filter(a, 1.5), b - gaussian_filter(b, 1.5)
-        ea = np.percentile(np.hypot(*np.gradient(gaussian_filter(a, 1))), 99)
-        eb = np.percentile(np.hypot(*np.gradient(gaussian_filter(b, 1))), 99)
-        out.append((np.abs(a - b).mean(), np.percentile(np.abs(a - b), 99),
-                    np.abs(la - lb).mean(), ha.std() / max(hb.std(), 1e-3), ea / max(eb, 1e-3)))
+        err = a - b
+        # Split residual error into perceptual blotchiness (low/mid-freq) vs Nyquist speckle.
+        blotch = gaussian_filter(err, 1.5)
+        speck = err - blotch
+        ga = np.hypot(*np.gradient(gaussian_filter(a, 1)))
+        gb = np.hypot(*np.gradient(gaussian_filter(b, 1)))
+        ga_c, gb_c = ga - ga.mean(), gb - gb.mean()
+        denom = np.sqrt((ga_c * ga_c).sum() * (gb_c * gb_c).sum())
+        edge_corr = float((ga_c * gb_c).sum() / max(denom, 1e-6))
+        out.append((np.abs(err).mean(), np.percentile(np.abs(err), 99),
+                    blotch.std(), speck.std(), edge_corr,
+                    np.percentile(ga, 99) / max(np.percentile(gb, 99), 1e-3),
+                    ssim_luma(a, b)))
     return np.array(out)
 
 
 def main(folder):
     folder = Path(folder)
     times = timings(folder)
-    print('case        mae   p99   coarse  fine  edge   ms_mean ms_p95  strides')
+    print('case        mae   p99  blotch speck  ecorr  edge   ssim   ms_mean strides')
     summary = {}
     for case in CASES:
         moving, still = load(folder, case)
@@ -61,11 +80,11 @@ def main(folder):
         t = times.get(case, [])
         ms = np.array([x[0] for x in t]) if t else np.zeros(1)
         strides = np.bincount([x[1] for x in t], minlength=5)[1:] if t else np.zeros(4, int)
-        mae, p99, coarse, fine, edge = m.mean(axis=0)
-        summary[case] = dict(mae=mae, p99=p99, coarse=coarse, fine=fine, edge=edge,
-                             ms=ms.mean(), p95=np.percentile(ms, 95))
-        print(f'{case:10s} {mae:5.2f} {p99:5.1f}  {coarse:5.2f}  {fine:4.2f}  {edge:4.2f}  '
-              f'{ms.mean():6.2f} {np.percentile(ms, 95):6.2f}   {"/".join(map(str, strides))}')
+        mae, p99, blotch, speck, ecorr, edge, ssim = m.mean(axis=0)
+        summary[case] = dict(mae=mae, p99=p99, blotch=blotch, speck=speck, ecorr=ecorr,
+                             edge=edge, ssim=ssim, ms=ms.mean(), p95=np.percentile(ms, 95))
+        print(f'{case:10s} {mae:5.2f} {p99:5.1f}  {blotch:6.3f} {speck:5.3f}  {ecorr:5.3f}  {edge:4.2f}  {ssim:6.4f}  '
+              f'{ms.mean():6.2f}  {"/".join(map(str, strides))}')
         assert still.std() > 8, f'{case}: settled reference has no cloud structure'
     return summary
 

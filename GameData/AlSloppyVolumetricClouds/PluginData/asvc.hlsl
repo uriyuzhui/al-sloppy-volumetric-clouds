@@ -17,6 +17,7 @@ Texture2D<float4> weatherB : register(t9);
 Texture2D<float4> fxOnWhite : register(t16);
 Texture2D<float4> exhaust : register(t11);
 Texture3D<float4> lightVolume : register(t17);
+Texture2D<float2> blueNoise : register(t18);
 SamplerState wrapLinear : register(s0);
 
 struct Raster { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
@@ -898,6 +899,7 @@ struct Cell {
     float energy;
     float pulse;
     float base;
+    float4 seed;
 };
 
 Cell emptyCell() {
@@ -908,20 +910,27 @@ Cell emptyCell() {
 
 // Intersect a jittered 3D lattice with the sphere. The entire cell, including
 // its downwind anvil, fits within its tile, so no neighbour search is needed.
-float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
+float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     if (options.w<=layer.y || abs(p.y)>.99*length(p)) return 0;
+    float storm = (options.w-layer.x)/(layer.y-layer.x);
+    if (h>=storm) return 0;
     float3 up = normalize(p);
     float tiles = eye.w/(19500*style.x);
     float3 pos = up*tiles;
     float3 origin = float3(.39,.62,.12);
     float3 tile = floor(pos+origin);
-    float4 seed = noise3(tile*.371+.163);
+    [branch] if (any(tile!=cell.tile)) {
+        cell.tile = tile;
+        cell.seed = noise3(tile*.371+.163);
+        cell.energy = -1;
+    }
+    if (cell.energy>=0 && cell.energy<.10) return 0;
+    float4 seed = cell.seed;
     float3 centre = tile+.5-origin+(seed.rga-.5)*.24;
     float3 delta = pos-centre;
     float d2 = dot(delta,delta);
     if (d2>=.14) return 0;
-    [branch] if (any(tile!=cell.tile)) {
-        cell.tile = tile;
+    [branch] if (cell.energy<0) {
         cell.energy = 0;
         // Evaluate at the cell centre to avoid splitting the cap on
         // glancing cuts or displacing it as the camera moves.
@@ -940,7 +949,6 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
     delta -= up*dot(delta,up);
     float pulse = cell.pulse;
     float mature = smoothstep(.56,.823,energy);
-    float storm = (options.w-layer.x)/(layer.y-layer.x);
     h -= cell.base;
     float height = min(storm-cell.base,lerp(.38,storm-cell.base,smoothstep(.10,.92,energy)));
     if (height<=0) return 0;
@@ -953,13 +961,13 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
     float4 shape = noise3(uv);
     float4 detail = noise3(uv*3.61+.038*shape.abr);
     float folds = (detail.g-.5)*.063+(detail.r-.5)*.032;
-    if (fine) {
+    if (fine>0) {
         float4 tuft = noise3(uv*11.8+.036*detail.abr);
         // Small lobes gather on protruding, actively rising folds.
         float relief = smoothstep(.22,.72,detail.g+.21*(shape.a-.5));
-        folds += (tuft.g-.5)*lerp(.016,.035,relief)+(tuft.r-.5)*.008;
+        folds += fine*((tuft.g-.5)*lerp(.016,.035,relief)+(tuft.r-.5)*.008);
         float4 bead = noise3(uv*38+.045*tuft.abr);
-        folds += (bead.g-.5)*lerp(.003,.008,relief);
+        folds += saturate(fine*2-1)*(bead.g-.5)*lerp(.003,.008,relief);
     }
     float edge = (shape.r-.5)*.094+(shape.g-.5)*.068+folds;
     // A mature column loses its smaller protrusions as it feeds
@@ -1018,9 +1026,9 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
     // Fray the outflow along the wind. Thin wisps modulate opacity
     // much more than the height of the anvil top.
     float fiber = (detail.a-.5)*.45 + (shape.g-.48)*.16;
-    if (fine && z>.53) {
+    if (fine>0 && z>.53) {
         float4 strands = noise3(streak*10.3+seed.bra+up*z*2.9+ice.abr*.32);
-        fiber += smoothstep(.53,.68,z)*(strands.r-.5+.31*(strands.g-.48));
+        fiber += fine*smoothstep(.53,.68,z)*(strands.r-.5+.31*(strands.g-.48));
     }
     float feather = ice.r-.5+.38*(ice.g-.48)+.37*fiber;
     float fringe = rim-.41*(buds.a-.5)-.44*feather-.23*(shape.b-.5);
@@ -1040,32 +1048,35 @@ float convection(float3 p, float h, bool fine, inout Cell cell, float cone) {
         smoothstep(.10,.38,energy)*(1-smoothstep(.09,.14,d2));
 }
 
-float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, float cone) {
+float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, float cone) {
     if (h>=shellHeight()) return 0;
     float tower = convection(p,h,fine,cell,cone);
+    bool hasMid = w.w>.54 && h>.65;
+    float hLow = h - w.z;
+    bool hasLow = hLow>.005 && hLow<1.16 && w.x>=.035;
+    if (!hasMid && !hasLow) return tower;
+    float3 up = normalize(p);
     float3 q = p / (16900*style.x);
 #ifdef ASVC_EARTH
-    if (temporal.w>0) q += earthOffset(normalize(p));
+    if (temporal.w>0) q += earthOffset(up);
 #endif
-    if (w.w>.54 && h>.65) {
+    if (hasMid) {
         float4 mid = noise3(q*.64 + float3(.17,.36,.04)+ .06*sin(style.z));
         float level = 1.09+.29*(mid.b-.5)-.12*w.y;
         float thickness = .055+.14*smoothstep(.54,.81,w.w);
         float depth = abs(h-level)/thickness;
         float wet = mid.r+.34*(mid.g-.48)+1.6*(w.w-.65)-.48;
-        if (fine && depth<1) {
+        if (fine>0 && depth<1) {
             float4 ripples = noise3(q.zxy*3.2+mid.bra*.13);
-            wet += (ripples.g-.48)*.14+(ripples.r-.5)*.085;
+            wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
         tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
                     *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
     }
-    h -= w.z;
-    // Outside these hard base/crown bounds taper is identically zero.
-    if (h<=.005 || h>=1.16 || w.x<.035) return tower;
+    if (!hasLow) return tower;
+    h = hLow;
     // Pull some of a cumulus crown down into its supporting stem.
     float stem = (1-w.y)*smoothstep(.23,.63,w.x);
-    float3 up = normalize(p);
     float3 main = q + up*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
     float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
     q += flow*.031;
@@ -1097,19 +1108,30 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
     // beneath stable sheets. Keep the lowest bases inside the profile.
     float dry = smoothstep(.19,.78,.51*n.a+.32*(1-n.g)+.17*(1-w.x));
     float bottom = (.012+.156*dry)*lerp(1,.52,w.y);
+    if (h>=crown) return tower;
     // Break up the parallel condensation and sheet boundaries. Keep
     // this displacement identical for view, sunlight and shadow rays.
-    float4 baseNoise = noise3(q.zxy*3.83 + group.abr*.14);
-    bottom = max(.005,bottom + .066*(baseNoise.g-.5)+.034*(baseNoise.r-.5));
+    // Skip the fetch when h is safely above the +-0.05 base-noise band.
+    bool needBase = h<bottom+.135 || crown<=bottom+.076;
+#ifdef ASVC_EARTH
+    float stableE = 0, marginE = 0;
+    if (temporal.w>0) {
+        stableE = smoothstep(.36,.87,w.y);
+        marginE = 1-smoothstep(.29,.84,w.x+.37*(group.b-.5)+.29*(n.r-.48));
+        if (stableE*marginE>0) needBase = true;
+    }
+#endif
+    [branch] if (needBase) {
+        float4 baseNoise = noise3(q.zxy*3.83 + group.abr*.14);
+        bottom = max(.005,bottom + .066*(baseNoise.g-.5)+.034*(baseNoise.r-.5));
+    }
 #ifdef ASVC_EARTH
     if (temporal.w>0) {
         // Let dry stratus margins converge towards the middle of the
         // deck. Both the density and shadow paths use these boundaries.
-        float stable = smoothstep(.36,.87,w.y);
-        float margin = 1-smoothstep(.29,.84,w.x+.37*(group.b-.5)+.29*(n.r-.48));
         float span = max(0,crown-bottom);
-        bottom += span*.18*stable*margin;
-        crown -= span*.57*stable*margin;
+        bottom += span*.18*stableE*marginE;
+        crown -= span*.57*stableE*marginE;
     }
 #endif
     if (h<=bottom || h>=crown || crown<=bottom+.025) return tower;
@@ -1148,10 +1170,6 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
     float rim = (1-interior)*crownLift*smoothstep(.18,.58,w.x);
     crisp = lerp(crisp,1,.28*rim);
     float support = smoothstep(-.023,.09,mass);
-    // Keep cloud macro shape & thresholds invariant to camera range so zooming in/out
-    // never swells, shifts, or speckles cloud contours; only fade zero-mean micro-detail.
-    float range = length(p-eye.xyz)/style.x;
-    float front = 1-smoothstep(650,2200,range);
     // Advect the fine scales with the larger lobes, turning each
     // octave away from the axes of the repeating cellular texture.
     float3 flowUV = q + (n.abr-.5)*.019 + (group.abr-.5)*.039;
@@ -1162,8 +1180,9 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
     float calm = interior*(1-.48*smoothstep(.48,.79,folds.b));
     mass += lerp(relief,(folds.r-.5)*.21,calm)*(1-.46*organized);
     // Skip high-frequency erosion when mass is already outside the range
-    // where fine detail can move bank/support off 0 or 1. Guard is range-invariant.
-    [branch] if (fine && mass>-.05 && mass<.31) {
+    // where fine detail can move bank/support off 0 or 1. Fade bead before
+    // edge so subpixel 35 m tufts cannot sparkle near the distant horizon.
+    [branch] if (fine>0 && mass>-.03 && mass<.29) {
         float3 detailUV = flowUV*9.63 + (folds.abr-.5)*.127;
         float4 edge = noise3(mul(float3x3(.8,-.6,0,.48,.64,-.6,.36,.48,.8),detailUV));
         float erosion = (edge.g-.485)*lerp(.13,.16,crisp) + (edge.r-.5)*.05;
@@ -1172,23 +1191,21 @@ float sampleDensity(float3 p, float h, float4 w, bool fine, inout Cell cell, flo
         erosion = lerp(erosion,(edge.a-.5)*.057,calm);
         float3 beadUV = detailUV.zxy*3.53 + (edge.bra-.5)*.115;
         float4 bead = noise3(beadUV);
-        mass += front*((bead.g-.50)*.022+(edge.g-.50)*.016)*(1-.45*calm);
-        [branch] if (range<360) {
-            float4 tuft = noise3(beadUV.yzx*2.62+(bead.bra-.5)*.09);
-            mass += (tuft.g-.50)*.020*(1-smoothstep(80,360,range))*(1-.45*calm);
-        }
-        erosion += (bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
-        mass += (min(0,erosion)+max(0,erosion)*smoothstep(-.03,.06,mass))*
+        erosion += saturate(fine*2-1)*(bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
+        mass += fine*(min(0,erosion)+max(0,erosion)*smoothstep(-.03,.06,mass))*
                 (1-.37*organized)*(1-.41*calm);
     }
-    // Narrow the density ramp on rising crowns, keeping soft layer bases.
+    // Narrow the density ramp on rising crowns and drier broken banks while
+    // keeping humid overcast decks soft, completely independent of camera distance.
+    float dryAir = 1-smoothstep(.76,.92,w.x);
     float edgeSharpness = max(crisp,.68*rim);
-    float bank = smoothstep(lerp(.018,.063,edgeSharpness),lerp(.145,.082,edgeSharpness),mass);
+    float bank = smoothstep(lerp(lerp(.018,.038,dryAir),.063,edgeSharpness),
+                            lerp(lerp(.145,.112,dryAir),.082,edgeSharpness),mass);
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
-    return max(tower,bank*(.035+.965*support)*(1+5.3*crisp*crisp)*taper*saturate(w.x*3));
+    return max(tower,bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3));
 }
 
-float density(float3 p, float h, float4 w, bool fine, inout Cell cell) {
+float density(float3 p, float h, float4 w, float fine, inout Cell cell) {
     return sampleDensity(p,h,w,fine,cell,0);
 }
 
@@ -1327,23 +1344,42 @@ float shadowAt(float3 p) {
 // Bake one radial-altitude slice of the local tangent-space lighting volume.
 // Horizontal UVs span the tangent plane around the anchor and Z spans
 // [0, ceiling], keeping flat cloud decks aligned with slices everywhere on
-// the sphere while storing the optical() sun path in RG16F.
+// the sphere while storing optical() sun path (RG), sky cover (B) and
+// ground-bounce transmittance (A) in RGBA16F.
 float4 LightSlice(Raster r) : SV_Target {
     float x = (r.uv.x - .5) * lightEast.w;
     float y = (r.uv.y - .5) * lightEast.w;
-    float R = eye.w + (lightInfo.x + .5) * lightInfo.y * lightNorth.w;
+    float alt = (lightInfo.x + .5) * lightInfo.y * lightNorth.w;
+    float R = eye.w + alt;
     float z = sqrt(max(1.0, R*R - x*x - y*y));
     float3 p = lightEast.xyz * x + lightNorth.xyz * y + lightUp.xyz * z;
     float4 w = weather(p);
     Cell cell = emptyCell();
     // Integer voxel hash avoids float32 sin() precision loss at Earth radius.
     uint3 v = uint3(uint2(r.pos.xy), uint(lightInfo.x));
-    uint h = v.x*1597334677u ^ v.y*3812015801u ^ v.z*2246822519u;
-    h = (h ^ (h >> 16)) * 2246822519u;
-    h = (h ^ (h >> 13)) * 3266489917u;
-    float phase = (h >> 8) / 16777216.0;
+    uint hv = v.x*1597334677u ^ v.y*3812015801u ^ v.z*2246822519u;
+    hv = (hv ^ (hv >> 16)) * 2246822519u;
+    hv = (hv ^ (hv >> 13)) * 3266489917u;
+    float phase = (hv >> 8) / 16777216.0;
     float2 path = optical(p, w, cell, smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x), phase, .3);
-    return float4(path.x, path.y, 0, 1);
+    float cover = 0;
+    float openUnder = 1;
+    [branch] if (path.x > .10) {
+        float3 up = p / R;
+        float elev = dot(up, sun.xyz);
+        float3 side = sun.xyz - up * elev;
+        float3 a = p + (up*310 + side*170) * style.x * (.45 + 1.1*phase);
+        float3 b = p + (up*1130 - side*370) * style.x * (.61 + .78*frac(phase + .5));
+        float nearCover = sampleDensity(a, altitude(a), w, false, cell, .028);
+        float farCover = sampleDensity(b, altitude(b), w, false, cell, .065);
+        cover = 1 - exp(-.235*nearCover - .165*farCover);
+        float h = (alt - layer.x) / (layer.y - layer.x);
+        [branch] if (effects.y > 0 && elev > 0 && h > 0 && h < .69) {
+            float3 below = p - up * min(540*style.x, h*(layer.y-layer.x));
+            openUnder = exp(-.91 * density(below, altitude(below), w, false, cell));
+        }
+    }
+    return float4(path.x, path.y, cover, openUnder);
 }
 
 float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell, float sunPhase) {
@@ -1353,7 +1389,7 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
     float3 sunlight = lerp(float3(1.14,.99,.81),float3(1.83,1.01,.124),warm);
     float3 ambient = lerp(float3(.085,.197,.37),float3(.20,.465,.83),smoothstep(-.1,1.20,h));
     float fade = 0;
-    float2 cached = 0;
+    float4 cached = float4(0,0,0,1);
     if (lightInfo.w > 0 && lightEast.w > 0) {
         float3 rel = p - lightUp.xyz * eye.w;
         float2 uv = float2(dot(rel, lightEast.xyz), dot(rel, lightNorth.xyz)) / lightEast.w + .5;
@@ -1365,14 +1401,14 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
         if (fade > 0) {
             float alt = length(p) - eye.w;
             float wz = clamp(alt / lightNorth.w, .5 * lightInfo.y, 1 - .5 * lightInfo.y);
-            cached = lightVolume.SampleLevel(wrapLinear, float3(uv, wz), 0).rg;
+            cached = lightVolume.SampleLevel(wrapLinear, float3(uv, wz), 0);
         }
     }
-    float2 path = cached;
+    float2 path = cached.rg;
     [branch] if (fade < 1) {
         float2 direct = optical(p,w,cell,smoothstep(75000,240000,(length(eye.xyz)-eye.w)/style.x),
                                 sunPhase,.3*smoothstep(1500,5500,distance/style.x));
-        path = lerp(direct, cached, fade);
+        path = lerp(direct, cached.rg, fade);
     }
     float tau = path.x;
     float cast = 1-exp(-path.y);
@@ -1403,15 +1439,18 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
     float sky = .98;
     // Shade recesses under overhangs even on the side facing away from the sun.
     if (tau>.25 && distance<45000*style.x) {
-        float3 up = normalize(p);
-        float3 side = sun.xyz-up*elev;
-        // Integrate the skylight across a range of heights instead of
-        // stamping two translated copies of the boundary on the underside.
-        float3 a = p+(up*310+side*170)*style.x*(.45+1.1*sunPhase);
-        float3 b = p+(up*1130-side*370)*style.x*(.61+.78*frac(sunPhase+.5));
-        float nearCover = sampleDensity(a,altitude(a),w,false,cell,.028);
-        float farCover = sampleDensity(b,altitude(b),w,false,cell,.065);
-        float cover = 1-exp(-.235*nearCover-.165*farCover);
+        float cover = cached.b;
+        [branch] if (fade < 1) {
+            float3 up = normalize(p);
+            float3 side = sun.xyz-up*elev;
+            // Integrate the skylight across a range of heights instead of
+            // stamping two translated copies of the boundary on the underside.
+            float3 a = p+(up*310+side*170)*style.x*(.45+1.1*sunPhase);
+            float3 b = p+(up*1130-side*370)*style.x*(.61+.78*frac(sunPhase+.5));
+            float nearCover = sampleDensity(a,altitude(a),w,false,cell,.028);
+            float farCover = sampleDensity(b,altitude(b),w,false,cell,.065);
+            cover = lerp(1-exp(-.235*nearCover-.165*farCover), cached.b, fade);
+        }
         sky *= lerp(1,1.37-.82*cover,smoothstep(.25,2,tau)*(1-smoothstep(24000,45000,distance/style.x)));
     }
     // Light scattered inside the local lobe can escape from its sides.
@@ -1421,9 +1460,13 @@ float3 lighting(float3 p, float h, float4 w, float mu, float distance, Cell cell
     // Diffuse return from a mixed land/ocean surface. Exposed bases
     // see the ground, while intervening cloud absorbs the return path.
     if (effects.y>0 && elev>0 && h>0 && h<.69 && tau>.14) {
-        float3 below = p-normalize(p)*min(540*style.x,h*(layer.y-layer.x));
-        float under = density(below,altitude(below),w,false,cell);
-        float open = exp(-.91*under)*(1-smoothstep(.15,.69,h));
+        float openUnder = cached.a;
+        [branch] if (fade < 1) {
+            float3 below = p-normalize(p)*min(540*style.x,h*(layer.y-layer.x));
+            float under = density(below,altitude(below),w,false,cell);
+            openUnder = lerp(exp(-.91*under), cached.a, fade);
+        }
+        float open = openUnder*(1-smoothstep(.15,.69,h));
         float lit = .19+.81*irradiance(p);
         float3 albedo = float3(.116,.151,.187);
         c += effects.y*localWeight()*albedo*sunlight*lit*open*sqrt(elev)*smoothstep(.14,1,tau);
@@ -2213,6 +2256,27 @@ float flightHeight(float3 q, float travel, float slope, float height) {
     return lerp((local-layer.x)/(layer.y-layer.x),altitude(q),smoothstep(600,1800,travel));
 }
 
+// Exact near-chord intersection with planet-centred altitude shell eye.w + h.
+// Uses (rad - rMid)*(rad + rMid) to avoid float32 R^2 cancellation at Earth radius.
+float shellCrossing(float along, float rMid, float h, float start, float end) {
+    float rad = eye.w + h;
+    float disc = (rad - rMid) * (rad + rMid);
+    float t = disc > 0 ? along - sqrt(disc) : start;
+    return clamp(t, start, end);
+}
+
+// Fixed world-altitude ladder for descending planet-hitting rays: concentrates
+// 75% of outer steps inside the active cloud deck [layer.x, layer.y] while
+// staying 100% invariant to camera altitude, ceiling crossings and FOV.
+float shellAltitude(float u) {
+    float hCeil = ceiling();
+    float hTop = min(hCeil, layer.y + .22*(layer.y - layer.x));
+    float hBot = max(0, layer.x - .06*(layer.y - layer.x));
+    if (u <= .125) return lerp(hCeil, hTop, u * 8);
+    if (u <= .875) return lerp(hTop, hBot, (u - .125) / .75);
+    return lerp(hBot, 0, (u - .875) * 8);
+}
+
 Result Volume(Raster r) {
     Result o;
     if (style.w==5) {
@@ -2247,11 +2311,11 @@ Result Volume(Raster r) {
     else start = max(start,inner.y);
     if (end <= start) return o;
 
-    float footprint = start*2*length(dy.xyz)*options.x/target.y;
-    // Fade out unresolved ray detail before switching entirely to
-    // the filtered deck. Keep near and grazing flight views unchanged.
-    float lod = smoothstep(95,650,footprint/style.x);
-    float farBlend = smoothstep(180,1050,footprint/style.x);
+    // Keep volumetric LOD and far-deck handoff strictly independent of camera
+    // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
+    // cloud models mid-zoom.
+    float refFootprint = start * .00075;
+    float farBlend = smoothstep(320000,1200000,start/style.x);
     float4 distant = 0;
     if (farBlend>0) {
         // A tangent ray can traverse both sides of the shell. Keep
@@ -2263,7 +2327,7 @@ Result Volume(Raster r) {
         float t = min(bank.x,closest);
         float tangent = length(p+d*closest)-eye.w;
         float visible = 1-smoothstep(mid,layer.y,tangent);
-        distant = distantDeck(p+d*clamp(t,start,end),d,footprint)*visible;
+        distant = distantDeck(p+d*clamp(t,start,end),d,refFootprint)*visible;
         if (farBlend>=1) {
             distant += air*(1-distant.a);
             o.light = ice + distant*(1-ice.a);
@@ -2273,22 +2337,10 @@ Result Volume(Raster r) {
     }
     float2 position = r.pos.xy + effects.zw; // Global pixel in a tiled reference render.
     uint2 pixel = uint2(int2(floor(position)));
-    uint bits = pixel.x*1597334677u ^ pixel.y*3812015801u;
-    bits = (bits ^ (bits >> 16))*2246822519u;
-    bits = (bits ^ (bits >> 13))*3266489917u;
-    // Distribute the four warp quartiles across each 2x2 quad.
-    // A hashed permutation avoids aligning the strata into stripes.
-    uint2 block = pixel >> 1;
-    uint mix = block.x*2246822519u ^ block.y*3266489917u;
-    mix = (mix ^ (mix >> 15))*1597334677u;
-    uint index = (pixel.x&1u) + 2*(pixel.y&1u);
-    uint stratum = (index ^ (mix>>30));
-    float jitter = (stratum+(bits >> 8)/16777216.0)*.25;
-    // The interleaved gradient repeats nearly every nine columns,
-    // aliasing into stripes when the march visits every third pixel.
-    // Use a separate avalanche for the within-interval position.
-    uint phaseBits = (bits ^ (bits >> 16))*0x9e3779b9u;
-    float phase = (phaseBits >> 8)/16777216.0;
+    // 64x64 RG8 void-and-cluster blue noise tile, paired with R2 temporal rotation below.
+    float2 bn = blueNoise.Load(int3(pixel & 63u, 0));
+    float jitter = bn.x;
+    float phase = bn.y;
     // Descending from above the bank, concentrate samples toward
     // the low deck. Keep the common horizon grid near the sea tangent.
     float slope = dot(d,normalize(p));
@@ -2303,13 +2355,28 @@ Result Volume(Raster r) {
     // bracket the layer. Randomly moving the interval grid also moves
     // its weather anchors by kilometres during a zoom without history.
     float overhead = smoothstep(ceiling(),2*ceiling(),height);
+    // Continuous planet-surface incidence cosine: 0 at sea tangent on any
+    // body radius, invariant to camera distance along the ray and to FOV.
+    float groundCos = inner.x > 0 ? saturate(-dot(normalize(p + d * inner.x), d)) : 0;
+    float shellWeight = smoothstep(layer.y - .15*(layer.y - layer.x), layer.y + .08*(layer.y - layer.x), height)
+                      * smoothstep(.04, .16, groundCos) * (1 - farBlend);
+    float alongRay = -dot(p, d);
+    float rMid = length(p + d * alongRay);
+    // Keep weather anchors locked on shellWeight>0, while retaining gentle
+    // blue-noise sub-step/shell dithering so sloping cloud domes never show
+    // iso-altitude contour rings (even at 96-160 steps), without speckling
+    // low-budget cold frames that have no temporal history.
+    float rawJitter = frac(bn.x + temporal.y*.75487767);
+    float rawPhase = frac(bn.y + temporal.y*.56984029);
+    float dither = max(saturate(temporal.x/3), smoothstep(64,128,style.y));
+    float shellShift = (rawJitter - .5) * lerp(.05,.80,dither);
+    float deckBias = descent + overhead * (1-smoothstep(-.115,-.042,slope)) * step(0,inner.x) * (1-farBlend);
     jitter = lerp(jitter,.5,descent*.91);
-    phase = lerp(phase,.5,descent*.58);
+    phase = lerp(rawPhase,.5,max(descent*.58, max(lerp(.82,.35,dither)*shellWeight, .86*overhead*(1-shellWeight))));
     jitter = lerp(jitter,.5,.965*overhead);
-    phase = lerp(phase,.5,.86*overhead);
     float span = end-start;
-    float budget = lerp(style.y,max(20,style.y*.65),max(lod,orbit.x));
-    float stepCount = min(budget,max(1,span/(style.x*lerp(42,156,lod))));
+    float budget = lerp(style.y,max(12,style.y*.38),orbit.x);
+    float stepCount = min(budget,max(1,span/(style.x*42)));
     // For long paths starting in cloud, shorten the first steps even
     // further. Otherwise the near wall is lit in visible horizontal slices.
     float inside = smoothstep(layer.x-200,layer.x,height)*(1-smoothstep(layer.y,ceiling()+200,height));
@@ -2330,7 +2397,7 @@ Result Volume(Raster r) {
     // A neighbouring sky ray can be hundreds of km longer than a sea ray.
     // Blend into cubic spacing over the first 120 scaled km, then
     // stretch only the last intervals to cover the rest of the shell.
-    float grid = smoothstep(16000,48000,span/style.x)*(1-smoothstep(15000,32000,height/style.x));
+    float grid = smoothstep(10000,56000,span/style.x)*(1-smoothstep(15000,32000,height/style.x));
     // Above the deck, the lower cloud layer is at the far end of a
     // descending ray. Avoid spending its budget on empty air near the eye.
     grid *= 1-descent;
@@ -2361,82 +2428,117 @@ Result Volume(Raster r) {
     float ta = start, tb = start;
     Cell cell = emptyCell();
     float visibility = 0, firstHit = -1, rangeSum = 0, range2Sum = 0;
-    float lastLit = -1e6;
     float3 radiance = 0;
+    float prevT = start;
+    bool prevEmpty = true;
     [loop] for(int i=0;i<(int)style.y && t<end;i++) {
         float u = rayFraction(i+1,stepCount,shift,bias,close,warp,anchor,nearRate);
-        u += .28*descent*u*(1-u);
-        float next = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
+        u += .46*deckBias*u*(1-u);
+        float baseNext = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
+        float suBase = saturate((i+1)/budget);
+        float su = i+1>=budget ? 1 : saturate((i+1+shellShift)/budget);
+        float next = shellWeight>0 ? lerp(baseNext, shellCrossing(alongRay,rMid,shellAltitude(su),start,end), shellWeight) : baseNext;
         float stride = max(next-t,0);
-        int wCadence = (temporal.w>0) ? 2 : 4;
-        if ((i % wCadence)==0) {
-            float boundary = rayFraction(i+wCadence,stepCount,shift,bias,close,warp,anchor,nearRate);
-            boundary += .28*descent*boundary*(1-boundary);
-            ta = tb;
-            wa = wb;
-            tb = start + nearBoundary(i+wCadence,extent*boundary + tail*pow(boundary,8),stable);
-            wb = weather(p+d*tb);
+        if ((i&3)==0) {
+            float boundary = rayFraction(i+4,stepCount,shift,bias,close,warp,anchor,nearRate);
+            boundary += .46*deckBias*boundary*(1-boundary);
+            float baseB = min(end, start + nearBoundary(i+4,extent*boundary + tail*pow(boundary,8),stable));
+            float nextB = shellWeight>0 ? lerp(baseB, shellCrossing(alongRay,rMid,shellAltitude(saturate((i+4)/budget)),start,end), shellWeight) : baseB;
+            if (nextB > tb) {
+                ta = tb;
+                wa = wb;
+                tb = nextB;
+                wb = weather(p+d*tb);
+            }
         }
+        if (stride<=0) continue;
         // Integrate transmittance front to back. Keep the representative
         // lighting point on the first cloud even if a second bank is denser.
         float invSpan = rcp(max(.01,tb-ta));
-        // Deterministic stride subdivision (no per-pixel jitter coin-flip or hard inside cliff)
-        // so thin clouds & near-horizon bands stay consistent through camera zoom.
-        int samples = stride>170*style.x ? 2 : 1;
-        if (t<18000*style.x)
-            samples = max(samples, min(4, 1+(int)(stride/(88*style.x))));
-        samples = max(samples, min(5, (int)ceil(max(grid, .35)*stride/(style.x*900))));
+        // Subdivide nearby long intervals before testing for a hit.
+        // Cap work near walls independently of output resolution or FOV.
+        int samples = stride>150*style.x ? 2 : 1;
+        if (t<16000*style.x && inside>.1)
+            samples = min(4,1+(int)(stride/(72*style.x)));
+        // Only subdivide long intervals. The probes share a single
+        // lighting evaluation and the same interpolated weather.
+        samples = max(samples,min(5,(int)ceil(grid*stride/(style.x*1050))));
         if (inside>0 && t<850*style.x)
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
-        samples = max(samples,min(5,(int)ceil(descent*stride/(140*style.x))));
+        // Keep dense sub-sampling continuous across descent and overhead inside
+        // the active cloud deck [hBot, hTop], without wasting sub-steps in empty upper air.
+        float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
+        samples = max(samples,min(4,(int)ceil(subWeight*stride/(195*style.x))));
         float ds = stride/samples;
-        float travel = 0, opacity = 0;
+        float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
+        bool needFine = transmission>.15;
         [loop] for (int j=0;j<samples;j++) {
             float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
-            offset = lerp(offset,.5,grid*.84);
+            offset = lerp(offset,.5,lerp(grid,smoothstep(.55,.95,grid),inside)*.84);
             float sampleT = t+(j+offset)*ds;
+            float cellEnd = t+(j+1)*ds;
             float3 q = p+d*sampleT;
             float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
-            float rho = density(q,flightHeight(q,sampleT,slope,height),w,sampleT<70000,cell);
-            // Refine visible, optically thick intervals before extinction saturates.
-            // During high zoom the visible cloud top can lie beyond
-            // the local refinement radius. Resolve that first hit too,
-            // until the distant coverage model takes over.
-            if (transmission>.25 && ds>105*style.x && rho*ds*layer.w>.105 &&
-                (sampleT<38000*style.x || (overhead>.5 && lod<.65))) {
-                int count = ds<250*style.x ? 2 : 3;
-                float sub = ds/count;
-                [loop] for (int k=0;k<count;k++) {
-                    float pos = t+j*ds+(k+.25+.5*phase)*sub;
-                    float3 x = p+d*pos;
-                    float local = density(x,flightHeight(x,pos,slope,height),w,sampleT<70000 || overhead<.5,cell);
-                    float weight = (1-opacity)*(1-exp(-local*sub*layer.w));
-                    travel += pos*weight;
+            float fineW = needFine ? 1-smoothstep(26000,56000,sampleT/style.x) : 0;
+            float rho = density(q,flightHeight(q,sampleT,slope,height),w,fineW,cell);
+            if (rho<=0) {
+                prevT = sampleT;
+                prevEmpty = true;
+            } else {
+                bool refineZone = sampleT<38000*style.x || shellWeight>.5 || overhead>.5;
+                bool backBracket = prevEmpty && transmission>.25 && ds>90*style.x && refineZone;
+                bool midRefine = !backBracket && transmission>.25 && ds>105*style.x &&
+                                 rho*ds*layer.w>.105 && refineZone;
+                [branch] if (backBracket || midRefine) {
+                    // Single lexical refinement loop keeps FXC register pressure low:
+                    // on cloud entry, bracket [prevT, cellEnd] so sunlit crowns between
+                    // the last empty probe and sampleT are never skipped.
+                    float segStart = backBracket ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
+                    float segSpan = backBracket ? max(ds, cellEnd - segStart) : ds;
+                    int count = backBracket ? (segSpan<260*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
+                    float sub = segSpan/count;
+                    float jitterK = .25+.5*offset;
+                    [loop] for (int k=0;k<count;k++) {
+                        float pos = segStart + (k+jitterK)*sub;
+                        float3 x = p+d*pos;
+                        float4 wk = backBracket ? lerp(wa,wb,saturate((pos-ta)*invSpan)) : w;
+                        float fineK = needFine ? 1-smoothstep(26000,56000,pos/style.x) : 0;
+                        float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
+                        if (local>0) {
+                            float remain = 1-opacity;
+                            float weight = remain*(1-exp(-local*sub*layer.w));
+                            float lw = weight*remain;
+                            travel += pos*weight;
+                            litTravel += pos*lw;
+                            litWeight += lw;
+                            opacity += weight;
+                            if (opacity>.96) break;
+                        }
+                    }
+                    prevT = backBracket ? cellEnd : sampleT;
+                } else {
+                    float remain = 1-opacity;
+                    float weight = remain*(1-exp(-rho*ds*layer.w));
+                    float lw = weight*remain;
+                    travel += sampleT*weight;
+                    litTravel += sampleT*lw;
+                    litWeight += lw;
                     opacity += weight;
-                    if (opacity>.96) break;
+                    prevT = sampleT;
                 }
-            } else if (rho>0) {
-                float weight = (1-opacity)*(1-exp(-rho*ds*layer.w));
-                travel += sampleT*weight;
-                opacity += weight;
+                prevEmpty = false;
             }
             if (opacity>.96) break;
         }
         t = next;
         if (opacity>0) {
             float hit = travel/opacity;
-            float3 q = p+d*hit;
+            float litHit = litWeight>1e-7 ? litTravel/litWeight : hit;
+            float3 q = p+d*litHit;
             float h = altitude(q);
-            float4 w = lerp(wa,wb,saturate((hit-ta)*invSpan));
-            float airPath = lerp(hit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
-            // Share a light ray across adjacent samples inside the same
-            // lobe. Keep the first visible surface and separated banks fresh.
-            // In the deck the first lit sample can be much brighter than
-            // the adjacent interior. Reusing it biases the entire ray.
-            if (orbit.z<2 || inside>0 || hit-lastLit>style.x*lerp(75,235,1-transmission)) {
-                radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,overhead));
-                lastLit = hit;
-            }
+            float4 w = lerp(wa,wb,saturate((litHit-ta)*invSpan));
+            float airPath = lerp(litHit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
+            radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,max(overhead,shellWeight*.85)));
             float hitWeight = transmission*opacity;
             light += radiance*hitWeight;
             if (firstHit < 0) firstHit = hit;
@@ -2452,7 +2554,7 @@ Result Volume(Raster r) {
             float remote = smoothstep(95000,220000,airPath);
             visibility += transmission*opacity*(1-.87*remote*(1-high));
             transmission *= 1-opacity;
-            if (transmission < .008) break;
+            if (transmission < .012) break;
         }
     }
     float a = 1-transmission;
@@ -2711,7 +2813,8 @@ Result Accumulate(Raster r) {
     // Under translation, viewing geometry and lighting evolve along the ray
     // even on opaque clouds. Shorten the history window so fresh rays converge
     // quickly without forcing non-fresh pixels onto blurry spatial fallbacks.
-    float drift = parallax*(1+3*spread);
+    float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
+    float drift = parallax*(1+3*spread) + fovDelta*28;
     float translate = smoothstep(.35,2.2,drift);
     float maxAge = lerp(temporal.x,.85,translate);
     // A spatial fallback (old.w == 0) must not poison translated clouds; under
@@ -2737,51 +2840,55 @@ float4 composite(float4 sum,float shade,float z,float2 uv) {
     if (style.w==2) return float4((saturate(log2(max(1,z))/20)).xxx,1);
     if (style.w==3) return float4(shade.xxx,1);
     if (style.w==4) return float4(rayAt(uv)*.5+.5,1);
-    // Fill the gap between the stock, unfogged terrain and the sky at the
-    // limb. Integrate only the last few kilometres of dense lower atmosphere.
-    float3 d = rayAt(uv);
-    float t = surfaceDistance(eye.xyz,d,z);
-    // A long grazing path through the lower atmosphere obscures the
-    // surface contrast. Fade the volume shadow only, preserving the
-    // orbital pass and the opacity of the cloud in front of the sky.
-    if (shade>0 && t>150000 && orbit.x<1 && length(eye.xyz)>eye.w+ceiling()) {
-        float cosine = saturate(-dot(normalize(eye.xyz+d*t),d));
-        shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*smoothstep(150000,480000,t));
+    [branch] if (options.z>0 || shade>0) {
+        // Fill the gap between the stock, unfogged terrain and the sky at the
+        // limb. Integrate only the last few kilometres of dense lower atmosphere.
+        float3 d = rayAt(uv);
+        float t = surfaceDistance(eye.xyz,d,z);
+        // A long grazing path through the lower atmosphere obscures the
+        // surface contrast. Fade the volume shadow only, preserving the
+        // orbital pass and the opacity of the cloud in front of the sky.
+        if (shade>0 && t>150000 && orbit.x<1 && length(eye.xyz)>eye.w+ceiling()) {
+            float cosine = saturate(-dot(normalize(eye.xyz+d*t),d));
+            shade *= lerp(1,smoothstep(0,.20,cosine),(1-orbit.x)*smoothstep(150000,480000,t));
+        }
+        [branch] if (options.z>0) {
+            // Continue haze above the limb along the tangent to avoid a hard cutoff.
+            float closest = max(0,-dot(eye.xyz,d));
+            float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
+            // Stock sky rays looking up still traverse the haze layer. Integrate
+            // that part behind the clouds, then the nearer path over the result.
+            float altitudeEye = length(eye.xyz)-eye.w;
+            if (t>closest+1700 && altitudeEye<14500) {
+                float3 up = normalize(eye.xyz);
+                float toSun = saturate(dot(d,sun.xyz));
+                float e = dot(up,sun.xyz);
+                float horizon = exp(-4.4*max(0,dot(up,d)));
+                float twilight = 1-smoothstep(.025,.27,e);
+                float glare = pow(toSun,7);
+                float3 dusk = lerp(float3(.025,.114,.243),float3(1.04,.37,.014),horizon*horizon);
+                float3 tint = lerp(float3(.54,.68,.87),dusk,twilight);
+                tint += glare*float3(.48,.26,.105);
+                float a = (.48*horizon+.34*glare+.27*twilight)*smoothstep(-.105,.10,e);
+                a *= options.z*(1-smoothstep(0,14500,altitudeEye))*smoothstep(1700,32000,t-closest);
+                sum += float4(display(tint),1)*(a*(1-sum.a));
+            }
+            t = min(t, closest);
+            if (t>1700 && tangentHeight<7500) {
+                float3 p = eye.xyz+d*t;
+                float3 n = normalize(p);
+                float airStart = max(0,crossings(eye.xyz,d,eye.w+7500).x);
+                float distance = max(0,t-airStart);
+                float e = dot(n,sun.xyz);
+                float3 sky = lerp(float3(.98,.48,.23),float3(.53,.73,.97),smoothstep(-.05,.26,e));
+                float a = smoothstep(-.09,.12,e)*(1-exp(-distance/46000))*smoothstep(1700,8500,t);
+                a *= (1-smoothstep(0,7500,tangentHeight))*options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
+                sum = sum*(1-a) + float4(display(sky),1)*a;
+            }
+        }
+        // Ground shadows attenuate the terrain behind the air column.
+        sum.a += (1-sum.a)*shade;
     }
-    // Continue haze above the limb along the tangent to avoid a hard cutoff.
-    float closest = max(0,-dot(eye.xyz,d));
-    float tangentHeight = max(0,length(eye.xyz+d*closest)-eye.w);
-    // Stock sky rays looking up still traverse the haze layer. Integrate
-    // that part behind the clouds, then the nearer path over the result.
-    float altitudeEye = length(eye.xyz)-eye.w;
-    if (options.z>0 && t>closest+1700 && altitudeEye<14500) {
-        float3 up = normalize(eye.xyz);
-        float toSun = saturate(dot(d,sun.xyz));
-        float e = dot(up,sun.xyz);
-        float horizon = exp(-4.4*max(0,dot(up,d)));
-        float twilight = 1-smoothstep(.025,.27,e);
-        float glare = pow(toSun,7);
-        float3 dusk = lerp(float3(.025,.114,.243),float3(1.04,.37,.014),horizon*horizon);
-        float3 tint = lerp(float3(.54,.68,.87),dusk,twilight);
-        tint += glare*float3(.48,.26,.105);
-        float a = (.48*horizon+.34*glare+.27*twilight)*smoothstep(-.105,.10,e);
-        a *= options.z*(1-smoothstep(0,14500,altitudeEye))*smoothstep(1700,32000,t-closest);
-        sum += float4(display(tint),1)*(a*(1-sum.a));
-    }
-    t = min(t, closest);
-    if (options.z>0 && t>1700 && tangentHeight<7500) {
-        float3 p = eye.xyz+d*t;
-        float3 n = normalize(p);
-        float airStart = max(0,crossings(eye.xyz,d,eye.w+7500).x);
-        float distance = max(0,t-airStart);
-        float e = dot(n,sun.xyz);
-        float3 sky = lerp(float3(.98,.48,.23),float3(.53,.73,.97),smoothstep(-.05,.26,e));
-        float a = smoothstep(-.09,.12,e)*(1-exp(-distance/46000))*smoothstep(1700,8500,t);
-        a *= (1-smoothstep(0,7500,tangentHeight))*options.z*(.65+.25*smoothstep(15000,80000,distance))*(1-.8*sum.a);
-        sum = sum*(1-a) + float4(display(sky),1)*a;
-    }
-    // Ground shadows attenuate the terrain behind the air column.
-    sum.a += (1-sum.a)*shade;
     return sum;
 }
 
@@ -2861,40 +2968,33 @@ float4 Resolve(Raster r) : SV_Target {
     float4 sum=0;
     float weight=0;
     float shade=0, shadeWeight=0;
-    float4 inner=0;
-    float innerWeight=0;
-    float2 gradient=0;
-    float second=0;
-    // Cover a similar screen area at either resolution. At full size a
-    // wider kernel removes isolated bright samples on nearby opaque walls.
-    // The orbital deck already averages over the projected footprint.
-    // Fade out the wide filter as the weather systems shrink on screen.
-    float detail = smoothstep(540,1200,target.y);
-    float full = lerp(lerp(.36,.42,detail),1.5,smoothstep(80000,480000,length(eye.xyz)-eye.w));
-    // Fade the native reconstruction kernel to a single sample before
-    // switching to the one-pass orbital shader.
-    if (options.x==1) full = lerp(full,12,orbit.x);
-    int reach = options.x==1 ? 2 : 1;
-    [loop] for(int j=-reach;j<=reach;j++) [loop] for(int i=-reach;i<=reach;i++) {
-        int2 pix = clamp(center+int2(i,j),0,int2(size)-1);
-        float4 g = info.Load(int3(pix,0));
-        float delta = abs(z-g.x)/max(1,min(z,g.x));
-        float2 filter = float2(i,j)-uv;
-        float4 sampleCloud = cloud.Load(int3(pix,0));
-        float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
-        radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
-        // Widen the existing footprint for noisy, thin wisps only.
-        float lowBudget = (orbit.z>=3 && options.x>1) ? 1-smoothstep(48,80,style.y) : 0;
-        radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
-        float k = exp2(-(options.x==1 ? full : radius)*dot(filter,filter));
-        float surfaceWeight = k/(1+min(delta,1000)*24);
-        shade += surfaceWeight*g.y;
-        shadeWeight += surfaceWeight;
-        // When dense cloud sits well in front of both surfaces, a depth
-        // discontinuity behind it should only affect the ground shadow.
-        float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
-        k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
-        if (options.x==1) {
+    int2 maxPix = int2(size)-1;
+    [branch] if (options.x==1) {
+        float4 inner=0;
+        float innerWeight=0;
+        float2 gradient=0;
+        float second=0;
+        // Cover a similar screen area at either resolution. At full size a
+        // wider kernel removes isolated bright samples on nearby opaque walls.
+        // The orbital deck already averages over the projected footprint.
+        // Fade out the wide filter as the weather systems shrink on screen.
+        float detail = smoothstep(540,1200,target.y);
+        float full = lerp(lerp(.36,.42,detail),1.5,smoothstep(80000,480000,length(eye.xyz)-eye.w));
+        // Fade the native reconstruction kernel to a single sample before
+        // switching to the one-pass orbital shader.
+        full = lerp(full,12,orbit.x);
+        [loop] for(int j=-2;j<=2;j++) [loop] for(int i=-2;i<=2;i++) {
+            int2 pix = clamp(center+int2(i,j),0,maxPix);
+            float4 g = info.Load(int3(pix,0));
+            float delta = abs(z-g.x)/max(1,min(z,g.x));
+            float2 filter = float2(i,j)-uv;
+            float4 sampleCloud = cloud.Load(int3(pix,0));
+            float k = exp2(-full*dot(filter,filter));
+            float surfaceWeight = k/(1+min(delta,1000)*24);
+            shade += surfaceWeight*g.y;
+            shadeWeight += surfaceWeight;
+            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
+            k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
             // A rim has a consistent direction across the footprint.
             // Randomly scattered highlights have variance but little
             // net slope. Only narrow the filter for coherent edges.
@@ -2904,17 +3004,41 @@ float4 Resolve(Raster r) : SV_Target {
             float tight = k*k*k;
             inner += tight*sampleCloud;
             innerWeight += tight;
+            sum += k*sampleCloud;
+            weight += k;
         }
-        sum += k*sampleCloud;
-        weight += k;
-    }
-    sum /= max(weight,1e-6);
-    if (options.x==1 && innerWeight>.001) {
-        float avg = dot(sum.rgb,float3(.21,.72,.07));
-        float variance = max(0,second/weight-avg*avg);
-        float strength = dot(gradient,gradient)/(weight*weight);
-        float coherence = smoothstep(.28,.98,strength/(.00021+variance));
-        sum = lerp(sum,inner/innerWeight,coherence*detail*.8);
+        sum /= max(weight,1e-6);
+        if (innerWeight>.001) {
+            float avg = dot(sum.rgb,float3(.21,.72,.07));
+            float variance = max(0,second/weight-avg*avg);
+            float strength = dot(gradient,gradient)/(weight*weight);
+            float coherence = smoothstep(.28,.98,strength/(.00021+variance));
+            sum = lerp(sum,inner/innerWeight,coherence*detail*.8);
+        }
+    } else {
+        // Widen the existing footprint for noisy, thin wisps only.
+        float lowBudget = orbit.z>=3 ? 1-smoothstep(48,80,style.y) : 0;
+        [unroll] for(int j=-1;j<=1;j++) [unroll] for(int i=-1;i<=1;i++) {
+            int2 pix = clamp(center+int2(i,j),0,maxPix);
+            float4 g = info.Load(int3(pix,0));
+            float delta = abs(z-g.x)/max(1,min(z,g.x));
+            float2 filter = float2(i,j)-uv;
+            float4 sampleCloud = cloud.Load(int3(pix,0));
+            float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
+            radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
+            radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
+            float k = exp2(-radius*dot(filter,filter));
+            float surfaceWeight = k/(1+min(delta,1000)*24);
+            shade += surfaceWeight*g.y;
+            shadeWeight += surfaceWeight;
+            // When dense cloud sits well in front of both surfaces, a depth
+            // discontinuity behind it should only affect the ground shadow.
+            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,min(z,g.x))) : 0;
+            k = lerp(surfaceWeight,k,foreground*smoothstep(.65,.95,sampleCloud.a));
+            sum += k*sampleCloud;
+            weight += k;
+        }
+        sum /= max(weight,1e-6);
     }
     shade /= max(shadeWeight,1e-6);
     if (weight<.0001 && z<layer.x*.7) { sum=0; shade=0; }
