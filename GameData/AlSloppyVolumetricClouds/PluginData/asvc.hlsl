@@ -1354,7 +1354,9 @@ Result Volume(Raster r) {
     else start = max(start,inner.y);
     if (end <= start) return o;
 
-    float footprint = start*2*length(dy.xyz)*options.x/target.y;
+    // Base distant LOD on the display pixel (matching Orbit()), so changing
+    // divisor does not prematurely shrink step budget or swap to distantDeck.
+    float footprint = start*2*length(dy.xyz)/target.y;
     // Fade out unresolved ray detail before switching entirely to
     // the filtered deck. Keep near and grazing flight views unchanged.
     float lod = smoothstep(95,650,footprint/style.x);
@@ -1398,6 +1400,9 @@ Result Volume(Raster r) {
     // bracket the layer. Randomly moving the interval grid also moves
     // its weather anchors by kilometres during a zoom without history.
     float overhead = smoothstep(ceiling(),2*ceiling(),height);
+    // Keep low-deck step concentration continuous above ceiling() on
+    // planet-hitting rays until distantDeck takes over (zero extra samples).
+    float deckBias = descent + overhead * (1-smoothstep(-.115,-.042,slope)) * step(0,inner.x) * (1-smoothstep(.35,.75,lod));
     jitter = lerp(jitter,.5,descent*.91);
     phase = lerp(phase,.5,descent*.58);
     jitter = lerp(jitter,.5,.965*overhead);
@@ -1460,12 +1465,12 @@ Result Volume(Raster r) {
     float3 radiance = 0;
     [loop] for(int i=0;i<(int)style.y && t<end;i++) {
         float u = rayFraction(i+1,stepCount,shift,bias,close,warp,anchor,nearRate);
-        u += .46*descent*u*(1-u);
+        u += .46*deckBias*u*(1-u);
         float next = min(end,start + nearBoundary(i+1,extent*u + tail*pow(u,8),stable));
         float stride = max(next-t,0);
         if ((i&3)==0) {
             float boundary = rayFraction(i+4,stepCount,shift,bias,close,warp,anchor,nearRate);
-            boundary += .46*descent*boundary*(1-boundary);
+            boundary += .46*deckBias*boundary*(1-boundary);
             ta = tb;
             wa = wb;
             tb = start + nearBoundary(i+4,extent*boundary + tail*pow(boundary,8),stable);
@@ -1488,7 +1493,7 @@ Result Volume(Raster r) {
         // of cloud. Split those intervals before deciding they are empty.
         samples = max(samples,min(5,(int)ceil(descent*stride/(155*style.x))));
         float ds = stride/samples;
-        float travel = 0, opacity = 0;
+        float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
         bool needFine = transmission>.15;
         [loop] for (int j=0;j<samples;j++) {
             float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
@@ -1509,14 +1514,25 @@ Result Volume(Raster r) {
                     float pos = t+j*ds+(k+.25+.5*phase)*sub;
                     float3 x = p+d*pos;
                     float local = density(x,flightHeight(x,pos,slope,height),w,sampleT<70000 || overhead<.5,cell);
-                    float weight = (1-opacity)*(1-exp(-local*sub*layer.w));
+                    float remain = 1-opacity;
+                    float weight = remain*(1-exp(-local*sub*layer.w));
+                    // Weight the lighting evaluation point by front-surface
+                    // transmittance so coarse strides do not drag sunlit crowns
+                    // deep into shadow or sweep contour rings during zoom.
+                    float lw = weight*remain;
                     travel += pos*weight;
+                    litTravel += pos*lw;
+                    litWeight += lw;
                     opacity += weight;
                     if (opacity>.96) break;
                 }
             } else if (rho>0) {
-                float weight = (1-opacity)*(1-exp(-rho*ds*layer.w));
+                float remain = 1-opacity;
+                float weight = remain*(1-exp(-rho*ds*layer.w));
+                float lw = weight*remain;
                 travel += sampleT*weight;
+                litTravel += sampleT*lw;
+                litWeight += lw;
                 opacity += weight;
             }
             if (opacity>.96) break;
@@ -1524,17 +1540,18 @@ Result Volume(Raster r) {
         t = next;
         if (opacity>0) {
             float hit = travel/opacity;
-            float3 q = p+d*hit;
+            float litHit = litWeight>1e-7 ? litTravel/litWeight : hit;
+            float3 q = p+d*litHit;
             float h = altitude(q);
-            float4 w = lerp(wa,wb,saturate((hit-ta)*invSpan));
-            float airPath = lerp(hit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
+            float4 w = lerp(wa,wb,saturate((litHit-ta)*invSpan));
+            float airPath = lerp(litHit, min(30000,3600/max(.07,abs(dot(normalize(q),d)))),above);
             // Share a light ray across adjacent samples inside the same
             // lobe. Keep the first visible surface and separated banks fresh.
             // In the deck the first lit sample can be much brighter than
             // the adjacent interior. Reusing it biases the entire ray.
-            if (orbit.z<2 || inside>0 || hit-lastLit>style.x*lerp(75,235,1-transmission)) {
+            if (orbit.z<2 || inside>0 || litHit-lastLit>style.x*lerp(75,235,1-transmission)) {
                 radiance = lighting(q,h,w,mu,airPath,cell,lerp(frac(jitter+phase),.5,overhead));
-                lastLit = hit;
+                lastLit = litHit;
             }
             float hitWeight = transmission*opacity;
             light += radiance*hitWeight;

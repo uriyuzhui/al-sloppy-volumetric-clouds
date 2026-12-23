@@ -115,7 +115,8 @@ struct LightState {
     bool bound = false, bounce = false;
     int active = 0, build = -1, slices = 0;
     LightBasis activeBasis, buildBasis;
-    float phase = 0, blend = 0, sun[3] = {};
+    float activePhase = 0, activeBlend = 0, activeSun[3] = {};
+    float buildPhase = 0, buildBlend = 0, buildSun[3] = {};
     float layer[4] = {}, stormTop = 0, scale = 0, radius = 0, earth = 0;
 };
 static LightBasis makeLightBasis(const float* cam, float span) {
@@ -653,26 +654,49 @@ struct Renderer {
                 p.options[3] != next.stormTop || p.style[0] != next.scale ||
                 p.camera[3] != next.radius || p.temporal[3] != next.earth ||
                 (p.effects[1] > 0.f) != next.bounce;
-            float ds = (p.sun[0]-next.sun[0])*(p.sun[0]-next.sun[0])
-                     + (p.sun[1]-next.sun[1])*(p.sun[1]-next.sun[1])
-                     + (p.sun[2]-next.sun[2])*(p.sun[2]-next.sun[2]);
-            bool bigJump = (next.bound || next.build >= 0) &&
-                (fabsf(p.style[2]-next.phase) > .05f || ds > .01f);
-            bool hardReset = earthReset || skipped || structural || bigJump;
+            auto sunDist2 = [&](const float* s) {
+                return (p.sun[0]-s[0])*(p.sun[0]-s[0])
+                     + (p.sun[1]-s[1])*(p.sun[1]-s[1])
+                     + (p.sun[2]-s[2])*(p.sun[2]-s[2]);
+            };
+            bool hardReset = earthReset || skipped || structural;
             if (hardReset) {
                 next.bound=false; next.build=-1; next.slices=0;
-            } else if (next.bound && lightDrifted(p.camera, next.activeBasis, .38f*lightExtent)) {
-                next.bound=false;
+            } else if (next.bound) {
+                // Drop the active volume if its own weather/sun/anchor has
+                // drifted too far (never sample an hours-old volume in time warp).
+                bool activeBad = lightDrifted(p.camera, next.activeBasis, .38f*lightExtent) ||
+                    fabsf(p.style[2]-next.activePhase) > .035f ||
+                    sunDist2(next.activeSun) > .01f ||
+                    fabsf(p.orbit[1]-next.activeBlend) > .08f;
+                if (activeBad) next.bound=false;
             }
             const LightBasis& refBasis = next.build >= 0 ? next.buildBasis : next.activeBasis;
+            float refPhase = next.build >= 0 ? next.buildPhase : next.activePhase;
+            float refBlend = next.build >= 0 ? next.buildBlend : next.activeBlend;
+            const float* refSun = next.build >= 0 ? next.buildSun : next.activeSun;
+            // Relax thresholds while a 6-frame rebuild is already in flight so
+            // steady cruise or time warp finishes fresh volumes instead of
+            // restarting forever.
             float driftLimit = next.build >= 0 ? .34f*lightExtent : .18f*lightExtent;
+            float phaseLimit = next.build >= 0 ? .06f : .015f;
+            float sunLimit   = next.build >= 0 ? .01f : 1e-4f;
+            float blendLimit = next.build >= 0 ? .08f : .02f;
             bool drifted = (next.bound || next.build >= 0) &&
                 lightDrifted(p.camera, refBasis, driftLimit);
             bool stale = (next.bound || next.build >= 0) &&
-                (fabsf(p.style[2]-next.phase) > .015f || ds > 1e-4f ||
-                 fabsf(p.orbit[1]-next.blend) > .02f);
-            bool restart = (!next.bound && next.build < 0) || drifted || stale;
-            if (restart) {
+                (fabsf(p.style[2]-refPhase) > phaseLimit ||
+                 sunDist2(refSun) > sunLimit ||
+                 fabsf(p.orbit[1]-refBlend) > blendLimit);
+            // During extreme time warp (>0.004 phase/frame -> >0.024 across 6 frames),
+            // avoid burning build work on a volume that will already be stale on publish.
+            float phaseRate = (!hardReset && hadHistory && id == lastId + 1)
+                ? fabsf(p.style[2] - previous.style[2]) : 0.f;
+            bool extremeWarp = phaseRate > .005f;
+            bool restart = !extremeWarp && ((!next.bound && next.build < 0) || drifted || stale);
+            if (extremeWarp) {
+                next.bound = false; next.build = -1; next.slices = 0;
+            } else if (restart) {
                 float anchor[4] = { p.camera[0], p.camera[1], p.camera[2], p.camera[3] };
                 if (!hardReset && hadHistory && id == lastId + 1) {
                     float dx = p.camera[0] - previous.camera[0];
@@ -687,8 +711,8 @@ struct Renderer {
                     }
                 }
                 next.buildBasis = makeLightBasis(anchor, lightSpan);
-                next.phase=p.style[2]; next.blend=p.orbit[1];
-                next.sun[0]=p.sun[0]; next.sun[1]=p.sun[1]; next.sun[2]=p.sun[2];
+                next.buildPhase=p.style[2]; next.buildBlend=p.orbit[1];
+                next.buildSun[0]=p.sun[0]; next.buildSun[1]=p.sun[1]; next.buildSun[2]=p.sun[2];
                 memcpy(next.layer, p.layer, sizeof next.layer);
                 next.stormTop=p.options[3]; next.scale=p.style[0];
                 next.radius=p.camera[3]; next.earth=p.temporal[3];
@@ -733,6 +757,9 @@ struct Renderer {
             if (next.slices>=lightD) {
                 next.active=next.build;
                 next.activeBasis=next.buildBasis;
+                next.activePhase=next.buildPhase;
+                next.activeBlend=next.buildBlend;
+                for (int i=0;i<3;i++) next.activeSun[i]=next.buildSun[i];
                 next.bound=true; next.build=-1; next.slices=0;
             }
         }
