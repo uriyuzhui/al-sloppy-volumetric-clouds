@@ -128,14 +128,19 @@ cbuffer Geography : register(b2) {
     float4 longitudeZero, northPole, longitudeEast; // .w: replayMode, stormCount, 1/replayH
     float4 stormCore[8]; // xyz = geo unit center, w = peak wind (m/s)
     float4 stormAxis[8]; // xyz = shear tangent axis, w = eye radius (km)
+    float4 replayTime;   // x = blend, y = dtSeconds, z = hasAux, w = animPhase
 };
 Texture2D<float4> orbitalDetail : register(t10);
 Texture2D<float4> layers0 : register(t12);
 Texture2D<float4> state0 : register(t13);
 Texture2D<float4> layers1 : register(t14);
 Texture2D<float4> state1 : register(t15);
-Texture2D<float4> replaySem : register(t18);  // R=closed, G=open, B=streets, A=convMid
-Texture2D<float4> replayVert : register(t19); // R=lowBase/3km, G=lowTop/4.5km, B=conn, A=cirrus
+Texture2D<float4> replaySem : register(t18);   // R=closed, G=open, B=streets, A=convMid
+Texture2D<float4> replayVert : register(t19);  // R=lowBase/3km, G=lowTop/4.5km, B=conn, A=cirrus
+Texture2D<float4> replaySem1 : register(t21);  // ASVR v2 slot B semantics
+Texture2D<float4> replayVert1 : register(t22); // ASVR v2 slot B vertical
+Texture2D<float4> replayAux0 : register(t23);  // ASVR v2 slot A: u_high, v_high, surf_rh, sqrt(rain)
+Texture2D<float4> replayAux1 : register(t24);  // ASVR v2 slot B aux
 
 #ifdef ASVC_REPLAY
 bool isReplay() { return true; }
@@ -152,6 +157,109 @@ float2 geoUV(float3 n) {
     float lon = dot(n.xz,n.xz)<1e-12 ? 0 : atan2(n.z,n.x);
     return float2(.5+lon/6.28318530718,clamp(.5-asin(clamp(n.y,-1,1))/3.14159265,edge,1-edge));
 }
+
+#ifdef ASVC_REPLAY
+float2 geoUVEdge(float3 n, float edge) {
+    float lon = dot(n.xz, n.xz) < 1e-12 ? 0 : atan2(n.z, n.x);
+    return float2(.5 + lon / 6.28318530718, clamp(.5 - asin(clamp(n.y, -1, 1)) / 3.14159265, edge, 1.0 - edge));
+}
+
+float3 uvToGeo(float2 uv) {
+    float lon = (uv.x - .5) * 6.28318530718;
+    float lat = (.5 - uv.y) * 3.14159265359;
+    float cl = cos(lat);
+    return float3(cl * cos(lon), sin(lat), cl * sin(lon));
+}
+
+float3 advectSphere(float3 gn, float2 uvMs, float dtSec) {
+    float3 gE = cross(gn, float3(0, 1, 0));
+    float eLen = length(gE);
+    gE = eLen > 1e-4 ? gE / eLen : float3(0, 0, 1);
+    float3 gN = cross(gE, gn);
+    // Clamp max displacement so polar/extreme wind steps stay smooth on the sphere
+    float2 disp = clamp(uvMs * dtSec, -480000.0, 480000.0) / 6371000.0;
+    return normalize(gn + gE * disp.x + gN * disp.y);
+}
+
+// Smooth log-odds blend reduces double-exposure greying between sparse keyframes.
+float3 blendOccupancy(float3 a, float3 b, float t) {
+    float3 ac = clamp(a, .004, .996);
+    float3 bc = clamp(b, .004, .996);
+    float3 la = log(ac / (1.0 - ac));
+    float3 lb = log(bc / (1.0 - bc));
+    float3 lo = rcp(1.0 + exp(-lerp(la, lb, t)));
+    return saturate(lerp(lerp(a, b, t), lo, .55));
+}
+
+struct BlendOut {
+    float4 a : SV_Target0;
+    float4 b : SV_Target1;
+};
+
+BlendOut BlendReplayHi(Raster r) {
+    float3 gn = uvToGeo(r.uv);
+    float edgeHi = .5 * max(1e-4, longitudeEast.w);
+    float edgeLo = .5 * max(1e-4, replayTime.w);
+    float2 uvLo = float2(r.uv.x, clamp(r.uv.y, edgeLo, 1.0 - edgeLo));
+    float t = replayTime.x;
+    float dt = replayTime.y;
+    float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
+    float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
+    float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
+    float4 x0 = replayTime.z > .5 ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+    float4 x1 = replayTime.z > .5 ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+    float2 wHigh = replayTime.z > .5 ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
+    float2 wMid = lerp(wLow, wHigh, .55);
+    float2 uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeHi);
+    float2 uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeHi);
+    float2 uv0M = geoUVEdge(advectSphere(gn, -wMid,  dt * t), edgeHi);
+    float2 uv1M = geoUVEdge(advectSphere(gn,  wMid,  dt * (1.0 - t)), edgeHi);
+    float2 uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeHi);
+    float2 uv1H = geoUVEdge(advectSphere(gn,  wHigh, dt * (1.0 - t)), edgeHi);
+    float4 l0L = layers0.SampleLevel(wrapLinear, uv0L, 0);
+    float4 l1L = layers1.SampleLevel(wrapLinear, uv1L, 0);
+    float4 l0M = layers0.SampleLevel(wrapLinear, uv0M, 0);
+    float4 l1M = layers1.SampleLevel(wrapLinear, uv1M, 0);
+    float4 l0H = layers0.SampleLevel(wrapLinear, uv0H, 0);
+    float4 l1H = layers1.SampleLevel(wrapLinear, uv1H, 0);
+    float3 cov = blendOccupancy(float3(l0L.r, l0M.g, l0H.b), float3(l1L.r, l1M.g, l1H.b), t);
+    float lwp = sqrt(lerp(l0L.a * l0L.a, l1L.a * l1L.a, t));
+    float4 semL = lerp(replaySem.SampleLevel(wrapLinear, uv0L, 0), replaySem1.SampleLevel(wrapLinear, uv1L, 0), t);
+    float  semC = lerp(replaySem.SampleLevel(wrapLinear, uv0M, 0).a, replaySem1.SampleLevel(wrapLinear, uv1M, 0).a, t);
+    BlendOut o;
+    o.a = float4(cov, lwp);
+    o.b = float4(semL.rgb, semC);
+    return o;
+}
+
+BlendOut BlendReplayLo(Raster r) {
+    float3 gn = uvToGeo(r.uv);
+    float edgeLo = .5 * max(1e-4, replayTime.w);
+    float2 uvLo = float2(r.uv.x, clamp(r.uv.y, edgeLo, 1.0 - edgeLo));
+    float t = replayTime.x;
+    float dt = replayTime.y;
+    float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
+    float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
+    float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
+    float4 x0 = replayTime.z > .5 ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+    float4 x1 = replayTime.z > .5 ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+    float2 wHigh = replayTime.z > .5 ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
+    float2 uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeLo);
+    float2 uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeLo);
+    float2 uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeLo);
+    float2 uv1H = geoUVEdge(advectSphere(gn,  wHigh, dt * (1.0 - t)), edgeLo);
+    float4 st0 = state0.SampleLevel(wrapLinear, uv0L, 0);
+    float4 st1 = state1.SampleLevel(wrapLinear, uv1L, 0);
+    float4 v0L = replayVert.SampleLevel(wrapLinear, uv0L, 0);
+    float4 v1L = replayVert1.SampleLevel(wrapLinear, uv1L, 0);
+    float  v0H = replayVert.SampleLevel(wrapLinear, uv0H, 0).a;
+    float  v1H = replayVert1.SampleLevel(wrapLinear, uv1H, 0).a;
+    BlendOut o;
+    o.a = lerp(st0, st1, t);
+    o.b = float4(lerp(v0L.rgb, v1L.rgb, t), lerp(v0H, v1H, t));
+    return o;
+}
+#endif
 
 // RGBA8 maps store layer fractions, sqrt(liquid), sqrt(ice), sqrt(energy)
 // and two wind components. Decode the nonlinear channels before blending.
@@ -464,19 +572,22 @@ float4 bakeReplayAtlas(float3 gn) {
     warpHigh -= gnSwirl * dot(warpHigh, gnSwirl);
     float3 gnHigh = normalize(gnSwirl + warpHigh);
 
-    // Sample ERA5 360x180 fields independently for Low, Mid, and High levels
-    float4 layLow  = layers0.SampleLevel(wrapLinear, geoUV(gnLow), 0);
-    float4 semLow  = replaySem.SampleLevel(wrapLinear, geoUV(gnLow), 0);
-    float4 vertLow = replayVert.SampleLevel(wrapLinear, geoUV(gnLow), 0);
+    // Sample ERA5 fields independently for Low, Mid, and High levels (pre-blended in ASVR v2)
+    float2 uvLow  = geoUV(gnLow);
+    float4 layLow  = layers0.SampleLevel(wrapLinear, uvLow, 0);
+    float4 semLow  = replaySem.SampleLevel(wrapLinear, uvLow, 0);
+    float4 vertLow = replayVert.SampleLevel(wrapLinear, uvLow, 0);
 
-    float4 layMid  = layers0.SampleLevel(wrapLinear, geoUV(gnMid), 0);
-    float4 stMid   = state0.SampleLevel(wrapLinear, geoUV(gnMid), 0);
-    float4 semMid  = replaySem.SampleLevel(wrapLinear, geoUV(gnMid), 0);
-    float4 vertMid = replayVert.SampleLevel(wrapLinear, geoUV(gnMid), 0);
+    float2 uvMid  = geoUV(gnMid);
+    float4 layMid  = layers0.SampleLevel(wrapLinear, uvMid, 0);
+    float4 stMid   = state0.SampleLevel(wrapLinear, uvMid, 0);
+    float4 semMid  = replaySem.SampleLevel(wrapLinear, uvMid, 0);
+    float4 vertMid = replayVert.SampleLevel(wrapLinear, uvMid, 0);
 
-    float4 layHigh  = layers0.SampleLevel(wrapLinear, geoUV(gnHigh), 0);
-    float4 stHigh   = state0.SampleLevel(wrapLinear, geoUV(gnHigh), 0);
-    float4 vertHigh = replayVert.SampleLevel(wrapLinear, geoUV(gnHigh), 0);
+    float2 uvHigh  = geoUV(gnHigh);
+    float4 layHigh  = layers0.SampleLevel(wrapLinear, uvHigh, 0);
+    float4 stHigh   = state0.SampleLevel(wrapLinear, uvHigh, 0);
+    float4 vertHigh = replayVert.SampleLevel(wrapLinear, uvHigh, 0);
 
     float lwpLow  = layLow.a * layLow.a;
     float lwpMid  = layMid.a * layMid.a;
@@ -904,15 +1015,15 @@ float3 earthOffset(float3 n) {
 float4 earthWeather(float3 n) {
     float3 gn = geographic(n);
     float4 layers,state;
-    earthSample(gn,orbit.y,layers,state);
 #ifdef ASVC_REPLAY
-    float2 uv = geoUV(gn);
-    float4 sem = replaySem.SampleLevel(wrapLinear,uv,0);
-    float4 vert = replayVert.SampleLevel(wrapLinear,uv,0);
+    earthSample(gn,orbit.y,layers,state);
     float3 q = gn*(6371.0/82.0);
     float4 field0 = noise3(q);
     float bank = field0.a-.5;
     float pockets = noise3(q.zxy*2.31+.14*(field0.abr-.5)).b-.5;
+    float2 ruv = geoUV(gn);
+    float4 sem = replaySem.SampleLevel(wrapLinear, ruv, 0);
+    float4 vert = replayVert.SampleLevel(wrapLinear, ruv, 0);
     // Typed ERA5 replay flight path (compiled cleanly without legacy ALU)
     float w0 = sem.r, w1 = sem.g, w3 = sem.b, w2 = saturate(1-w0-w1-w3);
     float mod = w0*(.65*bank+.35*pockets) + w1*(1.35*pockets+.75*bank) + (w2+w3)*(1.15*bank+.85*pockets);
@@ -932,6 +1043,7 @@ float4 earthWeather(float3 n) {
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
     return float4(coverR,stableR,baseR,upperR);
 #else
+    earthSample(gn,orbit.y,layers,state);
     float3 q = n*(eye.w/83000);
     float4 field0 = noise3(q);
     float bank = field0.a-.5;

@@ -294,6 +294,7 @@ struct Renderer {
     Target atlas[2], preview;
     int readyStrips[2]={};
     int64_t epoch[2]={INT64_MIN,INT64_MIN};
+    int64_t readyBucket=INT64_MIN;
     float atlasKey[3]={};
     Target sunlight, color, meta, history[2], ranges[2];
     Volume lightVolume[2];
@@ -305,22 +306,27 @@ struct Renderer {
     void resetHistory() {
         age=0;
         epoch[0]=epoch[1]=INT64_MIN;
+        readyBucket=INT64_MIN;
         stillFrames=0;
         lights=LightState{};
     }
 
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
         const bool rep = provider && provider->replayMode;
-        Ref<ID3D11PixelShader> generator, gAtlas;
+        Ref<ID3D11PixelShader> generator, gAtlas, bHi, bLo;
         if (provider && !rep) {
             Ref<ID3DBlob> code;
             if (!compile(src,"WeatherProbe","ps_5_0",code,false)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
         if (rep) {
-            Ref<ID3DBlob> code;
-            if (!compile(src,"GlobalAtlas","ps_5_0",code,true)) return false;
+            Ref<ID3DBlob> code, bh, bl;
+            if (!compile(src,"GlobalAtlas","ps_5_0",code,true)
+                || !compile(src,"BlendReplayHi","ps_5_0",bh,true)
+                || !compile(src,"BlendReplayLo","ps_5_0",bl,true)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gAtlas.p));
+            CHECK(device->CreatePixelShader(bh->GetBufferPointer(),bh->GetBufferSize(),nullptr,&bHi.p));
+            CHECK(device->CreatePixelShader(bl->GetBufferPointer(),bl->GetBufferSize(),nullptr,&bLo.p));
         }
         Ref<ID3DBlob> v, m, a, r, t, b, o, d, f, l;
         if (!compile(src,"Triangle","vs_5_0",v,rep)
@@ -354,10 +360,15 @@ struct Renderer {
         globalAtlas.take(gAtlas);
         if (provider) {
             provider->generate.take(generator);
+            provider->blendHi.take(bHi);
+            provider->blendLo.take(bLo);
+            provider->blendedK0=provider->blendedK1=UINT32_MAX;
+            provider->blendedT=-1.f;
             provider->schedule={};
             provider->detailReady=false;
         }
         epoch[0]=epoch[1]=INT64_MIN;
+        readyBucket=INT64_MIN;
         age=0;
         lights=LightState{};
         return true;
@@ -481,14 +492,26 @@ struct Renderer {
     // for static ERA5 replay, with automatic fallback to 8192x4096 on lower-VRAM GPUs.
     // Bakes 2 strips/frame (32 frames total); serves an instant 2048x1024 preview on frame 1.
     int replayAtlasSize = 8192;
-    bool prepareReplayAtlas(Params& p) {
+    bool prepareReplayAtlas(Params& p, double time) {
         int replaySize = replayAtlasSize;
         int replayStrips = replaySize >= 8192 ? 64 : 32;
-        const int64_t replayTag = 0x5245504C41590002LL;
-        if (epoch[0] != replayTag) {
-            epoch[0] = replayTag;
+        int64_t targetEpoch = earth->replayV2 ? (int64_t)floor(time / 900.0) : 0x5245504C41590002LL;
+        bool epochChanged = (epoch[0] != targetEpoch);
+        bool fastJump = earth->replayV2 && epochChanged && readyBucket != INT64_MIN && llabs(targetEpoch - readyBucket) > 4;
+        if (epochChanged) {
+            epoch[0] = targetEpoch;
             readyStrips[0] = 0;
             epoch[1] = INT64_MIN; // preview not yet baked
+            if (fastJump) readyBucket = INT64_MIN;
+        }
+        if (fastJump) {
+            if (!bakeStrip(p,preview,1024,0,1,0.f)) return false;
+            epoch[1] = targetEpoch;
+            ID3D11ShaderResourceView* maps[2]={preview.read.p,preview.read.p};
+            p.orbit[1]=0.f;
+            p.orbit[3]=1024.f/1536.f;
+            ctx->PSSetShaderResources(8,2,maps);
+            return true;
         }
         if (readyStrips[0] < replayStrips) {
             for (int k=0; k<2 && readyStrips[0]<replayStrips; k++) {
@@ -502,12 +525,14 @@ struct Renderer {
                 }
                 ++readyStrips[0];
             }
+            if (readyStrips[0] >= replayStrips) readyBucket = targetEpoch;
         }
         ID3D11ShaderResourceView* maps[2];
-        if (readyStrips[0] < replayStrips) {
-            if (epoch[1] != replayTag) {
+        bool haveComplete = (readyStrips[0] >= replayStrips) || (earth->replayV2 && readyBucket != INT64_MIN);
+        if (!haveComplete) {
+            if (epoch[1] != targetEpoch) {
                 if (!bakeStrip(p,preview,1024,0,1,0.f)) return false;
-                epoch[1] = replayTag;
+                epoch[1] = targetEpoch;
             }
             maps[0]=maps[1]=preview.read.p;
             p.orbit[1]=0.f;
@@ -539,6 +564,7 @@ struct Renderer {
         if (memcmp(key,atlasKey,sizeof key)) {
             memcpy(atlasKey,key,sizeof key);
             epoch[0]=epoch[1]=INT64_MIN;
+            readyBucket=INT64_MIN;
         }
         if (request && step.first==asvc_weather::Schedule::preview) {
             p.orbit[3]=0; // sample the complete geographic preview directly
@@ -746,15 +772,17 @@ struct Renderer {
         if (earthReset) {
             age=0;
             // In static replay mode keep the baked 8192x4096 global atlas cached across scene switches!
-            if (!(request && earth && earth->replayMode))
+            if (!(request && earth && earth->replayMode)) {
                 epoch[0]=epoch[1]=INT64_MIN;
+                readyBucket=INT64_MIN;
+            }
         }
         if (request) {
             p.temporal[3]=earth->replayMode ? float(earth->replayH) : (previewEarth ? 90.f : 360.f);
             p.orbit[1]=step.blend;
-            // Ensure the 8192x4096 replay atlas is always baked/bound for both orbit and distantDeck() in flight.
+            // Ensure the replay atlas is baked/bound for both orbit and distantDeck() in flight.
             if (earth->replayMode)
-                prepareReplayAtlas(p);
+                prepareReplayAtlas(p, request->time);
         }
         bool hadHistory = age > 0;
         bool historyReset = !filter || !age || id!=lastId+1 || !continues(p);
@@ -778,7 +806,7 @@ struct Renderer {
         UINT stride=1;
         // Stored-field stages retire the moving sub-grid; the legacy sparse
         // path stays available through Configure(0) for A/B captures.
-        bool slow=request ? (earth->replayMode || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5)) :
+        bool slow=request ? ((earth->replayMode && !earth->replayV2) || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5)) :
             fabsf(p.style[2]-previous.style[2])<.00015f;
         // A pure FOV zoom keeps the eye and forward axis fixed while the view
         // basis scales. The sparse sub-grid then mixes observations from older
@@ -1066,6 +1094,8 @@ static void __stdcall drawEvent(int id) {
         if (renderer.earth) {
             renderer.earth->schedule={};
             renderer.earth->detailReady=false;
+            renderer.earth->blendedK0=renderer.earth->blendedK1=UINT32_MAX;
+            renderer.earth->blendedT=-1.f;
         }
         renderer.epoch[0]=renderer.epoch[1]=INT64_MIN;
         renderer.age=0;
@@ -1106,6 +1136,28 @@ API void* SetupEarth(ID3D11Resource* anchor,const void* bytes,const char* src,co
     renderer.clearEarth();
     renderer.earth=candidate;
     return (void*)drawEvent;
+}
+API void* SetupEarthFile(ID3D11Resource* anchor,const void* bytes,const char* src,const char* path) {
+    Guard lock;
+    if (!src || !path || !path[0]) return nullptr;
+    void* memory=malloc(sizeof(EarthProvider));
+    if (!memory) return nullptr;
+    auto* candidate=new (memory) EarthProvider;
+    Ref<ID3D11Device> device;
+    anchor->GetDevice(&device.p);
+    if (!candidate->initFile(device.p,path) || !setup(anchor,bytes,src,candidate)) {
+        candidate->~EarthProvider();
+        free(memory);
+        return nullptr;
+    }
+    renderer.clearEarth();
+    renderer.earth=candidate;
+    return (void*)drawEvent;
+}
+API int SampleAtmosphere(double latDeg,double lonDeg,double altM,float* out8) {
+    Guard lock;
+    if (!ready || !renderer.earth || !out8) return 0;
+    return renderer.earth->sampleAtmosphere(latDeg,lonDeg,altM,out8) ? 1 : 0;
 }
 API int Reload(const char* src) {
     Guard lock;

@@ -1,0 +1,528 @@
+"""Pack and inspect hybrid-resolution seekable ERA5 replay containers (`ASVR` v2).
+
+Supports configurable per-map resolution so grid/channel trade-offs can be tuned later:
+  Map 0 (layers):    RGBA8 [low_cover, mid_cover, high_cover, sqrt(lwp)]
+  Map 1 (state):     RGBA8 [sqrt(iwp), sqrt(cape/4000), u_low(+-32m/s), v_low(+-32m/s)]
+  Map 2 (semantics): RGBA8 [closed_w, open_w, streets_w, conv_mid_w]
+  Map 3 (vertical):  RGBA8 [low_base/3km, low_top/4.5km, connectivity, cirrus_w]
+  Map 4 (aux):       RGBA8 [u_high(+-50m/s), v_high(+-50m/s), surface_rh, sqrt(rain_rate)]
+  Map 5 (thermo):    RGBA8 [t2m(210..330K), rh_upper, t_upper(190..270K), mslp_anom(+-50hPa)]
+
+Usage:
+  python tools/asvr_pack.py --mode 1962-week --out .build/replay/proto_1962_week.asvr
+  python tools/asvr_pack.py --mode static-v2 --hour 48 --out .build/replay/static_v2.asvr
+  python tools/asvr_pack.py --inspect .build/replay/proto_1962_week.asvr
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+DISTILL = REPO.parent / "ksp-volumetric-clouds-fcn3-distill"
+
+np = None
+cv2 = None
+
+
+def _ensure_np():
+    global np
+    if np is None:
+        if (REPO / ".build" / "deps").is_dir():
+            sys.path.insert(0, str(REPO / ".build" / "deps"))
+        import numpy as _np
+        np = _np
+    return np
+
+
+def _ensure_cv2():
+    global cv2
+    if cv2 is None:
+        for _sub in ("src", "scripts", "runs/replay_deps"):
+            _p = str(DISTILL / _sub)
+            if _p not in sys.path:
+                sys.path.insert(0, _p)
+        import cv2 as _cv2
+        cv2 = _cv2
+    return cv2
+
+MAP_IDS = {
+    "layers": 0,
+    "state": 1,
+    "sem": 2,
+    "vert": 3,
+    "aux": 4,
+    "thermo": 5,
+}
+MAP_ORDER = ("layers", "state", "sem", "vert", "aux", "thermo")
+HDR_FMT = "<4s6II2d2Q"  # 64 bytes
+DESC_FMT = "<I2H2I"     # 16 bytes
+ENTRY_FMT = "<Q5I2I32f" # 288 bytes
+
+
+def parse_res(s: str) -> tuple[int, int]:
+    parts = s.lower().split("x")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Expected WxH, got {s!r}")
+    w, h = int(parts[0]), int(parts[1])
+    if w < 8 or h < 4 or w > 4096 or h > 2048:
+        raise argparse.ArgumentTypeError(f"Invalid resolution {w}x{h}")
+    return w, h
+
+
+def _resize(arr: np.ndarray, w: int, h: int) -> np.ndarray:
+    a = arr.astype(np.float32)
+    if a.shape == (h, w):
+        return a
+    return _ensure_cv2().resize(a, (w, h), interpolation=_ensure_cv2().INTER_AREA)
+
+
+def _pack_u8(x: np.ndarray) -> np.ndarray:
+    return np.rint(np.clip(x, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _sat(x: np.ndarray) -> np.ndarray:
+    return np.clip(x, 0.0, 1.0).astype(np.float32)
+
+
+def _geo_xyz(lon_deg: float, lat_deg: float) -> np.ndarray:
+    lon = np.deg2rad(lon_deg)
+    lat = np.deg2rad(lat_deg)
+    c = np.cos(lat)
+    return np.array([c * np.cos(lon), np.sin(lat), c * np.sin(lon)], dtype=np.float32)
+
+
+def _pack_map(channels: list[np.ndarray], res: tuple[int, int]) -> bytes:
+    w, h = res
+    stacked = np.stack([_pack_u8(_resize(c, w, h)) for c in channels], axis=-1)
+    return stacked.tobytes()
+
+
+def _pack_storm_records(storms: list[tuple[np.ndarray, float, np.ndarray, float]]) -> tuple[int, bytes]:
+    recs = []
+    for center, peak, axis, eye_km in storms[:8]:
+        recs.append(struct.pack(
+            "<8f",
+            float(center[0]), float(center[1]), float(center[2]), float(peak),
+            float(axis[0]), float(axis[1]), float(axis[2]), float(eye_km),
+        ))
+    while len(recs) < 8:
+        recs.append(b"\x00" * 32)
+    return min(len(storms), 8), b"".join(recs)
+
+
+def _detect_cyclones_coarse(u10: np.ndarray, v10: np.ndarray, msl_anom: np.ndarray,
+                            lat: np.ndarray, lon: np.ndarray) -> list[tuple[np.ndarray, float, np.ndarray, float]]:
+    """Lightweight vorticity + pressure-depression tracker for 1962 coarse wind/MSLP fields."""
+    # Find deepest low-pressure tropical/subtropical depressions (|lat| < 42 deg)
+    score = -msl_anom.copy()
+    lat_mask = (np.abs(lat) < 42.0)[:, None]
+    speed = np.hypot(u10, v10)
+    score = np.where(lat_mask & (speed > 10.0), score * (0.6 + 0.04 * speed), -1e9)
+    found: list[tuple[float, float, float, float]] = []
+    h, w = score.shape
+    for _ in range(4):
+        idx = int(np.argmax(score))
+        val = float(score.flat[idx])
+        if val < 450.0:  # weak depression gate (Pa * factor)
+            break
+        iy, ix = divmod(idx, w)
+        lon_d = float(lon[ix])
+        lat_d = float(lat[iy])
+        peak = float(np.clip(speed[iy, ix] * 1.6, 18.0, 58.0))
+        eye_km = float(np.clip(14.0 + (peak - 18.0) * 0.25, 12.0, 26.0))
+        found.append((lon_d, lat_d, peak, eye_km))
+        # Suppress within 18 deg
+        for dy in range(-5, 6):
+            yy = iy + dy
+            if 0 <= yy < h:
+                for dx in range(-5, 6):
+                    xx = (ix + dx) % w
+                    score[yy, xx] = -1e9
+    out = []
+    for lon_d, lat_d, peak, eye_km in found:
+        center = _geo_xyz(lon_d, lat_d)
+        lr = np.deg2rad(lon_d)
+        east = np.array([-np.sin(lr), 0.0, np.cos(lr)], dtype=np.float32)
+        out.append((center, peak, east, eye_km))
+    return out
+
+
+def _track_storms(per_frame: list[list[tuple[np.ndarray, float, np.ndarray, float]]]) -> list[list[tuple[np.ndarray, float, np.ndarray, float]]]:
+    """Keep consistent storm slot indices across consecutive frames so interpolation never jumps."""
+    slots: list[tuple[np.ndarray, float, np.ndarray, float] | None] = [None] * 8
+    tracked: list[list[tuple[np.ndarray, float, np.ndarray, float]]] = []
+    for frame in per_frame:
+        new_slots: list[tuple[np.ndarray, float, np.ndarray, float] | None] = [None] * 8
+        used = [False] * len(frame)
+        # Match existing active slots to nearest storm within ~12 deg
+        for si, prev in enumerate(slots):
+            if prev is None:
+                continue
+            best_j, best_dot = -1, 0.978  # cos(12 deg)
+            for j, cand in enumerate(frame):
+                if used[j]:
+                    continue
+                d = float(np.dot(prev[0], cand[0]))
+                if d > best_dot:
+                    best_dot = d
+                    best_j = j
+            if best_j >= 0:
+                new_slots[si] = frame[best_j]
+                used[best_j] = True
+        # Assign unmatched storms to empty slots
+        for j, cand in enumerate(frame):
+            if used[j]:
+                continue
+            for si in range(8):
+                if new_slots[si] is None:
+                    new_slots[si] = cand
+                    break
+        slots = new_slots
+        # Pack compacted up to highest occupied index
+        last = -1
+        for si in range(8):
+            if slots[si] is not None:
+                last = si
+        out_f = []
+        for si in range(last + 1):
+            if slots[si] is not None:
+                out_f.append(slots[si])
+            else:
+                out_f.append((np.array([1.0, 0.0, 0.0], dtype=np.float32), 0.0,
+                              np.array([0.0, 0.0, 1.0], dtype=np.float32), 12.0))
+        tracked.append(out_f)
+    return tracked
+
+
+def write_asvr_v2(out_path: Path, map_res: dict[str, tuple[int, int]],
+                  frames_maps: list[dict[str, list[np.ndarray]]],
+                  frames_storms: list[list[tuple[np.ndarray, float, np.ndarray, float]]],
+                  dt_seconds: int, periodic: bool, codec: str,
+                  epoch_start_ut: float = 0.0) -> dict:
+    assert len(frames_maps) == len(frames_storms)
+    codec_id = 1 if codec == "zlib" else 0
+    flags = 1 if periodic else 0
+    map_descs = []
+    frame_raw_bytes = 0
+    for name in MAP_ORDER:
+        if name not in map_res:
+            continue
+        w, h = map_res[name]
+        map_descs.append((MAP_IDS[name], w, h, 0, 0))
+        frame_raw_bytes += w * h * 4
+
+    header_size = struct.calcsize(HDR_FMT) + len(map_descs) * struct.calcsize(DESC_FMT)
+    cur_offset = header_size
+    entries = []
+    blobs = []
+    map_comp_totals = {name: 0 for name in map_res}
+    map_raw_totals = {name: 0 for name in map_res}
+
+    for fm, fs in zip(frames_maps, frames_storms):
+        parts = []
+        for name in MAP_ORDER:
+            if name not in map_res:
+                continue
+            raw_m = _pack_map(fm[name], map_res[name])
+            parts.append(raw_m)
+            map_raw_totals[name] += len(raw_m)
+            if codec_id == 1:
+                map_comp_totals[name] += len(zlib.compress(raw_m, 6))
+        raw = b"".join(parts)
+        assert len(raw) == frame_raw_bytes
+        comp = zlib.compress(raw, level=6) if codec_id == 1 else raw
+        sc, sbytes = _pack_storm_records(fs)
+        entries.append((cur_offset, len(comp), len(raw), sc, 0, 0, 0, sbytes))
+        blobs.append(comp)
+        cur_offset += len(comp)
+
+    index_offset = cur_offset
+    period_s = float(dt_seconds * len(frames_maps)) if periodic else float(dt_seconds * max(1, len(frames_maps) - 1))
+    hdr_bytes = struct.pack(
+        HDR_FMT,
+        b"ASVR", 2, flags, codec_id,
+        len(frames_maps), dt_seconds, len(map_descs), 0,
+        float(epoch_start_ut), period_s, index_offset, 0,
+    )
+    desc_bytes = b"".join(struct.pack(DESC_FMT, *d) for d in map_descs)
+    idx_bytes = b"".join(
+        struct.pack("<Q6I", e[0], e[1], e[2], e[3], e[4], e[5], e[6]) + e[7]
+        for e in entries
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as f:
+        f.write(hdr_bytes)
+        f.write(desc_bytes)
+        for blob in blobs:
+            f.write(blob)
+        f.write(idx_bytes)
+
+    total_bytes = out_path.stat().st_size
+    n_f = len(frames_maps)
+    return {
+        "path": str(out_path),
+        "format": "ASVR-v2",
+        "codec": codec,
+        "frames": n_f,
+        "dt_seconds": dt_seconds,
+        "periodic": periodic,
+        "maps": {k: f"{v[0]}x{v[1]}" for k, v in map_res.items()},
+        "frame_raw_bytes": frame_raw_bytes,
+        "avg_frame_comp_bytes": round(sum(len(b) for b in blobs) / max(1, n_f)),
+        "total_bytes": total_bytes,
+        "projected_1yr_6h_mib": round((sum(len(b) for b in blobs) / max(1, n_f)) * 1460 / 1048576, 1),
+        "per_map_avg_raw_bytes": {k: round(v / max(1, n_f)) for k, v in map_raw_totals.items()},
+        "per_map_avg_zlib6_bytes": {k: round(v / max(1, n_f)) for k, v in map_comp_totals.items()} if codec_id == 1 else None,
+        "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
+    }
+
+
+def build_1962_week(args: argparse.Namespace) -> dict:
+    _ensure_np()
+    full_dir = DISTILL / "runs" / "loop_1962_1963_365" / "full025"
+    pts_dir = DISTILL / "data" / "points"
+    start = dt.datetime(1962, 7, 16, 0, 0)
+    n_frames = args.frames
+    # Load static land mask (0=ocean, 1=land) if available
+    land_src = DISTILL / "data" / "static.npz"
+    if land_src.exists():
+        st = np.load(land_src)["static"].astype(np.float32)
+        land_48 = np.clip((np.roll(st[0], st.shape[2] // 2, axis=1) - 0.35) / 0.30, 0.0, 1.0)
+        assert land_48[18, 52] > 0.7 and land_48[24, 10] < 0.15, "land_48 longitude alignment check failed"
+    else:
+        land_48 = np.zeros((48, 96), dtype=np.float32)
+
+    frames_maps = []
+    raw_storms = []
+    aligned_checked = False
+
+    for i in range(n_frames):
+        ts = start + dt.timedelta(hours=6 * i)
+        stem = ts.strftime("%Y-%m-%dT%H")
+        f_cov = full_dir / f"{stem}.npy"
+        f_npz = pts_dir / f"{stem}.npz"
+        if not f_cov.exists() or not f_npz.exists():
+            raise FileNotFoundError(f"Missing 1962 data for {stem}: {f_cov.exists()=}, {f_npz.exists()=}")
+
+        cov = np.load(f_cov).astype(np.float32) / 255.0  # (4, 721, 1440): low, mid, high, total
+        # Drop duplicate South Pole row (721 -> 720) and roll 0..360 -> -180..+180 lon
+        cov = np.roll(cov[:, :720, :], 720, axis=2)
+        npz = np.load(f_npz)
+        fld = npz["fields"].astype(np.float32)  # (13, 48, 96)
+        lat = npz["latitude"].astype(np.float32)
+        lon = npz["longitude"].astype(np.float32)
+
+        # Verify/assert longitude alignment between rolled full025 and npz once on frame 0
+        if not aligned_checked:
+            _cv2 = _ensure_cv2()
+            c0_48 = _cv2.resize(cov[0], (96, 48), interpolation=_cv2.INTER_AREA)
+            corr_direct = float(np.corrcoef(c0_48.ravel(), fld[0].ravel())[0, 1])
+            corr_roll = float(np.corrcoef(np.roll(c0_48, 48, axis=1).ravel(), fld[0].ravel())[0, 1])
+            print(f"Alignment check {stem}: corr_aligned={corr_direct:.4f}, corr_roll180={corr_roll:.4f}", flush=True)
+            if corr_direct < 0.95 or corr_direct <= corr_roll + 0.1:
+                raise RuntimeError(f"Unexpected alignment between rolled full025 and npz: {corr_direct:.4f}")
+            aligned_checked = True
+
+        # Field order: [0:low, 1:mid, 2:high, 3:tcwv, 4:msl_anom, 5:u10, 6:v10, 7:u500, 8:v500, 9:liq, 10:ice, 11:cape, 12:total]
+        low_48, mid_48, high_48 = fld[0], fld[1], fld[2]
+        tcwv, msl_anom = fld[3], fld[4]
+        u10, v10, u500, v500 = fld[5], fld[6], fld[7], fld[8]
+        liq, ice, cape = np.maximum(0.0, fld[9]), np.maximum(0.0, fld[10]), np.maximum(0.0, fld[11])
+        spd_low = np.hypot(u10, v10)
+        spd_high = np.hypot(u500, v500)
+        ocean = 1.0 - land_48
+
+        # Physically grounded proxy semantics on (48, 96) combined with 0.25 deg cover
+        lw, lh = args.layers_res
+        low_hi = _resize(cov[0], lw, lh)
+        mid_hi = _resize(cov[1], lw, lh)
+        high_hi = _resize(cov[2], lw, lh)
+        lwp_hi = _resize(liq, lw, lh)
+        # Enhance lwp mildly with high-res cover so sharp fronts retain optical contrast
+        lwp_hi = np.maximum(lwp_hi, 0.0) * (0.45 + 0.55 * np.maximum(low_hi, mid_hi))
+
+        lat_grid = np.broadcast_to(lat[:, None], (48, 96)).astype(np.float32)
+        abs_lat = np.abs(lat_grid)
+        quiet_upper = _sat(1.0 - (mid_48 + high_48) / 0.55)
+        closed_aff = _sat((low_48 - 0.42) / 0.36) * _sat(0.45 + 0.55 * quiet_upper) * _sat(1.0 - cape / 420.0) * (0.45 + 0.55 * ocean)
+        open_aff = ocean * _sat((low_48 - 0.16) / 0.28) * (1.0 - _sat((low_48 - 0.85) / 0.15)) * _sat(1.0 - cape / 650.0) * _sat(0.35 + 0.65 * (1.0 - abs_lat / 65.0))
+        streets_aff = _sat((spd_low - 6.5) / 7.0) * _sat((low_48 - 0.15) / 0.35) * _sat(1.0 - cape / 500.0)
+        cu_aff = np.maximum(0.08, _sat(1.0 - low_48 * 0.7) * (0.4 + 0.6 * _sat(cape / 400.0)))
+        ssum = np.maximum(closed_aff + open_aff + streets_aff + cu_aff, 1e-5)
+        closed_w = closed_aff / ssum
+        open_w = open_aff / ssum
+        streets_w = streets_aff / ssum
+        conv_mid = _sat(0.55 * (cape / 900.0) + 0.45 * (liq + ice) * 1.4 - 0.15 * np.abs(abs_lat - 10.0) / 50.0)
+
+        # Vertical & aux proxies
+        low_base = _sat(0.22 + 0.16 * (1.0 - low_48) + 0.08 * land_48 - 0.08 * _sat(tcwv / 55.0))
+        low_top = _sat(low_base + 0.18 + 0.22 * _sat(cape / 1200.0) + 0.10 * open_w)
+        conn = _sat(0.50 * (low_48 * mid_48) + 0.50 * _sat(cape / 1000.0))
+        cirrus_w = _sat(0.35 + 0.45 * _sat((spd_high - 10.0) / 22.0) - 0.25 * _sat(ice * 2.5))
+
+        # Aux: u_high/v_high (+-50 m/s), surface RH proxy from tcwv & latitude, rain proxy from liq+cape
+        t2m_k = np.clip(300.0 - 44.0 * np.sin(np.deg2rad(lat_grid)) ** 2 + 0.0001 * msl_anom, 225.0, 312.0)
+        sat_tcwv = 6.0 + 48.0 * np.exp(-((lat_grid / 28.0) ** 2))
+        surf_rh = _sat(tcwv / np.maximum(sat_tcwv, 8.0) * 0.78 + 0.12 * low_48)
+        rain_rate = _sat((np.maximum(0.0, liq - 0.05) * 2.5 + np.maximum(0.0, cape - 300.0) / 4000.0) * mid_48)
+        rh_upper = _sat(0.20 + 0.72 * high_48 + 0.10 * _sat(ice * 4.0))
+        t_upper_k = np.clip(t2m_k - 62.0 + 8.0 * np.sin(np.deg2rad(lat_grid)) ** 2, 195.0, 255.0)
+
+        frames_maps.append({
+            "layers": [low_hi, mid_hi, high_hi, np.sqrt(np.clip(lwp_hi, 0.0, 1.0))],
+            "state": [np.sqrt(np.clip(ice, 0.0, 1.0)), np.sqrt(np.clip(cape / 4000.0, 0.0, 1.0)),
+                      (u10 + 32.0) / 64.0, (v10 + 32.0) / 64.0],
+            "sem": [closed_w, open_w, streets_w, conv_mid],
+            "vert": [low_base, low_top, conn, cirrus_w],
+            "aux": [(u500 + 50.0) / 100.0, (v500 + 50.0) / 100.0, surf_rh, np.sqrt(rain_rate)],
+            "thermo": [(t2m_k - 210.0) / 120.0, rh_upper, (t_upper_k - 190.0) / 80.0, (msl_anom / 100.0 + 50.0) / 100.0],
+        })
+        raw_storms.append(_detect_cyclones_coarse(u10, v10, msl_anom, lat, lon))
+
+    tracked = _track_storms(raw_storms)
+    map_res = {
+        "layers": args.layers_res,
+        "state": args.state_res,
+        "sem": args.sem_res,
+        "vert": args.vert_res,
+        "aux": args.aux_res,
+        "thermo": args.thermo_res,
+    }
+    return write_asvr_v2(
+        Path(args.out), map_res, frames_maps, tracked,
+        dt_seconds=6 * 3600, periodic=bool(args.periodic), codec=args.codec,
+    )
+
+
+def build_static_v2(args: argparse.Namespace) -> dict:
+    _ensure_np()
+    import os
+    prev = os.getcwd()
+    os.chdir(DISTILL)
+    try:
+        from replay_vertical import vertical_column
+        from replay_semantics import coarse_semantics
+        from replay_cyclone import detect as detect_cyclones
+        col = vertical_column(args.hour)
+        sem = coarse_semantics(col)
+        storms_raw = detect_cyclones(args.hour)
+    finally:
+        os.chdir(prev)
+
+    closed_w, open_w, streets_w = sem[0], sem[1], sem[3]
+    lsum = np.maximum(closed_w + open_w + streets_w + sem[2], 1e-5)
+    u_low, v_low = col["wind"][0, ..., 0], col["wind"][0, ..., 1]
+    u_high, v_high = col["wind"][2, ..., 0], col["wind"][2, ..., 1]
+    conn = np.clip(0.55 * col["bridge_lm"] + 0.45 * col["deep_column"], 0.0, 1.0)
+    surf_rh = np.clip(0.55 + 0.40 * col["cover"][0], 0.0, 1.0)
+    rain = np.clip(col["rain"] / 2.5e-5, 0.0, 1.0)
+    t2m = np.full(col["cover"][0].shape, (288.0 - 210.0) / 120.0, dtype=np.float32)
+    rh_u = np.clip(0.2 + 0.7 * col["cover"][2], 0.0, 1.0)
+    t_u = np.full(col["cover"][0].shape, (220.0 - 190.0) / 80.0, dtype=np.float32)
+    mslp = np.full(col["cover"][0].shape, 0.5, dtype=np.float32)
+
+    fm = {
+        "layers": [col["cover"][0], col["cover"][1], col["cover"][2], np.sqrt(np.clip(col["liquid"], 0.0, 1.0))],
+        "state": [np.sqrt(np.clip(col["ice"], 0.0, 1.0)), np.sqrt(np.clip(col["cape"] / 4000.0, 0.0, 1.0)),
+                  (u_low + 32.0) / 64.0, (v_low + 32.0) / 64.0],
+        "sem": [closed_w / lsum, open_w / lsum, streets_w / lsum, sem[5]],
+        "vert": [col["base_km"][0] / 3.0, col["top_km"][0] / 4.5, conn, sem[6]],
+        "aux": [(u_high + 50.0) / 100.0, (v_high + 50.0) / 100.0, surf_rh, np.sqrt(rain)],
+        "thermo": [t2m, rh_u, t_u, mslp],
+    }
+    storms = []
+    for speed, cx, cy, peak, heading in storms_raw[:8]:
+        lon_deg = cx * 0.5 - 180.0
+        lat_deg = 90.0 - cy * 0.5
+        center = _geo_xyz(lon_deg, lat_deg)
+        lon, lat = np.deg2rad(lon_deg), np.deg2rad(lat_deg)
+        east = np.array([-np.sin(lon), 0.0, np.cos(lon)], dtype=np.float32)
+        north = np.array([-np.cos(lon) * np.sin(lat), np.cos(lat), -np.sin(lon) * np.sin(lat)], dtype=np.float32)
+        axis = east * float(np.cos(heading)) + north * float(np.sin(heading))
+        axis /= max(float(np.linalg.norm(axis)), 1e-6)
+        storms.append((center, float(peak), axis, float(np.clip(speed * 0.80, 12.0, 28.0))))
+
+    map_res = {
+        "layers": args.layers_res,
+        "state": args.state_res,
+        "sem": args.sem_res,
+        "vert": args.vert_res,
+        "aux": args.aux_res,
+        "thermo": args.thermo_res,
+    }
+    return write_asvr_v2(Path(args.out), map_res, [fm], [storms], dt_seconds=21600, periodic=False, codec=args.codec)
+
+
+def inspect_asvr(path: Path) -> dict:
+    data = path.read_bytes()
+    hdr = struct.unpack_from(HDR_FMT, data, 0)
+    magic, ver, flags, codec, fc, dt_s, mc, _, ep, per, idx_off, _ = hdr
+    assert magic == b"ASVR", f"Bad magic: {magic!r}"
+    if ver == 1:
+        _, _, w, h = struct.unpack_from("<4s3I", data, 0)
+        return {"format": "ASVR-v1", "width": w, "height": h, "bytes": len(data)}
+    assert ver == 2
+    maps = []
+    pos = struct.calcsize(HDR_FMT)
+    for _ in range(mc):
+        mid, w, h, fmt, _ = struct.unpack_from(DESC_FMT, data, pos)
+        maps.append({"mapId": mid, "res": f"{w}x{h}", "format": fmt})
+        pos += struct.calcsize(DESC_FMT)
+    comp_sizes = []
+    storm_counts = []
+    for i in range(fc):
+        off, csz, rsz, sc, *_ = struct.unpack_from("<Q5I2I", data, idx_off + i * 288)
+        comp_sizes.append(csz)
+        storm_counts.append(sc)
+    return {
+        "format": "ASVR-v2",
+        "path": str(path),
+        "bytes": len(data),
+        "frames": fc,
+        "dt_seconds": dt_s,
+        "periodic": bool(flags & 1),
+        "codec": "zlib" if codec == 1 else "raw",
+        "maps": maps,
+        "avg_comp_bytes": round(sum(comp_sizes) / max(1, len(comp_sizes))),
+        "projected_1yr_6h_mib": round((sum(comp_sizes) / max(1, len(comp_sizes))) * 1460 / 1048576, 1),
+        "storm_counts": storm_counts[:10],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pack/inspect hybrid-resolution ASVR v2 archives.")
+    ap.add_argument("--mode", choices=("1962-week", "static-v2"), default="1962-week")
+    ap.add_argument("--hour", type=int, default=48)
+    ap.add_argument("--frames", type=int, default=29, help="Number of 6-hourly frames for 1962-week (29 = 7 days).")
+    ap.add_argument("--periodic", action="store_true", help="Mark archive as periodic loop.")
+    ap.add_argument("--codec", choices=("zlib", "raw"), default="zlib")
+    ap.add_argument("--layers-res", type=parse_res, default=(360, 180))
+    ap.add_argument("--sem-res", type=parse_res, default=(360, 180))
+    ap.add_argument("--state-res", type=parse_res, default=(180, 90))
+    ap.add_argument("--vert-res", type=parse_res, default=(180, 90))
+    ap.add_argument("--aux-res", type=parse_res, default=(180, 90))
+    ap.add_argument("--thermo-res", type=parse_res, default=(90, 45))
+    ap.add_argument("--out", default=".build/replay/proto_1962_week.asvr")
+    ap.add_argument("--inspect", default=None)
+    args = ap.parse_args()
+
+    if args.inspect:
+        print(json.dumps(inspect_asvr(Path(args.inspect)), indent=2))
+        return
+    if args.mode == "1962-week":
+        info = build_1962_week(args)
+    else:
+        info = build_static_v2(args)
+    print(json.dumps(info, indent=2))
+
+
+if __name__ == "__main__":
+    main()

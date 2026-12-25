@@ -32,12 +32,14 @@ namespace asvc
         internal delegate int ReloadProc(string shader);
         internal delegate void SubmitProc(int id, float[] values);
         internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
+        internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise, string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
         internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
         internal delegate void StatusProc(StringBuilder result, int length);
         internal static SetupProc Setup;
         internal static ReloadProc Reload;
         internal static SubmitProc Submit;
         internal static SetupEarthProc SetupEarth;
+        internal static SetupEarthFileProc SetupEarthFile;
         internal static SubmitEarthProc SubmitEarth;
         internal static StatusProc Status;
 
@@ -57,6 +59,8 @@ namespace asvc
             SubmitParticles = Bind<ParticleProc>(dll,"SubmitParticles");
             Submit = Bind<SubmitProc>(dll,"SubmitFrame");
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
+            IntPtr efPtr = GetProcAddress(dll, "SetupEarthFile");
+            SetupEarthFile = efPtr != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(efPtr, typeof(SetupEarthFileProc)) as SetupEarthFileProc : null;
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
             Status = Bind<StatusProc>(dll,"Status");
         }
@@ -271,7 +275,10 @@ namespace asvc
 
         string EarthSource()
         {
-            return "#define ASVC_EARTH 1\n" + File.ReadAllText(shaderPath) + "\n" + File.ReadAllText(generatorPath);
+            string baseSrc = "#define ASVC_EARTH 1\n" + File.ReadAllText(shaderPath);
+            if (!earthReplay && !string.IsNullOrEmpty(generatorPath) && File.Exists(generatorPath))
+                return baseSrc + "\n" + File.ReadAllText(generatorPath);
+            return baseSrc;
         }
 
         void SetupEarth(IntPtr anchor, byte[] noise)
@@ -279,22 +286,43 @@ namespace asvc
             try
             {
                 generatorPath = Path.Combine(directory,"synoptic.hlsl");
-                generatorTime = File.GetLastWriteTimeUtc(generatorPath);
+                generatorTime = File.Exists(generatorPath) ? File.GetLastWriteTimeUtc(generatorPath) : DateTime.MinValue;
                 string path = Path.Combine(directory,"earth.bin");
+                byte[] hdr = new byte[8];
+                using (var fs = File.OpenRead(path))
+                {
+                    if (fs.Read(hdr, 0, 8) < 8)
+                        throw new InvalidDataException("Earth atlas file too short");
+                }
+                bool isMagic = hdr[0] == (byte)'A' && hdr[1] == (byte)'S' &&
+                               hdr[2] == (byte)'V' && hdr[3] == (byte)'R';
+                uint ver = BitConverter.ToUInt32(hdr, 4);
+                if (isMagic && ver == 2)
+                {
+                    if (Native.SetupEarthFile == null)
+                        throw new InvalidOperationException("Native plugin lacks SetupEarthFile for ASVR v2");
+                    earthReplay = true;
+                    render = Native.SetupEarthFile(anchor, noise, EarthSource(), path);
+                    if (render == IntPtr.Zero)
+                        throw new InvalidOperationException(Native.Report());
+                    earthReady = true;
+                    Debug.Log(Prefix + "Earth ERA5 streaming replay (ASVR v2) available");
+                    return;
+                }
                 byte[] atlas = File.ReadAllBytes(path);
-                bool isReplay = atlas.Length > 288 && atlas[0] == (byte)'A' && atlas[1] == (byte)'S' &&
-                                atlas[2] == (byte)'V' && atlas[3] == (byte)'R';
+                bool isReplay = isMagic && ver == 1 && atlas.Length > 288;
                 if (!isReplay && atlas.Length != 240*120*4*24)
                     throw new InvalidDataException("Invalid Earth atlas size");
+                earthReplay = isReplay;
                 render = Native.SetupEarth(anchor,noise,EarthSource(),atlas,atlas.Length);
                 if (render == IntPtr.Zero)
                     throw new InvalidOperationException(Native.Report());
                 earthReady = true;
-                earthReplay = isReplay;
                 Debug.Log(Prefix + (isReplay ? "Earth ERA5 replay weather available" : "Earth weather available"));
             }
             catch (Exception ex)
             {
+                earthReplay = false;
                 Debug.LogWarning(Prefix + "Using procedural weather. Earth provider unavailable. " + ex.Message);
             }
         }
@@ -336,7 +364,7 @@ namespace asvc
             try
             {
                 DateTime time = File.GetLastWriteTimeUtc(shaderPath);
-                DateTime generator = earthReady ? File.GetLastWriteTimeUtc(generatorPath) : generatorTime;
+                DateTime generator = (earthReady && !earthReplay && File.Exists(generatorPath)) ? File.GetLastWriteTimeUtc(generatorPath) : generatorTime;
                 if (time != shaderTime || generator != generatorTime)
                 {
                     shaderTime = time;

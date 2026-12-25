@@ -138,7 +138,7 @@ struct Harness {
         free(buf);
     }
 
-    bool renderToFile(int w, int h, Params p, const float axes[12], int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr, bool usePlanetBg=false) {
+    bool renderToFileAt(int w, int h, Params p, const float axes[12], double simTime, int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr, bool usePlanetBg=false) {
         D3D11_TEXTURE2D_DESC desc={};
         desc.Width=w; desc.Height=h;
         desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
@@ -166,7 +166,7 @@ struct Harness {
             else ctx->ClearRenderTargetView(rtv.p,bg);
             ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++frameId;
-            SubmitEarth(frameId,(float*)&p,0.0,73129,17,axes);
+            SubmitEarth(frameId,(float*)&p,simTime,73129,17,axes);
             drawEvent(frameId);
         }
 
@@ -178,7 +178,7 @@ struct Harness {
         else ctx->ClearRenderTargetView(rtv.p,bg);
         ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
         ++frameId;
-        SubmitEarth(frameId,(float*)&p,0.0,73129,17,axes);
+        SubmitEarth(frameId,(float*)&p,simTime,73129,17,axes);
         drawEvent(frameId);
         if (outMs) {
             ctx->End(tEnd.p);
@@ -206,9 +206,13 @@ struct Harness {
         }
         fclose(f);
         ctx->Unmap(read.p,0);
-        printf("%-36s %4dx%-4d  %6.2f ms  %s\n", outPath, w, h, outMs ? *outMs : 0.0, message);
+        printf("%-44s %4dx%-4d  %6.2f ms  %s\n", outPath, w, h, outMs ? *outMs : 0.0, message);
         fflush(stdout);
         return true;
+    }
+
+    bool renderToFile(int w, int h, Params p, const float axes[12], int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr, bool usePlanetBg=false) {
+        return renderToFileAt(w, h, p, axes, 0.0, warmup, outPath, outMs, customBg, usePlanetBg);
     }
 };
 
@@ -219,6 +223,7 @@ int main(int argc, char** argv) {
     bool leoOnly = false;
     bool runBench = false;
     bool runAtlas = true;
+    bool runTemporal = false;
     bool skipRef = false;
     bool compileOnly = false;
     float fbSteps = 32.f;
@@ -230,6 +235,7 @@ int main(int argc, char** argv) {
     for (int ai = 3; ai < argc; ++ai) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
+        else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
@@ -269,20 +275,32 @@ int main(int argc, char** argv) {
     }
     EXPECT(noiseSz == 128*128*128*4);
     char* shader = loadFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl", &shaderSz);
-    char* snap = loadFile(snapPath, &snapSz);
-
     size_t srcLen = (size_t)shaderSz + 64;
     char* src = (char*)malloc(srcLen);
     snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s", shader);
 
-    if (!SetupEarth(anchor.p, noise, src, (const uint8_t*)snap, (int)snapSz)) {
-        fprintf(stderr,"SetupEarth failed: %s\n",message);
-        return 1;
+    char* snap = nullptr;
+    bool isV2 = AsvrStream::isV2File(snapPath);
+    if (isV2) {
+        if (!SetupEarthFile(anchor.p, noise, src, snapPath)) {
+            fprintf(stderr,"SetupEarthFile failed: %s\n",message);
+            return 1;
+        }
+        printf("Loaded ASVR v2 stream %s (%u frames, dt=%us, %ux%u, hasAux=%d, hasThermo=%d)\n",
+               snapPath, renderer.earth->stream.header.frameCount, renderer.earth->stream.header.dtSeconds,
+               renderer.earth->replayW, renderer.earth->replayH,
+               renderer.earth->hasAux ? 1 : 0, renderer.earth->hasThermo ? 1 : 0);
+    } else {
+        snap = loadFile(snapPath, &snapSz);
+        if (!SetupEarth(anchor.p, noise, src, (const uint8_t*)snap, (int)snapSz)) {
+            fprintf(stderr,"SetupEarth failed: %s\n",message);
+            return 1;
+        }
+        printf("Loaded ASVR snapshot %s (%ld bytes, %ux%u, %u storms)\n",
+               snapPath, snapSz, renderer.earth->replayW, renderer.earth->replayH, renderer.earth->stormCount);
     }
-    printf("Loaded ASVR snapshot %s (%ld bytes, %ux%u, %u storms)\n",
-           snapPath, snapSz, renderer.earth->replayW, renderer.earth->replayH, renderer.earth->stormCount);
     if (compileOnly) {
-        free(src); free(snap); free(shader); free(noise);
+        free(src); if (snap) free(snap); free(shader); free(noise);
         return 0;
     }
 
@@ -303,6 +321,74 @@ int main(int argc, char** argv) {
             }
         }
         CreateDirectoryA(tmp, nullptr);
+    }
+
+    // --temporal: verify ASVR v2 streaming, hourly advection across 6h keyframe, seek determinism, and SampleAtmosphere
+    if (runTemporal) {
+        EXPECT(isV2);
+        const int hours[] = {0, 2, 3, 4, 6, 8, 10};
+        const int nH = 7;
+        float axesAm[12], edAm[3], axesPa[12], edPa[3], axesFl[12], edFl[3];
+        geoBasis(-145.f, 32.f, axesAm, edAm);  // North Pacific storm belt
+        geoBasis(-45.f,  42.f, axesPa, edPa);  // North Atlantic frontal zone
+        geoBasis(-145.f, 32.f, axesFl, edFl);  // 3D volumetric flight in Pacific front
+        Params pDisk={{6371000+14500000.f,0,0,6371000},{0,0,.38f,1200.f},{0,.38f,0,6e12f},
+                      {-1,0,0,1.f},{.84f,.30f,-.45f,.82f},{1350,6900,.45f,.0017f},
+                      {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+        double pr = -14.0 * (3.141592653589793 / 180.0);
+        float sp = (float)sin(pr), cp = (float)cos(pr);
+        Params pFl={{6371000+4800.f,0,0,6371000},{0,0,.96f,.1f},{cp*.54f,-sp*.54f,0,3000000.f},
+                    {sp,cp,0,0.f},{.58f,.48f,.66f,.55f},{1350,6900,.36f,.0017f},
+                    {1.65f,32,0,0},{2.f,0,.75f,12500},{.45f,.65f}};
+
+        for (int i = 0; i < nH; i++) {
+            double simT = (double)hours[i] * 3600.0;
+            snprintf(out, sizeof out, "%s/temp_npac_h%02d.rgba", outDir, hours[i]);
+            EXPECT(H.renderToFileAt(640, 640, pDisk, axesAm, simT, 33, out, &ms, nullptr, true));
+            snprintf(out, sizeof out, "%s/temp_natl_h%02d.rgba", outDir, hours[i]);
+            EXPECT(H.renderToFileAt(640, 640, pDisk, axesPa, simT, 1, out, &ms, nullptr, true));
+            snprintf(out, sizeof out, "%s/temp_flight_h%02d.rgba", outDir, hours[i]);
+            H.frameId += 10;
+            EXPECT(H.renderToFileAt(960, 540, pFl, axesFl, simT, 10, out, &ms));
+        }
+
+        // Test seeks: +72h forward, -6h negative UT clamp, +7d+3h far end, then back to +3h (exact determinism!)
+        double dummyMs = 0;
+        snprintf(out, sizeof out, "%s/_seek_72h.rgba", outDir);
+        EXPECT(H.renderToFileAt(320, 320, pDisk, axesAm, 72.0 * 3600.0, 33, out, &dummyMs, nullptr, true));
+        snprintf(out, sizeof out, "%s/_seek_neg.rgba", outDir);
+        EXPECT(H.renderToFileAt(320, 320, pDisk, axesAm, -6.0 * 3600.0, 33, out, &dummyMs, nullptr, true));
+        snprintf(out, sizeof out, "%s/_seek_end.rgba", outDir);
+        EXPECT(H.renderToFileAt(320, 320, pDisk, axesAm, (7.0 * 24.0 + 3.0) * 3600.0, 33, out, &dummyMs, nullptr, true));
+        snprintf(out, sizeof out, "%s/temp_npac_h03_reseek.rgba", outDir);
+        EXPECT(H.renderToFileAt(640, 640, pDisk, axesAm, 3.0 * 3600.0, 33, out, &dummyMs, nullptr, true));
+
+        // Compare +3h initial vs +3h after random forward/negative/end seeks (must be bit-identical!)
+        long szA = 0, szB = 0;
+        char pA[256], pB[256];
+        snprintf(pA, sizeof pA, "%s/temp_npac_h03.rgba", outDir);
+        snprintf(pB, sizeof pB, "%s/temp_npac_h03_reseek.rgba", outDir);
+        char* bufA = loadFile(pA, &szA);
+        char* bufB = loadFile(pB, &szB);
+        EXPECT(szA == szB && memcmp(bufA, bufB, (size_t)szA) == 0);
+        free(bufA); free(bufB);
+        puts("PASS: ASVR v2 random/backward/negative seek determinism = 0.00 MAE (bit-identical)!");
+
+        // Test SampleAtmosphere CPU helper
+        float atmCape[8] = {}, atmEq[8] = {};
+        EXPECT(SampleAtmosphere(28.55, -80.66, 0.0, atmCape) == 1);
+        EXPECT(SampleAtmosphere(0.0, -140.0, 0.0, atmEq) == 1);
+        for (int k = 0; k < 8; k++) {
+            EXPECT(isfinite(atmCape[k]) && isfinite(atmEq[k]));
+        }
+        printf("SampleAtmosphere Cape: uL=%.1f vL=%.1f uH=%.1f vH=%.1f RH=%.2f rain=%.3f T2m=%.1fK RHu=%.2f\n",
+               atmCape[0], atmCape[1], atmCape[2], atmCape[3], atmCape[4], atmCape[5], atmCape[6], atmCape[7]);
+        printf("SampleAtmosphere Eq:   uL=%.1f vL=%.1f uH=%.1f vH=%.1f RH=%.2f rain=%.3f T2m=%.1fK RHu=%.2f\n",
+               atmEq[0], atmEq[1], atmEq[2], atmEq[3], atmEq[4], atmEq[5], atmEq[6], atmEq[7]);
+
+        free(src); if (snap) free(snap); free(shader); free(noise);
+        puts("ASVR v2 temporal checks passed!");
+        return 0;
     }
 
     // --flight-bench (or --all): replay flight perf & consistency suite
