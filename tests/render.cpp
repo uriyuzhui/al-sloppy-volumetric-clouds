@@ -341,15 +341,16 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
     const char* cases[]={"zoom_near","zoom_mid","zoom_high","fov_zoom","fov_high",
                          "rotate_yaw","rotate_pitch","warp_fast","zoom_ceil","zoom_far",
                          "shadow_dolly","shadow_lowsun","shadow_pan"};
-    const int ncases = fast32 ? 13 : 11;
+    const int ncases = 13;
     const int warm=24, moving=24;
     const int refs[]={0,8,12,16,23};
     const float sky[]={.16f,.31f,.45f,1};
     puts("case frame total_ms stride");
     int base=1200000;
     for (int ci=0; ci<ncases; ci++) {
-        // Full mode (--consistency) runs the 8 original cases + 3 shadow cases (skipping zoom_ceil/zoom_far).
-        int sc = (!fast32 && ci>=8) ? ci+2 : ci;
+        // Full mode (--consistency) covers all 13 cases; fast32 replaces the cold
+        // native 160-step references with converged same-divisor ones.
+        int sc = ci;
         auto pose=[&](int tick, bool truth) {
             float R=6371000.f, layerX=1350.f, layerY=6900.f, ext=.0017f, stormTop=12500.f;
             float alt=3100, pitch=-.08f, yaw=0, fovScale=1.f, phase=0, sunY=.65f, sunW=.25f;
@@ -468,7 +469,23 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
                 }
             }
             fclose(s32);
-        } else {
+        }
+        {
+            // Settled 160-step reference at the live path's divisor 2: same internal
+            // resolution and temporal support, so 32-vs-160 step bias is separable from
+            // the div-2 vs native resolution gap and from cold-reference jitter.
+            snprintf(name,sizeof name,".build/cons_%s_ref2.rgba",cases[sc]);
+            FILE* ref2=fopen(name,"wb");
+            if (!ref2) return false;
+            for (int ri=0;ri<5;ri++) {
+                Params q=pose(refs[ri],true);
+                q.options[0]=2.f;
+                for (int k=0;k<16;k++)
+                    if (!frame(q,base+3000+ri*40+k,k==15 ? ref2 : nullptr,false)) return false;
+            }
+            fclose(ref2);
+        }
+        if (!fast32) {
             snprintf(name,sizeof name,".build/cons_%s_ref.rgba",cases[sc]);
             FILE* ref=fopen(name,"wb");
             if (!ref) return false;
