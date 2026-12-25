@@ -216,6 +216,7 @@ int main(int argc, char** argv) {
     const char* snapPath = argc>1 ? argv[1] : ".build/replay/snapshot_720x360.bin";
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
+    bool leoOnly = false;
     bool runBench = false;
     bool runAtlas = true;
     bool skipRef = false;
@@ -228,6 +229,7 @@ int main(int argc, char** argv) {
     const char* tag2Arg = nullptr;
     for (int ai = 3; ai < argc; ++ai) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
+        else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
@@ -246,7 +248,7 @@ int main(int argc, char** argv) {
             else if (!tag2Arg) tag2Arg = argv[ai];
         }
     }
-    bool fullSuite = !atlasOnly;
+    bool fullSuite = !leoOnly && !atlasOnly;
 
     Harness H;
     EXPECT(H.init());
@@ -545,6 +547,54 @@ int main(int argc, char** argv) {
 
     // 1. Full global equirectangular cloud atlas (2880x1440 via DirectOrbit style.w=7)
     // Warm up 33 frames so all 64 strips (2/frame) of the native 16384x8192 dual Lambert atlas bake & mipmap!
+    if (leoOnly) {
+        Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
+                  {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
+                  {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
+        snprintf(out,sizeof out,"%s/_bake_tmp.rgba",outDir);
+        EXPECT(H.renderToFile(64,64,p,identityAxes,33,out,&ms));
+        printf("Baked replay atlas[0]: %ux%u (readyStrips=%d)\n", renderer.atlas[0].width, renderer.atlas[0].height, renderer.readyStrips[0]);
+
+        // leo_oblique (exact benchmark camera)
+        {
+            float axes[12], ed[3];
+            geoBasis(-38.f, 22.f, axes, ed);
+            double pr = -26.0 * (3.141592653589793 / 180.0);
+            float sp = (float)sin(pr), cp = (float)cos(pr);
+            Params lp={{6371000+260000.f,0,0,6371000},{0,0,.96f,1200.f},{cp*.54f,-sp*.54f,0,6e12f},
+                       {sp,cp,0,1.f},{.32f,.18f,.93f,.88f},{1350,6900,.36f,.0017f},
+                       {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+            snprintf(out,sizeof out,"%s/leo_oblique_%s.rgba",outDir,tag);
+            EXPECT(H.renderToFile(1280,720,lp,axes,1,out,&ms,nullptr,true));
+        }
+        // leo_overcast (dense overcast plain reproducing User Image 2!)
+        {
+            float axes[12], ed[3];
+            geoBasis(25.f, -56.f, axes, ed);
+            double pr = -28.0 * (3.141592653589793 / 180.0);
+            float sp = (float)sin(pr), cp = (float)cos(pr);
+            Params lp={{6371000+260000.f,0,0,6371000},{0,0,.96f,1200.f},{cp*.54f,-sp*.54f,0,6e12f},
+                       {sp,cp,0,1.f},{.42f,.25f,.87f,.88f},{1350,6900,.36f,.0017f},
+                       {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+            snprintf(out,sizeof out,"%s/leo_overcast_%s.rgba",outDir,tag);
+            EXPECT(H.renderToFile(1280,720,lp,axes,1,out,&ms,nullptr,true));
+        }
+        // term_check (oblique terminator crossing e = 0 across Low/Mid/High overcast)
+        {
+            float axes[12], ed[3];
+            geoBasis(-71.8f, 16.5f, axes, ed);
+            double pr = -34.0 * (3.141592653589793 / 180.0);
+            float sp = (float)sin(pr), cp = (float)cos(pr);
+            Params tp={{6371000+450000.f,0,0,6371000},{0,0,.78f,1200.f},{cp*.78f,-sp*.78f,0,6e12f},
+                       {sp,cp,0,1.f},{.04f,.06f,-.997f,.88f},{1350,6900,.45f,.0017f},
+                       {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+            snprintf(out,sizeof out,"%s/term_check_%s.rgba",outDir,tag);
+            EXPECT(H.renderToFile(960,960,tp,axes,1,out,&ms,nullptr,true));
+        }
+        free(src); free(snap); free(shader); free(noise);
+        puts("LEO-only diagnostic views completed!");
+        return 0;
+    }
     {
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},

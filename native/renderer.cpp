@@ -7,6 +7,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 // The plugin is built without the C++ standard library.
 inline void* operator new(size_t,void* storage) noexcept { return storage; }
@@ -154,40 +155,83 @@ static bool lightDrifted(const float* cam, const LightBasis& b, float limit) {
     return fabsf(hx) > limit || fabsf(hy) > limit;
 }
 
-static char shaderCacheDir[260] = {};
+static bool shaderCacheOverride = false;
+static char shaderCacheDir[MAX_PATH] = {};
 API void SetShaderCache(const char* dir) {
     Guard lock;
+    shaderCacheOverride = true;
     if (dir && dir[0]) snprintf(shaderCacheDir, sizeof shaderCacheDir, "%s", dir);
     else shaderCacheDir[0] = '\0';
 }
 
-static void shaderHashMix(unsigned long long& h1, unsigned long long& h2, const void* data, size_t n) {
-    const unsigned char* p = (const unsigned char*)data;
-    for (size_t i = 0; i < n; ++i) {
-        h1 = (h1 ^ p[i]) * 1099511628211ULL;
-        h2 = (h2 ^ (unsigned long long)(p[i] ^ (i & 255))) * 0x9e3779b97f4a7c15ULL;
-        h2 ^= h2 >> 29;
+static uint64_t cacheFnv1a(const void* data, size_t len, uint64_t h) {
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
     }
+    return h;
+}
+static bool defaultCacheDirPath(wchar_t* outDir, size_t cap) {
+    HMODULE hm = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)&defaultCacheDirPath, &hm))
+        return false;
+    DWORD n = GetModuleFileNameW(hm, outDir, (DWORD)cap);
+    if (!n || n >= cap) return false;
+    wchar_t* slash = nullptr;
+    for (wchar_t* q = outDir; *q; ++q)
+        if (*q == L'\\' || *q == L'/') slash = q;
+    if (!slash) return false;
+    *slash = 0;
+    size_t len = wcslen(outDir);
+    if (len + 16 >= cap) return false;
+    wcscpy(outDir + len, L"\\shader_cache");
+    return true;
+}
+static void cacheFilePath(const char* src, size_t srcLen, const char* entry, const char* profile,
+                          UINT flags, bool replay, wchar_t* outDir, size_t dirCap, wchar_t* outFile, size_t fileCap) {
+    outDir[0] = 0; outFile[0] = 0;
+    if (shaderCacheOverride) {
+        if (!shaderCacheDir[0]) return;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, shaderCacheDir, -1, outDir, (int)dirCap);
+        if (wn <= 0) {
+            wn = MultiByteToWideChar(CP_ACP, 0, shaderCacheDir, -1, outDir, (int)dirCap);
+            if (wn <= 0) { outDir[0] = 0; return; }
+        }
+    } else if (!defaultCacheDirPath(outDir, dirCap)) {
+        return;
+    }
+    uint64_t h0 = 14695981039346656037ULL;
+    uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+    const char ver[] = "asvc-dxbc-v2";
+    const uint8_t repByte = replay ? 1 : 0;
+    h0 = cacheFnv1a(ver, sizeof(ver), h0); h1 = cacheFnv1a(ver, sizeof(ver), h1);
+    h0 = cacheFnv1a(&flags, sizeof(flags), h0); h1 = cacheFnv1a(&flags, sizeof(flags), h1);
+    h0 = cacheFnv1a(&repByte, 1, h0); h1 = cacheFnv1a(&repByte, 1, h1);
+    h0 = cacheFnv1a(profile, strlen(profile) + 1, h0); h1 = cacheFnv1a(profile, strlen(profile) + 1, h1);
+    h0 = cacheFnv1a(entry, strlen(entry) + 1, h0); h1 = cacheFnv1a(entry, strlen(entry) + 1, h1);
+    h0 = cacheFnv1a(src, srcLen, h0); h1 = cacheFnv1a(src, srcLen, h1);
+    h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL; h1 ^= h1 >> 33;
+    wchar_t wEntry[64] = {};
+    for (int i = 0; i < 63 && entry[i]; ++i) wEntry[i] = (wchar_t)entry[i];
+    _snwprintf(outFile, fileCap, L"%ls\\%016llx%016llx_%ls_%ls.dxbc", outDir,
+               (unsigned long long)h0, (unsigned long long)h1, wEntry, replay ? L"R1" : L"R0");
+    outFile[fileCap - 1] = 0;
 }
 
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob, bool replay=false) {
+    const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
     const size_t srcLen = strlen(src);
-    char cachePath[512] = {};
-    const char* cacheDir = shaderCacheDir[0] ? shaderCacheDir : nullptr;
-    if (cacheDir && cacheDir[0]) {
-        unsigned long long h1 = 14695981039346656037ULL, h2 = 0xcbf29ce484222325ULL;
-        shaderHashMix(h1, h2, src, srcLen);
-        shaderHashMix(h1, h2, entry, strlen(entry));
-        shaderHashMix(h1, h2, profile, strlen(profile));
-        shaderHashMix(h1, h2, replay ? "R1_O3_v1" : "R0_O3_v1", 8);
-        snprintf(cachePath, sizeof cachePath, "%s\\%s_%s_%s_%016llx%016llx.dxbc",
-                 cacheDir, entry, profile, replay ? "R1" : "R0", h1, h2);
-        FILE* f = fopen(cachePath, "rb");
+    wchar_t cDir[MAX_PATH], cFile[MAX_PATH];
+    cacheFilePath(src, srcLen, entry, profile, flags, replay, cDir, MAX_PATH, cFile, MAX_PATH);
+    if (cFile[0]) {
+        FILE* f = _wfopen(cFile, L"rb");
         if (f) {
             fseek(f, 0, SEEK_END);
             long sz = ftell(f);
-            if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
-                if (SUCCEEDED(D3DCreateBlob((size_t)sz, &blob.p)) &&
+            if (sz > 32 && sz < 16 * 1024 * 1024 && fseek(f, 0, SEEK_SET) == 0) {
+                if (SUCCEEDED(D3DCreateBlob((SIZE_T)sz, &blob.p)) &&
                     (long)fread(blob->GetBufferPointer(), 1, (size_t)sz, f) == sz) {
                     fclose(f);
                     return true;
@@ -200,22 +244,23 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
     Ref<ID3DBlob> log;
     const D3D_SHADER_MACRO macros[] = { {"ASVC_REPLAY","1"}, {nullptr,nullptr} };
     HRESULT hr=D3DCompile(src,srcLen,"asvc.hlsl",replay ? macros : nullptr,nullptr,entry,profile,
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob.p,&log.p);
+                          flags,0,&blob.p,&log.p);
     if (FAILED(hr)) {
         snprintf(message,sizeof message,"%s",log.p ? (char*)log->GetBufferPointer() : "Compiler failed");
         return false;
     }
-    if (cachePath[0] && blob.p) {
-        CreateDirectoryA(cacheDir, nullptr);
-        char tmpPath[544];
-        snprintf(tmpPath, sizeof tmpPath, "%s.%lu.tmp", cachePath, (unsigned long)GetCurrentProcessId());
-        FILE* f = fopen(tmpPath, "wb");
-        if (f) {
-            size_t sz = blob->GetBufferSize();
-            bool ok = fwrite(blob->GetBufferPointer(), 1, sz, f) == sz;
-            fclose(f);
-            if (ok) MoveFileExA(tmpPath, cachePath, MOVEFILE_REPLACE_EXISTING);
-            else DeleteFileA(tmpPath);
+    if (cFile[0] && blob.p && blob->GetBufferSize() > 32) {
+        CreateDirectoryW(cDir, nullptr);
+        wchar_t tmpFile[MAX_PATH + 32];
+        _snwprintf(tmpFile, MAX_PATH + 32, L"%ls.%lu.tmp", cFile, (unsigned long)GetCurrentProcessId());
+        tmpFile[MAX_PATH + 31] = 0;
+        FILE* wf = _wfopen(tmpFile, L"wb");
+        if (wf) {
+            size_t bsz = blob->GetBufferSize();
+            bool ok = fwrite(blob->GetBufferPointer(), 1, bsz, wf) == bsz;
+            fclose(wf);
+            if (ok) MoveFileExW(tmpFile, cFile, MOVEFILE_REPLACE_EXISTING);
+            else DeleteFileW(tmpFile);
         }
     }
     return true;
@@ -1108,16 +1153,18 @@ API void Status(char* dst, int capacity) {
     snprintf(dst,capacity,"%s",message);
 }
 API int Validate(const char* src) {
-    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i,j;
-    return compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
-           compile(src,"Accumulate","ps_5_0",d) &&
-           compile(src,"Transmission","ps_5_0",e) &&
-           compile(src,"BakeWeather","ps_5_0",f) &&
-           compile(src,"Orbit","ps_5_0",g) &&
-           compile(src,"DirectOrbit","ps_5_0",h) &&
-           compile(src,"Flare","ps_5_0",i) &&
-           compile(src,"LightSlice","ps_5_0",j) &&
-           compile(src,"Resolve","ps_5_0",c);
+    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i,j,k;
+    bool ok = compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
+              compile(src,"Accumulate","ps_5_0",d) &&
+              compile(src,"Transmission","ps_5_0",e) &&
+              compile(src,"BakeWeather","ps_5_0",f) &&
+              compile(src,"Orbit","ps_5_0",g) &&
+              compile(src,"DirectOrbit","ps_5_0",h) &&
+              compile(src,"Flare","ps_5_0",i) &&
+              compile(src,"LightSlice","ps_5_0",j) &&
+              compile(src,"Resolve","ps_5_0",c);
+    if (ok && strstr(src, "#define ASVC_EARTH")) ok = compile(src,"GlobalAtlas","ps_5_0",k);
+    return ok;
 }
 
 // Development switch for A/B captures: bit0 lighting volume, bit1 density
