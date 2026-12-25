@@ -337,7 +337,7 @@ static bool runFlight(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Te
 // history) so shape drift during motion cannot hide behind settled return frames.
 static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Texture2D* read,
                            ID3D11RenderTargetView* target, ID3D11DepthStencilView* dsv,
-                           ID3D11Query* clock, bool fast32) {
+                           ID3D11Query* clock, bool fast, int liveSteps = 32, int liveDiv = 2) {
     const char* cases[]={"zoom_near","zoom_mid","zoom_high","fov_zoom","fov_high",
                          "rotate_yaw","rotate_pitch","warp_fast","zoom_ceil","zoom_far",
                          "shadow_dolly","shadow_lowsun","shadow_pan"};
@@ -406,8 +406,8 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
                 {c*sy,s,c*cy,0},
                 {.6f,sunY,sqrtf(fmaxf(0.f,.64f-sunY*sunY)),sunW},
                 {layerX,layerY,cover,ext},
-                {scale,truth ? 160.f : 32.f,phase,0},
-                {truth ? 1.f : 2.f,0,0,stormTop},
+                {scale,truth ? 160.f : float(liveSteps),phase,0},
+                {truth ? 1.f : float(liveDiv),0,0,stormTop},
                 {shafts,.65f}};
             for (int a=0;a<3;a++) p.camera[a]-=p.forward[a]*dolly;
             if (lon!=0) equator(p,lon);
@@ -449,7 +449,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             if (!frame(pose(tick,false),base+k,k<warm ? nullptr : out,k>=warm)) return false;
         }
         fclose(out);
-        if (fast32) {
+        if (fast) {
             // Fast 32-step settled reference at tick=12 (plus cold frame at tick=12) to isolate temporal lag.
             snprintf(name,sizeof name,".build/cons_%s_set32.rgba",cases[sc]);
             FILE* s32=fopen(name,"wb");
@@ -485,7 +485,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             }
             fclose(ref2);
         }
-        if (!fast32) {
+        if (!fast) {
             snprintf(name,sizeof name,".build/cons_%s_ref.rgba",cases[sc]);
             FILE* ref=fopen(name,"wb");
             if (!ref) return false;
@@ -503,7 +503,7 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
 }
 
 static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1, int motion = 0,
-                int divMask = 0x1e, const int* reqSteps = nullptr, int reqStepCount = 0) {
+                int divMask = 0x1e, const int* reqSteps = nullptr, int reqStepCount = 0, bool compileOnly = false) {
     const bool sequence=scene!=Sequence::none;
     const bool allSeq=scene==Sequence::all;
     const bool limbInit=sequence && !allSeq && scene!=Sequence::sky && scene!=Sequence::edge && scene!=Sequence::zoom &&
@@ -541,6 +541,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     if(!Setup(color.p,noise,src)) return false;
     if(flags>=0) Configure(flags);
     free(noise);free(src);
+    if (compileOnly) return true;
     if (!sequence && !benchmark && !motion && !checkFlare(device.p,ctx.p)) return false;
     Ref<ID3D11Query> clock;
     if (benchmark || motion) {
@@ -550,10 +551,13 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
         for(auto& t:stamps) CHECK(device->CreateQuery(&q,&t.p));
     }
     ctx->OMSetRenderTargets(1,&target.p,dsv.p);
+    int consSteps = reqStepCount > 0 ? reqSteps[0] : 32;
+    int consDiv = 2;
+    for (int d = 1; d <= 4; ++d) if (divMask & (1 << d)) { consDiv = d; break; }
     if (motion==1) return runMotion(device.p,ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
     if (motion==2) return runFlight(ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
-    if (motion==3) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,false);
-    if (motion==4) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,true);
+    if (motion==3) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,false,consSteps,consDiv);
+    if (motion==4) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,true,consSteps,consDiv);
     if (!sequence && !benchmark && !detail && !uhd &&
         !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
@@ -1056,9 +1060,12 @@ int main(int argc, char** argv) {
     int divMask=0x1e; // default: divs 1,2,3,4 (backwards compatible)
     int reqSteps[8]={};
     int reqStepCount=0;
+    bool compileOnly=false;
     const char* mode="";
     for(int i=1;i<argc;i++) {
         if(!strcmp(argv[i],"--flags") && i+1<argc) { flags=atoi(argv[++i]); continue; }
+        if(!strcmp(argv[i],"--shader-cache") && i+1<argc) { SetShaderCache(argv[++i]); continue; }
+        if(!strcmp(argv[i],"--compile-only")) { compileOnly=true; continue; }
         if(!strcmp(argv[i],"--divisor") && i+1<argc) {
             divMask=0;
             const char* p=argv[++i];
@@ -1101,10 +1108,11 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
     bool sweep=!strcmp(mode,"--sweep");
     int motion=!strcmp(mode,"--motion") ? 1 : !strcmp(mode,"--flight") ? 2 :
-               !strcmp(mode,"--consistency") ? 3 : !strcmp(mode,"--consistency32") ? 4 : 0;
+               !strcmp(mode,"--consistency") ? 3 :
+               (!strcmp(mode,"--consistency-fast") || !strcmp(mode,"--consistency32")) ? 4 : 0;
     bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
                 scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion,
-                divMask,reqSteps,reqStepCount);
+                divMask,reqSteps,reqStepCount,compileOnly);
     puts(message);
     return !ok;
 }

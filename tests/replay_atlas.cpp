@@ -219,8 +219,10 @@ int main(int argc, char** argv) {
     bool runBench = false;
     bool runAtlas = true;
     bool skipRef = false;
+    bool compileOnly = false;
     float fbSteps = 32.f;
     float fbDiv = 2.f;
+    int fbW = 2560, fbH = 1440;
     const char* fbOutDir = nullptr;
     const char* snap2Arg = nullptr;
     const char* tag2Arg = nullptr;
@@ -230,9 +232,15 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
         else if (!strcmp(argv[ai], "--with-ref160")) { skipRef = false; }
+        else if (!strcmp(argv[ai], "--compile-only")) { compileOnly = true; }
+        else if (!strcmp(argv[ai], "--shader-cache") && ai + 1 < argc) { SetShaderCache(argv[++ai]); }
         else if (!strcmp(argv[ai], "--out-dir") && ai + 1 < argc) { fbOutDir = argv[++ai]; }
         else if (!strcmp(argv[ai], "--steps") && ai + 1 < argc) { fbSteps = (float)atoi(argv[++ai]); }
         else if (!strcmp(argv[ai], "--divisor") && ai + 1 < argc) { fbDiv = (float)atoi(argv[++ai]); }
+        else if (!strcmp(argv[ai], "--res") && ai + 1 < argc) {
+            int rw = 0, rh = 0;
+            if (sscanf(argv[++ai], "%dx%d", &rw, &rh) == 2 && rw >= 320 && rh >= 180) { fbW = rw; fbH = rh; }
+        }
         else if (argv[ai][0] != '-') {
             if (!snap2Arg) snap2Arg = argv[ai];
             else if (!tag2Arg) tag2Arg = argv[ai];
@@ -271,14 +279,18 @@ int main(int argc, char** argv) {
     }
     printf("Loaded ASVR snapshot %s (%ld bytes, %ux%u, %u storms)\n",
            snapPath, snapSz, renderer.earth->replayW, renderer.earth->replayH, renderer.earth->stormCount);
+    if (compileOnly) {
+        free(src); free(snap); free(shader); free(noise);
+        return 0;
+    }
 
     const float identityAxes[12]={1,0,0,0, 0,1,0,0, 0,0,1,0};
     double ms=0;
     char out[256];
 
-    // --flight-bench (or --all): 1440p replay flight perf & consistency suite
+    // --flight-bench (or --all): replay flight perf & consistency suite
     if (runBench) {
-        const int RW = 2560, RH = 1440;
+        const int RW = fbW, RH = fbH;
         char dir[192];
         if (fbOutDir && fbOutDir[0]) snprintf(dir, sizeof dir, "%s", fbOutDir);
         else {

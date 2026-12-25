@@ -1,4 +1,6 @@
 """Evaluate zoom, rotation and time-warp consistency captures from render.exe --consistency."""
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import sys
 
@@ -129,193 +131,194 @@ def edge_strength(img):
     return float(np.percentile(np.hypot(gx, gy), 99))
 
 
-def inspect_fast32(capture):
+def _eval_fast_case(capture, name):
+    live_p = capture / f'cons_{name}.rgba'
+    set_p = capture / f'cons_{name}_set32.rgba'
+    if not live_p.exists() or not set_p.exists():
+        return None
+    live = np.memmap(live_p, np.uint8, 'r', shape=(24, 720, 1280, 4))[:, :, :, :3].astype('f')
+    nset = 3 if name == 'zoom_near' else 2
+    s32 = np.memmap(set_p, np.uint8, 'r', shape=(nset, 720, 1280, 4))[:, :, :, :3].astype('f')
+    ref2_p = capture / f'cons_{name}_ref2.rgba'
+    ref2 = (np.memmap(ref2_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
+            if ref2_p.exists() else None)
+    # Temporal lag: live[12] vs settled same-budget at identical pose t=12
+    dlag = np.abs(live[12] - s32[1])
+    lag_mae = float(dlag.mean())
+    lag_p99 = float(np.percentile(dlag.max(axis=2), 99))
+    # Cold vs settled jitter/convergence gap at t=12
+    dcold = np.abs(s32[0] - s32[1])
+    cold_mae = float(dcold.mean())
+    std12 = float((live[12] @ LUMA).std())
+    edge12 = edge_strength(live[12])
+    step_w = step_p99 = long_w = long_p99 = 0.0
+    extra = f'cold_vs_set={cold_mae:.2f}'
+    floor2 = None
+    if ref2 is not None:
+        d2 = np.abs(s32[1] - ref2[2])
+        floor2 = (float(d2.mean()), float(np.percentile(d2.max(2), 99)))
+        extra += f' floor2={floor2[0]:.2f}/{floor2[1]:.1f}'
+    extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(s32[1]):.1f}/' + (
+        f'{edge_strength(ref2[2]):.1f}' if ref2 is not None else '0.0')
+    if name == 'zoom_mid' and ref2 is not None:
+        band = np.abs(live[12] - ref2[2])[200:330]
+        band2 = np.abs(s32[1] - ref2[2])[200:330]
+        extra += f' band={band.mean():.2f}/{band2.mean():.2f}'
+
+    if name in ('fov_zoom', 'fov_high', 'zoom_far'):
+        span = 0.55 if name == 'fov_zoom' else 0.60
+        scales = [1.0 - span * (t / 12.0 if t <= 12 else (24 - t) / 12.0) for t in range(24)]
+        ws, wp = [], []
+        for k in range(23):
+            pred, m = warp_fov(live[k], scales[k], scales[k + 1])
+            d = np.abs(live[k + 1] - pred)
+            ws.append(d[m].mean()); wp.append(np.percentile(d.max(2)[m], 99))
+        step_w, step_p99 = float(np.mean(ws)), float(np.mean(wp))
+        ratio = scales[0] / scales[12]
+        blur = np.stack([gaussian_filter(live[12, :, :, c], 0.45 * ratio) for c in range(3)], axis=2)
+        pred, m = warp_fov(blur, scales[12], scales[0])
+        dl = np.abs(live[0] - pred)
+        long_w, long_p99 = float(dl[m].mean()), float(np.percentile(dl.max(2)[m], 99))
+        blur_s = np.stack([gaussian_filter(s32[1, :, :, c], 0.45 * ratio) for c in range(3)], axis=2)
+        pred_s, ms = warp_fov(blur_s, scales[12], scales[0])
+        ds = np.abs(live[0] - pred_s)
+        extra += f' set_fov={ds[ms].mean():.2f}/{np.percentile(ds.max(2)[ms],99):.1f}'
+    elif name in ('rotate_yaw', 'rotate_pitch'):
+        def ang(t):
+            return (1.5 * np.pi / 180.0 * t, -0.08) if name == 'rotate_yaw' else (0.0, -0.25 + (0.40 / 24.0) * t)
+        ws, wp = [], []
+        for k in range(23):
+            y0, p0 = ang(k); y1, p1 = ang(k + 1)
+            pred, m = warp_rotate(live[k], y0, p0, y1, p1)
+            d = np.abs(live[k + 1] - pred)
+            ws.append(d[m].mean()); wp.append(np.percentile(d.max(2)[m], 99))
+        step_w, step_p99 = float(np.mean(ws)), float(np.mean(wp))
+        y0, p0 = ang(0); y1, p1 = ang(12)
+        pred, m = warp_rotate(live[0], y0, p0, y1, p1)
+        dl = np.abs(live[12] - pred)
+        long_w, long_p99 = float(dl[m].mean()), float(np.percentile(dl.max(2)[m], 99))
+    elif name in ('zoom_mid', 'zoom_high', 'zoom_ceil'):
+        cfg = {
+            'zoom_mid':  (7400.0, -0.14, 250.0, 3200.0),
+            'zoom_high': (35000.0, -0.47, 2000.0, 3400.0),
+            'zoom_ceil': (8500.0, -0.36, 1400.0, 3200.0),
+        }[name]
+        alt0, pitch, step_d, calt = cfg
+        ws, wp = [], []
+        for k in range(23):
+            pred, m = warp_sphere_dolly(live[k], alt0, pitch, step_d * k, step_d * (k + 1), calt)
+            d = np.abs(live[k + 1] - pred)
+            if m.any():
+                ws.append(d[m].mean()); wp.append(np.percentile(d.max(2)[m], 99))
+        step_w, step_p99 = float(np.mean(ws)), float(np.mean(wp))
+        pred, m = warp_sphere_dolly(live[8], alt0, pitch, step_d * 8, step_d * 12, calt)
+        dl = np.abs(live[12] - pred)
+        long_w, long_p99 = float(dl[m].mean()), float(np.percentile(dl.max(2)[m], 99))
+        extra += f' max_step={max(ws):.2f}@{int(np.argmax(ws))}'
+    elif name == 'zoom_near':
+        seams = []
+        for img in (live[0], live[12], s32[0], s32[1]):
+            rows = (img[400:620] @ LUMA).mean(axis=1)
+            seams.append(float(np.abs(np.diff(rows, n=2)).max()))
+        c0 = live[0][240:480, 480:800]
+        c1 = s32[2][240:480, 480:800]
+        dd = np.abs(c0 - c1)
+        long_w, long_p99 = float(dd.mean()), float(np.percentile(dd.max(2), 99))
+        extra += f' seam(t0/t12/c12/s12)={[round(x,2) for x in seams]} hitch_mean={(c0@LUMA).mean():.1f}->{(c1@LUMA).mean():.1f}'
+    elif name == 'warp_fast':
+        stds = [float((live[k] @ LUMA).std()) for k in range(24)]
+        jumps = [float(np.abs(live[k + 1] - live[k]).mean()) for k in range(23)]
+        step_w, step_p99 = float(np.mean(jumps)), float(np.max(jumps))
+        extra += f' std={min(stds):.1f}..{max(stds):.1f}'
+    elif name == 'shadow_dolly':
+        ws, wp = [], []
+        for k in range(23):
+            pred, m = warp_sphere_dolly(live[k], 5000.0, -0.65, 2400.0 * k, 2400.0 * (k + 1), 0.0, R=600000.0)
+            om = m & ocean_mask(live[k + 1], 4) & ocean_mask(pred, 4)
+            if om.sum() > 200:
+                d = np.abs(live[k + 1] - pred)
+                ws.append(d[om].mean()); wp.append(np.percentile(d.max(2)[om], 99))
+        step_w, step_p99 = (float(np.mean(ws)), float(np.mean(wp))) if ws else (0.0, 0.0)
+        pred12, m12 = warp_sphere_dolly(live[0], 5000.0, -0.65, 0.0, 2400.0 * 12, 0.0, R=600000.0)
+        om12 = m12 & ocean_mask(live[12], 4) & ocean_mask(pred12, 4)
+        dl12 = np.abs(live[12] - pred12)
+        pred23, m23 = warp_sphere_dolly(live[0], 5000.0, -0.65, 0.0, 2400.0 * 23, 0.0, R=600000.0)
+        om23 = m23 & ocean_mask(live[23], 4) & ocean_mask(pred23, 4)
+        dl23 = np.abs(live[23] - pred23)
+        long_w = float(dl23[om23].mean()) if om23.sum() > 200 else 0.0
+        long_p99 = float(np.percentile(dl23.max(2)[om23], 99)) if om23.sum() > 200 else 0.0
+        om_lag = ocean_mask(s32[1], 4)
+        shd_lag = float(dlag[om_lag].mean()) if om_lag.any() else 0.0
+        drops = [float(114.8 - live[tk][:, :, 2][ocean_mask(live[tk], 4)].mean())
+                 if ocean_mask(live[tk], 4).any() else 0.0 for tk in (0, 12, 23)]
+        extra += f' shd_lag={shd_lag:.2f} shd_0->12={dl12[om12].mean() if om12.sum()>200 else 0:.2f} drops={[round(x,1) for x in drops]}'
+    elif name == 'shadow_lowsun':
+        scales = [1.0 - 0.60 * (t / 12.0 if t <= 12 else (24 - t) / 12.0) for t in range(24)]
+        ws, wp = [], []
+        for k in range(23):
+            pred, m = warp_fov(live[k], scales[k], scales[k + 1])
+            om = m & ocean_mask(live[k + 1], 4) & ocean_mask(pred, 4)
+            if om.sum() > 200:
+                d = np.abs(live[k + 1] - pred)
+                ws.append(d[om].mean()); wp.append(np.percentile(d.max(2)[om], 99))
+        step_w, step_p99 = (float(np.mean(ws)), float(np.mean(wp))) if ws else (0.0, 0.0)
+        ratio = scales[0] / scales[12]
+        blur = np.stack([gaussian_filter(live[12, :, :, c], 0.45 * ratio) for c in range(3)], axis=2)
+        pred, m = warp_fov(blur, scales[12], scales[0])
+        om = m & ocean_mask(live[0], 4) & ocean_mask(pred, 4)
+        dl = np.abs(live[0] - pred)
+        long_w = float(dl[om].mean()) if om.sum() > 200 else 0.0
+        long_p99 = float(np.percentile(dl.max(2)[om], 99)) if om.sum() > 200 else 0.0
+        om12 = ocean_mask(live[12], 6)
+        gx, gy = np.gradient(live[12, :, :, 2])
+        g99 = float(np.percentile(np.hypot(gx, gy)[om12], 99)) if om12.any() else 0.0
+        shd_lag = float(dlag[om12].mean()) if om12.any() else 0.0
+        shd_std = float(live[12, :, :, 2][om12].std()) if om12.any() else 0.0
+        extra += f' shd_lag={shd_lag:.2f} shd_grad99={g99:.2f} shd_std={shd_std:.2f}'
+    elif name == 'shadow_pan':
+        R = 6371000.0
+        ws, wp = [], []
+        for k in range(23):
+            e0 = np.array([75.0 * k, R + 5500.0, 0.0], dtype='f')
+            e1 = np.array([75.0 * (k + 1), R + 5500.0, 0.0], dtype='f')
+            y0, y1 = 0.5 * np.pi / 180.0 * k, 0.5 * np.pi / 180.0 * (k + 1)
+            pred, m = warp_sphere_pose(live[k], R, e0, y0, -0.42, e1, y1, -0.42, 0.0)
+            om = m & ocean_mask(live[k + 1], 4) & ocean_mask(pred, 4)
+            if om.sum() > 200:
+                d = np.abs(live[k + 1] - pred)
+                ws.append(d[om].mean()); wp.append(np.percentile(d.max(2)[om], 99))
+        step_w, step_p99 = (float(np.mean(ws)), float(np.mean(wp))) if ws else (0.0, 0.0)
+        e0 = np.array([0.0, R + 5500.0, 0.0], dtype='f')
+        e12 = np.array([75.0 * 12, R + 5500.0, 0.0], dtype='f')
+        pred, m = warp_sphere_pose(live[0], R, e0, 0.0, -0.42, e12, 6.0 * np.pi / 180.0, -0.42, 0.0)
+        om = m & ocean_mask(live[12], 4) & ocean_mask(pred, 4)
+        dl = np.abs(live[12] - pred)
+        long_w = float(dl[om].mean()) if om.sum() > 200 else 0.0
+        long_p99 = float(np.percentile(dl.max(2)[om], 99)) if om.sum() > 200 else 0.0
+        om_lag = ocean_mask(s32[1], 4)
+        shd_lag = float(dlag[om_lag].mean()) if om_lag.any() else 0.0
+        extra += f' shd_lag={shd_lag:.2f} shd_max_step={max(ws) if ws else 0:.2f}@{int(np.argmax(ws)) if ws else 0}'
+
+    line = f'{name:13s} | {lag_mae:7.2f} {lag_p99:7.1f} | {step_w:6.2f} {step_p99:6.1f} | {long_w:6.2f} {long_p99:6.1f} | {std12:5.1f} {edge12:5.1f} | {extra}'
+    metrics_dict = dict(lag_mae=lag_mae, lag_p99=lag_p99, step_w=step_w, step_p99=step_p99,
+                        floor2=floor2[0] if floor2 else 0.0)
+    return name, line, metrics_dict
+
+
+def inspect_fast32(capture, tag='fast32'):
     capture = Path(capture)
     print(f'{"case":12s} | {"lag_mae":>7s} {"lag_p99":>7s} | {"step_w":>6s} {"step99":>6s} | {"long_w":>6s} {"long99":>6s} | {"std":>5s} {"edge":>5s} | {"extra":s}')
     found = {}
-    for name in CASES32:
-        live_p = capture / f'cons_{name}.rgba'
-        set_p = capture / f'cons_{name}_set32.rgba'
-        if not live_p.exists() or not set_p.exists():
+    workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(lambda n: _eval_fast_case(capture, n), CASES32))
+    for item in results:
+        if item is None:
             continue
-        live = np.memmap(live_p, np.uint8, 'r', shape=(24, 720, 1280, 4))[:, :, :, :3].astype('f')
-        nset = 3 if name == 'zoom_near' else 2
-        s32 = np.memmap(set_p, np.uint8, 'r', shape=(nset, 720, 1280, 4))[:, :, :, :3].astype('f')
-        ref2_p = capture / f'cons_{name}_ref2.rgba'
-        ref2 = (np.memmap(ref2_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
-                if ref2_p.exists() else None)
-        # Temporal lag: live[12] vs settled 32-step at identical pose t=12
-        dlag = np.abs(live[12] - s32[1])
-        lag_mae = float(dlag.mean())
-        lag_p99 = float(np.percentile(dlag.max(axis=2), 99))
-        # Cold vs settled 32-step jitter/convergence gap at t=12
-        dcold = np.abs(s32[0] - s32[1])
-        cold_mae = float(dcold.mean())
-        std12 = float((live[12] @ LUMA).std())
-        edge12 = edge_strength(live[12])
-        step_w = step_p99 = long_w = long_p99 = 0.0
-        extra = f'cold_vs_set={cold_mae:.2f}'
-        floor2 = None
-        if ref2 is not None:
-            d2 = np.abs(s32[1] - ref2[2])
-            floor2 = (float(d2.mean()), float(np.percentile(d2.max(2), 99)))
-            extra += f' floor2={floor2[0]:.2f}/{floor2[1]:.1f}'
-        extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(s32[1]):.1f}/' + (
-            f'{edge_strength(ref2[2]):.1f}' if ref2 is not None else '0.0')
-        if name == 'zoom_mid' and ref2 is not None:
-            band = np.abs(live[12] - ref2[2])[200:330]
-            band2 = np.abs(s32[1] - ref2[2])[200:330]
-            extra += f' band={band.mean():.2f}/{band2.mean():.2f}'
-
-        if name in ('fov_zoom', 'fov_high', 'zoom_far'):
-            span = 0.55 if name == 'fov_zoom' else 0.60
-            scales = [1.0 - span * (t / 12.0 if t <= 12 else (24 - t) / 12.0) for t in range(24)]
-            ws, wp = [], []
-            for k in range(23):
-                pred, m = warp_fov(live[k], scales[k], scales[k + 1])
-                d = np.abs(live[k + 1] - pred)
-                ws.append(d[m].mean()); wp.append(np.percentile(d.max(2)[m], 99))
-            step_w, step_p99 = float(np.mean(ws)), float(np.mean(wp))
-            ratio = scales[0] / scales[12]
-            blur = np.stack([gaussian_filter(live[12, :, :, c], 0.45 * ratio) for c in range(3)], axis=2)
-            pred, m = warp_fov(blur, scales[12], scales[0])
-            dl = np.abs(live[0] - pred)
-            long_w, long_p99 = float(dl[m].mean()), float(np.percentile(dl.max(2)[m], 99))
-            # Also check settled t12 -> settled t0 (pure spatial FOV invariance, zero temporal lag!)
-            blur_s = np.stack([gaussian_filter(s32[1, :, :, c], 0.45 * ratio) for c in range(3)], axis=2)
-            pred_s, ms = warp_fov(blur_s, scales[12], scales[0])
-            ds = np.abs(live[0] - pred_s)
-            extra += f' set_fov={ds[ms].mean():.2f}/{np.percentile(ds.max(2)[ms],99):.1f}'
-        elif name in ('rotate_yaw', 'rotate_pitch'):
-            def ang(t):
-                return (1.5 * np.pi / 180.0 * t, -0.08) if name == 'rotate_yaw' else (0.0, -0.25 + (0.40 / 24.0) * t)
-            ws, wp = [], []
-            for k in range(23):
-                y0, p0 = ang(k); y1, p1 = ang(k + 1)
-                pred, m = warp_rotate(live[k], y0, p0, y1, p1)
-                d = np.abs(live[k + 1] - pred)
-                ws.append(d[m].mean()); wp.append(np.percentile(d.max(2)[m], 99))
-            step_w, step_p99 = float(np.mean(ws)), float(np.mean(wp))
-            y0, p0 = ang(0); y1, p1 = ang(12)
-            pred, m = warp_rotate(live[0], y0, p0, y1, p1)
-            dl = np.abs(live[12] - pred)
-            long_w, long_p99 = float(dl[m].mean()), float(np.percentile(dl.max(2)[m], 99))
-        elif name in ('zoom_mid', 'zoom_high', 'zoom_ceil'):
-            cfg = {
-                'zoom_mid':  (7400.0, -0.14, 250.0, 3200.0),
-                'zoom_high': (35000.0, -0.47, 2000.0, 3400.0),
-                'zoom_ceil': (8500.0, -0.36, 1400.0, 3200.0),
-            }[name]
-            alt0, pitch, step_d, calt = cfg
-            ws, wp = [], []
-            for k in range(23):
-                pred, m = warp_sphere_dolly(live[k], alt0, pitch, step_d * k, step_d * (k + 1), calt)
-                d = np.abs(live[k + 1] - pred)
-                if m.any():
-                    ws.append(d[m].mean()); wp.append(np.percentile(d.max(2)[m], 99))
-            step_w, step_p99 = float(np.mean(ws)), float(np.mean(wp))
-            # 4-frame dolly warp around midpoint (t=8 -> t=12)
-            pred, m = warp_sphere_dolly(live[8], alt0, pitch, step_d * 8, step_d * 12, calt)
-            dl = np.abs(live[12] - pred)
-            long_w, long_p99 = float(dl[m].mean()), float(np.percentile(dl.max(2)[m], 99))
-            # Frame-to-frame max jump spike (catches ceiling/LOD crossings!)
-            extra += f' max_step={max(ws):.2f}@{int(np.argmax(ws))}'
-        elif name == 'zoom_near':
-            # Check horizontal seam (max row second difference inside lower cloud rows 400..620)
-            seams = []
-            for img in (live[0], live[12], s32[0], s32[1]):
-                rows = (img[400:620] @ LUMA).mean(axis=1)
-                seams.append(float(np.abs(np.diff(rows, n=2)).max()))
-            # Hitchcock dolly pair: live[0] (settled wide at d=0) vs s32[2] (settled narrowed at d=1200)
-            # Compare central 320x240 cloud patch mean/std/edge + pixel MAE
-            c0 = live[0][240:480, 480:800]
-            c1 = s32[2][240:480, 480:800]
-            dd = np.abs(c0 - c1)
-            long_w, long_p99 = float(dd.mean()), float(np.percentile(dd.max(2), 99))
-            extra += f' seam(t0/t12/c12/s12)={[round(x,2) for x in seams]} hitch_mean={(c0@LUMA).mean():.1f}->{(c1@LUMA).mean():.1f}'
-        elif name == 'warp_fast':
-            stds = [float((live[k] @ LUMA).std()) for k in range(24)]
-            jumps = [float(np.abs(live[k + 1] - live[k]).mean()) for k in range(23)]
-            step_w, step_p99 = float(np.mean(jumps)), float(np.max(jumps))
-            extra += f' std={min(stds):.1f}..{max(stds):.1f}'
-        elif name == 'shadow_dolly':
-            # Exact ground-sphere (r = R, zero parallax!) reprojection on pure ocean-shadow pixels!
-            ws, wp = [], []
-            for k in range(23):
-                pred, m = warp_sphere_dolly(live[k], 5000.0, -0.65, 2400.0 * k, 2400.0 * (k + 1), 0.0, R=600000.0)
-                om = m & ocean_mask(live[k + 1], 4) & ocean_mask(pred, 4)
-                if om.sum() > 200:
-                    d = np.abs(live[k + 1] - pred)
-                    ws.append(d[om].mean()); wp.append(np.percentile(d.max(2)[om], 99))
-            step_w, step_p99 = (float(np.mean(ws)), float(np.mean(wp))) if ws else (0.0, 0.0)
-            # Long ground warp: t=0 (5 km, full sunMap) -> t=12 (22 km) and t=0 -> t=23 (38 km, direct shadowAt)
-            pred12, m12 = warp_sphere_dolly(live[0], 5000.0, -0.65, 0.0, 2400.0 * 12, 0.0, R=600000.0)
-            om12 = m12 & ocean_mask(live[12], 4) & ocean_mask(pred12, 4)
-            dl12 = np.abs(live[12] - pred12)
-            pred23, m23 = warp_sphere_dolly(live[0], 5000.0, -0.65, 0.0, 2400.0 * 23, 0.0, R=600000.0)
-            om23 = m23 & ocean_mask(live[23], 4) & ocean_mask(pred23, 4)
-            dl23 = np.abs(live[23] - pred23)
-            long_w = float(dl23[om23].mean()) if om23.sum() > 200 else 0.0
-            long_p99 = float(np.percentile(dl23.max(2)[om23], 99)) if om23.sum() > 200 else 0.0
-            om_lag = ocean_mask(s32[1], 4)
-            shd_lag = float(dlag[om_lag].mean()) if om_lag.any() else 0.0
-            # Shadow depth (mean ocean B drop from clear 114.8) at t=0, 12, 23
-            drops = [float(114.8 - live[tk][:, :, 2][ocean_mask(live[tk], 4)].mean())
-                     if ocean_mask(live[tk], 4).any() else 0.0 for tk in (0, 12, 23)]
-            extra += f' shd_lag={shd_lag:.2f} shd_0->12={dl12[om12].mean() if om12.sum()>200 else 0:.2f} drops={[round(x,1) for x in drops]}'
-        elif name == 'shadow_lowsun':
-            scales = [1.0 - 0.60 * (t / 12.0 if t <= 12 else (24 - t) / 12.0) for t in range(24)]
-            ws, wp = [], []
-            for k in range(23):
-                pred, m = warp_fov(live[k], scales[k], scales[k + 1])
-                om = m & ocean_mask(live[k + 1], 4) & ocean_mask(pred, 4)
-                if om.sum() > 200:
-                    d = np.abs(live[k + 1] - pred)
-                    ws.append(d[om].mean()); wp.append(np.percentile(d.max(2)[om], 99))
-            step_w, step_p99 = (float(np.mean(ws)), float(np.mean(wp))) if ws else (0.0, 0.0)
-            ratio = scales[0] / scales[12]
-            blur = np.stack([gaussian_filter(live[12, :, :, c], 0.45 * ratio) for c in range(3)], axis=2)
-            pred, m = warp_fov(blur, scales[12], scales[0])
-            om = m & ocean_mask(live[0], 4) & ocean_mask(pred, 4)
-            dl = np.abs(live[0] - pred)
-            long_w = float(dl[om].mean()) if om.sum() > 200 else 0.0
-            long_p99 = float(np.percentile(dl.max(2)[om], 99)) if om.sum() > 200 else 0.0
-            # Measure ocean shadow banding gradient p99 at magnified t=12!
-            om12 = ocean_mask(live[12], 6)
-            gx, gy = np.gradient(live[12, :, :, 2])
-            g99 = float(np.percentile(np.hypot(gx, gy)[om12], 99)) if om12.any() else 0.0
-            shd_lag = float(dlag[om12].mean()) if om12.any() else 0.0
-            shd_std = float(live[12, :, :, 2][om12].std()) if om12.any() else 0.0
-            extra += f' shd_lag={shd_lag:.2f} shd_grad99={g99:.2f} shd_std={shd_std:.2f}'
-        elif name == 'shadow_pan':
-            # Exact ground-sphere warp across horizontal flight + yaw!
-            R = 6371000.0
-            ws, wp = [], []
-            for k in range(23):
-                e0 = np.array([75.0 * k, R + 5500.0, 0.0], dtype='f')
-                e1 = np.array([75.0 * (k + 1), R + 5500.0, 0.0], dtype='f')
-                y0, y1 = 0.5 * np.pi / 180.0 * k, 0.5 * np.pi / 180.0 * (k + 1)
-                pred, m = warp_sphere_pose(live[k], R, e0, y0, -0.42, e1, y1, -0.42, 0.0)
-                om = m & ocean_mask(live[k + 1], 4) & ocean_mask(pred, 4)
-                if om.sum() > 200:
-                    d = np.abs(live[k + 1] - pred)
-                    ws.append(d[om].mean()); wp.append(np.percentile(d.max(2)[om], 99))
-            step_w, step_p99 = (float(np.mean(ws)), float(np.mean(wp))) if ws else (0.0, 0.0)
-            e0 = np.array([0.0, R + 5500.0, 0.0], dtype='f')
-            e12 = np.array([75.0 * 12, R + 5500.0, 0.0], dtype='f')
-            pred, m = warp_sphere_pose(live[0], R, e0, 0.0, -0.42, e12, 6.0 * np.pi / 180.0, -0.42, 0.0)
-            om = m & ocean_mask(live[12], 4) & ocean_mask(pred, 4)
-            dl = np.abs(live[12] - pred)
-            long_w = float(dl[om].mean()) if om.sum() > 200 else 0.0
-            long_p99 = float(np.percentile(dl.max(2)[om], 99)) if om.sum() > 200 else 0.0
-            om_lag = ocean_mask(s32[1], 4)
-            shd_lag = float(dlag[om_lag].mean()) if om_lag.any() else 0.0
-            extra += f' shd_lag={shd_lag:.2f} shd_max_step={max(ws) if ws else 0:.2f}@{int(np.argmax(ws)) if ws else 0}'
-
-        print(f'{name:13s} | {lag_mae:7.2f} {lag_p99:7.1f} | {step_w:6.2f} {step_p99:6.1f} | {long_w:6.2f} {long_p99:6.1f} | {std12:5.1f} {edge12:5.1f} | {extra}')
-        found[name] = dict(lag_mae=lag_mae, lag_p99=lag_p99, step_w=step_w, step_p99=step_p99,
-                           floor2=floor2[0] if floor2 else 0.0)
-    return gate('fast32', found, GATES32)
+        name, line, metrics_dict = item
+        print(line)
+        found[name] = metrics_dict
+    return gate(tag, found, GATES32)
 
 
 def warp_fov(img, src_scale, dst_scale):
@@ -495,9 +498,10 @@ def inspect_dir(capture, sheet_dir=None):
 
 
 if __name__ == '__main__':
-    if '--fast32' in sys.argv:
-        args = [a for a in sys.argv[1:] if a != '--fast32']
-        ok = inspect_fast32(args[0] if args else '.build')
+    if '--fast' in sys.argv or '--fast32' in sys.argv:
+        tag = 'fast' if '--fast' in sys.argv else 'fast32'
+        args = [a for a in sys.argv[1:] if a not in ('--fast', '--fast32')]
+        ok = inspect_fast32(args[0] if args else '.build', tag=tag)
     else:
         cap = sys.argv[1] if len(sys.argv) > 1 else '.build'
         sheets = sys.argv[2] if len(sys.argv) > 2 else None

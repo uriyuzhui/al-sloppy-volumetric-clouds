@@ -154,6 +154,13 @@ static bool lightDrifted(const float* cam, const LightBasis& b, float limit) {
     return fabsf(hx) > limit || fabsf(hy) > limit;
 }
 
+static char shaderCacheDir[260] = {};
+API void SetShaderCache(const char* dir) {
+    Guard lock;
+    if (dir && dir[0]) snprintf(shaderCacheDir, sizeof shaderCacheDir, "%s", dir);
+    else shaderCacheDir[0] = '\0';
+}
+
 static void shaderHashMix(unsigned long long& h1, unsigned long long& h2, const void* data, size_t n) {
     const unsigned char* p = (const unsigned char*)data;
     for (size_t i = 0; i < n; ++i) {
@@ -166,7 +173,7 @@ static void shaderHashMix(unsigned long long& h1, unsigned long long& h2, const 
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob, bool replay=false) {
     const size_t srcLen = strlen(src);
     char cachePath[512] = {};
-    const char* cacheDir = getenv("ASVC_SHADER_CACHE");
+    const char* cacheDir = shaderCacheDir[0] ? shaderCacheDir : nullptr;
     if (cacheDir && cacheDir[0]) {
         unsigned long long h1 = 14695981039346656037ULL, h2 = 0xcbf29ce484222325ULL;
         shaderHashMix(h1, h2, src, srcLen);

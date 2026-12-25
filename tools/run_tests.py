@@ -1,58 +1,59 @@
-"""Unified test runner for ASVC with DXBC shader caching and explicit config flags.
+"""Unified test runner for ASVC with explicit CLI shader cache and CPU/GPU pipelining.
 
-Defaults to the shipping configuration (`--divisor 2`, `--steps 32`) without
-160-step ground-truth or deprecated legacy procedural Earth checks unless
-explicitly requested.
+Defaults to `--divisor 2 --steps 32` without 160-step ground-truth or deprecated
+legacy procedural Earth checks unless explicitly requested. Uses no system-level
+environment variables.
 
 Examples:
     python tools/run_tests.py
     python tools/run_tests.py --divisor 1,2,3,4 --steps 32,48,96 --with-ref160
-    python tools/run_tests.py --only-replay --with-ref160 --tag r6
-    python tools/run_tests.py --with-legacy-earth
+    python tools/run_tests.py --only-replay --res 1920x1080 --tag laptop
+    python tools/run_tests.py --with-legacy-earth --no-shader-cache
 """
 from __future__ import annotations
 
 import argparse
-import ctypes
-import os
+from concurrent.futures import Future, ThreadPoolExecutor
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / '.build'
+_PRINT_LOCK = threading.Lock()
 
 
-def run_step(name: str, cmd: list[str], env: dict[str, str], log_path: Path | None = None) -> tuple[int, float]:
+def run_step(name: str, cmd: list[str], log_path: Path | None = None) -> tuple[str, int, float]:
     t0 = time.perf_counter()
-    print(f'=== {name} ===', flush=True)
-    proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with _PRINT_LOCK:
+        print(f'=== {name} ===', flush=True)
+    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     dt = time.perf_counter() - t0
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(proc.stdout, encoding='utf-8')
-    # Echo concise summary tail (or full output on failure)
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    if proc.returncode != 0:
-        for ln in lines[-30:]:
+    tail = lines[-30:] if proc.returncode != 0 else lines[-4:]
+    with _PRINT_LOCK:
+        for ln in tail:
             print(f'  {ln}')
-    else:
-        for ln in lines[-6:]:
-            print(f'  {ln}')
-    print(f'>>> {name}: exit={proc.returncode} ({dt:.1f}s)', flush=True)
-    return proc.returncode, dt
+        print(f'>>> {name}: exit={proc.returncode} ({dt:.1f}s)', flush=True)
+    return name, proc.returncode, dt
 
 
-def validate_legacy_earth(env: dict[str, str], log_path: Path) -> tuple[int, float]:
+def validate_legacy_earth(cache_dir: Path | None, log_path: Path) -> tuple[str, int, float]:
     """[DEPRECATED] Compile-validate legacy procedural ASVC_EARTH shaders."""
-    t0 = time.perf_counter()
-    print('=== legacy_earth_validate [DEPRECATED] ===', flush=True)
+    cache_arg = str(cache_dir) if cache_dir else ''
     code = (
-        "import ctypes, pathlib, time; "
+        "import ctypes, pathlib, sys, time; "
         "dll = ctypes.CDLL(str(pathlib.Path('.build/asvc-native.dll').resolve())); "
+        "dll.SetShaderCache.argtypes = [ctypes.c_char_p]; "
         "dll.Validate.argtypes = [ctypes.c_char_p]; dll.Validate.restype = ctypes.c_int; "
         "dll.Report.restype = ctypes.c_char_p; "
+        f"cache = {cache_arg!r}; "
+        "dll.SetShaderCache(cache.encode('utf-8') if cache else None); "
         "src = pathlib.Path('GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl').read_text(encoding='utf-8'); "
         "t0 = time.perf_counter(); "
         "ok = dll.Validate(('#define ASVC_EARTH 1\\n' + src).encode('utf-8')); "
@@ -60,13 +61,17 @@ def validate_legacy_earth(env: dict[str, str], log_path: Path) -> tuple[int, flo
         "print(f'ASVC_EARTH Validate() {\"OK\" if ok else \"FAIL\"} in {dt:.2f}s'); "
         "if not ok: print(dll.Report().decode('utf-8', 'replace')); raise SystemExit(1)"
     )
-    return run_step('legacy_earth_validate', [sys.executable, '-c', code], env, log_path)
+    return run_step('legacy_earth_validate', [sys.executable, '-c', code], log_path)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='Fast unified ASVC test runner (defaults: --divisor 2 --steps 32).')
-    ap.add_argument('--divisor', default='2', help='Benchmark divisor(s), comma-separated (default: 2).')
-    ap.add_argument('--steps', default='32', help='Sequence/flight step budget(s), comma-separated (default: 32).')
+    ap.add_argument('--divisor', default='2', help='Benchmark/consistency divisor(s), comma-separated (default: 2).')
+    ap.add_argument('--steps', default='32', help='Sequence/consistency/flight step budget(s), comma-separated (default: 32).')
+    ap.add_argument('--res', default='2560x1440', help='Replay flight-bench resolution WxH (default: 2560x1440).')
+    ap.add_argument('--shader-cache', type=Path, default=BUILD / 'shader_cache',
+                    help='Directory for DXBC disk cache passed via CLI (default: .build/shader_cache).')
+    ap.add_argument('--no-shader-cache', action='store_true', help='Disable DXBC disk cache.')
     ap.add_argument('--with-ref160', action='store_true',
                     help='Include 160-step ground-truth consistency and replay ref160 passes.')
     ap.add_argument('--with-legacy-earth', action='store_true',
@@ -78,98 +83,139 @@ def main() -> int:
     ap.add_argument('--skip-flight', action='store_true', help='Skip render.exe --flight + tests/check_flight.py.')
     ap.add_argument('--skip-bench', action='store_true', help='Skip render.exe --benchmark.')
     ap.add_argument('--skip-motion', action='store_true', help='Skip render.exe --motion.')
-    ap.add_argument('--no-cache', action='store_true', help='Disable ASVC_SHADER_CACHE DXBC disk cache.')
     ap.add_argument('--tag', default='latest', help='Output tag under .build/runs/<tag>/ (default: latest).')
     ap.add_argument('--snapshot', default='.build/replay/earth.bin', help='ASVR replay snapshot path.')
-    ap.add_argument('--baseline-bench', default='.build/runs/r5/baseline/bench.log',
-                    help='Optional baseline bench.log for delta summary.')
-    ap.add_argument('--qa', action='store_true', help='Run tools/qa_inspect.py on panel images if present.')
+    ap.add_argument('--baseline-bench', type=Path, default=None,
+                    help='Optional baseline bench.log for delta comparison summary.')
+    ap.add_argument('--qa', action='store_true',
+                    help='Run optional non-gating Decision 2 visual triage on <out_dir>/panel if present.')
     args = ap.parse_args()
 
     out_dir = BUILD / 'runs' / args.tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    if args.no_cache:
-        env.pop('ASVC_SHADER_CACHE', None)
-    else:
-        cache_dir = BUILD / 'shader_cache'
+    cache_dir: Path | None = None
+    cache_flags: list[str] = []
+    if not args.no_shader_cache:
+        cache_dir = args.shader_cache
         cache_dir.mkdir(parents=True, exist_ok=True)
-        env['ASVC_SHADER_CACHE'] = str(cache_dir)
+        cache_flags = ['--shader-cache', str(cache_dir)]
 
     render_exe = str(BUILD / 'render.exe')
     replay_exe = str(BUILD / 'replay_atlas.exe')
     first_step = args.steps.split(',')[0].strip() or '32'
     first_div = args.divisor.split(',')[0].strip() or '2'
+    snap = ROOT / args.snapshot
 
-    results: list[tuple[str, int, float]] = []
     t_all = time.perf_counter()
+    results: list[tuple[str, int, float]] = []
+    cpu_futures: list[Future[tuple[str, int, float]]] = []
 
-    def record(name: str, cmd: list[str], log_name: str | None = None) -> int:
-        rc, dt = run_step(name, cmd, env, out_dir / log_name if log_name else None)
-        results.append((name, rc, dt))
-        return rc
+    def run_gpu(name: str, cmd: list[str], log_name: str) -> int:
+        res = run_step(name, cmd, out_dir / log_name)
+        results.append(res)
+        return res[1]
 
-    if not args.only_replay:
-        if args.with_legacy_earth:
-            rc, dt = validate_legacy_earth(env, out_dir / 'legacy_earth.log')
-            results.append(('legacy_earth_validate', rc, dt))
+    # Parallel compile pre-warm: overlaps stock FXC compile inside replay FXC compile on cold cache.
+    need_stock = not args.only_replay
+    need_replay = not args.skip_replay
+    if cache_dir is not None and need_stock and need_replay and snap.exists():
+        with ThreadPoolExecutor(max_workers=2) as pre:
+            f_stock = pre.submit(run_step, 'prewarm_stock',
+                                 [render_exe, '--compile-only', *cache_flags], out_dir / 'prewarm_stock.log')
+            f_replay = pre.submit(run_step, 'prewarm_replay',
+                                  [replay_exe, str(snap), args.tag, '--compile-only', *cache_flags],
+                                  out_dir / 'prewarm_replay.log')
+            results.append(f_stock.result())
+            results.append(f_replay.result())
 
-        if not args.skip_views:
-            record('views', [render_exe], 'views.log')
-            record('detail', [render_exe, '--detail'], 'detail.log')
-            record('check_py', [sys.executable, 'tests/check.py'], 'check.log')
+    # Pipeline CPU-bound Python checks behind serialized GPU captures (disjoint .rgba outputs).
+    with ThreadPoolExecutor(max_workers=4) as cpu_pool:
+        if need_stock:
+            if args.with_legacy_earth:
+                cpu_futures.append(cpu_pool.submit(validate_legacy_earth, cache_dir, out_dir / 'legacy_earth.log'))
 
-        if args.with_ref160:
-            record('cons_run', [render_exe, '--consistency'], 'cons_run.log')
-            record('cons_py', [sys.executable, 'tests/check_consistency.py'], 'cons.log')
-        else:
-            record('cons32_run', [render_exe, '--consistency32'], 'cons32_run.log')
-            record('cons32_py', [sys.executable, 'tests/check_consistency.py', '--fast32'], 'cons32.log')
+            if not args.skip_views:
+                rc1 = run_gpu('views', [render_exe, *cache_flags], 'views.log')
+                rc2 = run_gpu('detail', [render_exe, '--detail', *cache_flags], 'detail.log')
+                if rc1 == 0 and rc2 == 0:
+                    cpu_futures.append(cpu_pool.submit(
+                        run_step, 'check_py', [sys.executable, 'tests/check.py'], out_dir / 'check.log'))
 
-        if not args.skip_flight:
-            record('flight_run', [render_exe, '--flight'], 'flight_run.log')
-            record('flight_py', [sys.executable, 'tests/check_flight.py'], 'flight.log')
+            if args.with_ref160:
+                rc = run_gpu('consistency_ref',
+                             [render_exe, '--consistency', '--steps', first_step, '--divisor', first_div, *cache_flags],
+                             'consistency_ref.log')
+                if rc == 0:
+                    cpu_futures.append(cpu_pool.submit(
+                        run_step, 'consistency_py', [sys.executable, 'tests/check_consistency.py'],
+                        out_dir / 'consistency.log'))
+            else:
+                rc = run_gpu('consistency_fast',
+                             [render_exe, '--consistency-fast', '--steps', first_step, '--divisor', first_div, *cache_flags],
+                             'consistency_fast.log')
+                if rc == 0:
+                    cpu_futures.append(cpu_pool.submit(
+                        run_step, 'consistency_py', [sys.executable, 'tests/check_consistency.py', '--fast'],
+                        out_dir / 'consistency.log'))
 
-        if not args.skip_bench:
-            record('benchmark', [render_exe, '--benchmark', '--divisor', args.divisor], 'bench.log')
-            base_bench = ROOT / args.baseline_bench
-            bench_summary = BUILD / 'runs' / 'r4' / 'bench_summary.py'
-            if base_bench.exists() and bench_summary.exists() and args.divisor == '1,2,3,4':
-                record('bench_cmp', [sys.executable, str(bench_summary), str(base_bench),
-                                     str(out_dir / 'bench.log')], 'bench_cmp.log')
+            if not args.skip_flight:
+                rc = run_gpu('flight', [render_exe, '--flight', *cache_flags], 'flight_run.log')
+                if rc == 0:
+                    cpu_futures.append(cpu_pool.submit(
+                        run_step, 'flight_py', [sys.executable, 'tests/check_flight.py'], out_dir / 'flight.log'))
 
-        if not args.skip_motion:
-            record('motion', [render_exe, '--motion'], 'motion.log')
+            if not args.skip_bench:
+                rc = run_gpu('benchmark', [render_exe, '--benchmark', '--divisor', args.divisor, *cache_flags],
+                             'bench.log')
+                bench_summary = BUILD / 'runs' / 'r4' / 'bench_summary.py'
+                if rc == 0 and args.baseline_bench and args.baseline_bench.exists() and bench_summary.exists():
+                    cpu_futures.append(cpu_pool.submit(
+                        run_step, 'bench_cmp',
+                        [sys.executable, str(bench_summary), str(args.baseline_bench), str(out_dir / 'bench.log')],
+                        out_dir / 'bench_cmp.log'))
 
-        if not args.skip_seq:
-            record('all_seq', [render_exe, '--all-seq', '--steps', args.steps], 'all_seq.log')
-            record('seq_py', [sys.executable, 'tests/check_sequence.py', '--steps', args.steps], 'seq.log')
+            if not args.skip_motion:
+                run_gpu('motion', [render_exe, '--motion', *cache_flags], 'motion.log')
 
-    if not args.skip_replay:
-        snap = ROOT / args.snapshot
-        if not snap.exists():
-            print(f'ERROR: replay snapshot not found: {snap}', file=sys.stderr)
-            results.append(('replay_all', 1, 0.0))
-        else:
-            replay_out = out_dir / 'replay'
-            cmd = [
-                replay_exe, str(snap), args.tag, '--all',
-                '--out-dir', str(replay_out),
-                '--steps', first_step,
-                '--divisor', first_div,
-            ]
-            if not args.with_ref160:
-                cmd.append('--no-ref')
-            record('replay_all', cmd, 'replay_all.log')
+            if not args.skip_seq:
+                rc = run_gpu('sequences', [render_exe, '--all-seq', '--steps', args.steps, *cache_flags],
+                             'sequences.log')
+                if rc == 0:
+                    cpu_futures.append(cpu_pool.submit(
+                        run_step, 'seq_py', [sys.executable, 'tests/check_sequence.py', '--steps', args.steps],
+                        out_dir / 'seq.log'))
+
+        if need_replay:
+            if not snap.exists():
+                print(f'ERROR: replay snapshot not found: {snap}', file=sys.stderr)
+                results.append(('replay', 1, 0.0))
+            else:
+                replay_out = out_dir / 'replay'
+                cmd = [
+                    replay_exe, str(snap), args.tag, '--all',
+                    '--out-dir', str(replay_out),
+                    '--steps', first_step,
+                    '--divisor', first_div,
+                    '--res', args.res,
+                    *cache_flags,
+                ]
+                if not args.with_ref160:
+                    cmd.append('--no-ref')
+                run_gpu('replay', cmd, 'replay.log')
+
+        for fut in cpu_futures:
+            results.append(fut.result())
 
     if args.qa:
         panel_dir = out_dir / 'panel'
-        if not panel_dir.exists():
-            panel_dir = BUILD / 'runs' / 'r5' / 'panel'
         if panel_dir.exists():
-            record('qa_inspect', [sys.executable, 'tools/qa_inspect.py', '--panel-dir', str(panel_dir),
-                                  '--out', str(out_dir / 'qa')], 'qa.log')
+            results.append(run_step(
+                'qa_inspect',
+                [sys.executable, 'tools/qa_inspect.py', '--panel-dir', str(panel_dir), '--out', str(out_dir / 'qa')],
+                out_dir / 'qa.log'))
+        else:
+            print(f'SKIP qa_inspect: no panel directory at {panel_dir}')
 
     total_s = time.perf_counter() - t_all
     print('\n=== SUMMARY ===')
@@ -181,9 +227,9 @@ def main() -> int:
         status_lines.append(line)
         if rc != 0:
             failed += 1
-    summary_tail = f'TOTAL: {total_s:.1f}s ({total_s/60.0:.2f} min) | failed={failed}/{len(results)}'
-    print(summary_tail)
-    status_lines.append(summary_tail)
+    tail = f'TOTAL: {total_s:.1f}s ({total_s/60.0:.2f} min) | failed={failed}/{len(results)}'
+    print(tail)
+    status_lines.append(tail)
     (out_dir / 'suite_status.txt').write_text('\n'.join(status_lines) + '\n', encoding='utf-8')
     return 1 if failed else 0
 
