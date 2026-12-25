@@ -31,4 +31,4 @@ The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS 
 
 ## Further reading
 
-The [technical note](docs/technical-note.md) covers building from source, procedural cloud rendering, and the experimental ERA5-based weather model for RSS Earth.
+The [technical note](docs/technical-note.md) covers building from source, procedural cloud rendering, and the experimental ERA5-based weather model for RSS Earth. For local `.build/` setup and running the offscreen test suite, see [docs/development.md](docs/development.md).

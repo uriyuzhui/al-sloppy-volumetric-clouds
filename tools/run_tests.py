@@ -96,8 +96,26 @@ def main() -> int:
                     help='Run optional non-gating Decision 2 visual triage on <out_dir>/panel if present.')
     args = ap.parse_args()
 
+    BUILD.mkdir(parents=True, exist_ok=True)
+    if (BUILD / 'deps').is_dir():
+        sys.path.insert(0, str(BUILD / 'deps'))
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
     out_dir = BUILD / 'runs' / args.tag
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    noise_path = BUILD / 'billow.raw'
+    expected_noise_size = 128 ** 3 * 4
+    if not noise_path.is_file() or noise_path.stat().st_size != expected_noise_size:
+        try:
+            from tools.bake import bake
+            bake().tofile(noise_path)
+            print(f'Baked {noise_path.relative_to(ROOT)} ({expected_noise_size / (1024 * 1024):.1f} MB)', flush=True)
+        except Exception as exc:
+            print(f'ERROR: failed to auto-bake {noise_path.relative_to(ROOT)}: {exc}', file=sys.stderr)
+            print('Install dependencies (pip install -r requirements.txt) — see docs/development.md.', file=sys.stderr)
+            return 1
 
     cache_dir: Path | None = None
     cache_flags: list[str] = []
@@ -106,11 +124,43 @@ def main() -> int:
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_flags = ['--shader-cache', str(cache_dir)]
 
-    render_exe = str(BUILD / 'render.exe')
-    replay_exe = str(BUILD / 'replay_atlas.exe')
+    render_path = BUILD / 'render.exe'
+    replay_path = BUILD / 'replay_atlas.exe'
+    native_path = BUILD / 'asvc-native.dll'
+    render_exe = str(render_path)
+    replay_exe = str(replay_path)
     first_step = args.steps.split(',')[0].strip() or '32'
     first_div = args.divisor.split(',')[0].strip() or '2'
-    snap = ROOT / args.snapshot
+    snap = Path(args.snapshot)
+    if not snap.is_absolute():
+        snap = ROOT / snap
+
+    need_stock = not args.only_replay
+    need_replay = not args.skip_replay
+
+    missing_bins: list[str] = []
+    if need_stock and not render_path.is_file():
+        missing_bins.append('.build/render.exe (build via `python build.py --test` or zig c++ — see docs/development.md)')
+    if need_replay and not replay_path.is_file():
+        missing_bins.append('.build/replay_atlas.exe (build via zig c++ or pass --skip-replay — see docs/development.md)')
+    if args.with_legacy_earth and not native_path.is_file():
+        missing_bins.append('.build/asvc-native.dll (build via `python build.py --ksp "<KSP_DIR>"`)')
+    if missing_bins:
+        print('ERROR: missing required build output(s):', file=sys.stderr)
+        for item in missing_bins:
+            print(f'  - {item}', file=sys.stderr)
+        print('See docs/development.md for fresh-clone bootstrap steps.', file=sys.stderr)
+        return 1
+
+    if need_replay and not snap.is_file():
+        msg = (f'replay snapshot not found at {snap} '
+               '(generate via `python tools/build_replay_snapshot.py`, pass --snapshot <path>, '
+               'or pass --skip-replay; see docs/development.md)')
+        if args.only_replay:
+            print(f'ERROR: {msg}', file=sys.stderr)
+            return 1
+        print(f'SKIP replay: {msg}', flush=True)
+        need_replay = False
 
     t_all = time.perf_counter()
     results: list[tuple[str, int, float]] = []
@@ -122,8 +172,6 @@ def main() -> int:
         return res[1]
 
     # Phase 0: Pre-warm shader cache (parallel when --workers >= 2).
-    need_stock = not args.only_replay
-    need_replay = not args.skip_replay
     workers = max(1, args.workers)
     if cache_dir is not None and need_stock and need_replay and snap.exists():
         if workers >= 2:
