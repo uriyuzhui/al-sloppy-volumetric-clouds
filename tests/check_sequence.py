@@ -214,10 +214,23 @@ def inspect(path):
 
 
 if __name__ == '__main__':
-    for capture in sys.argv[1:] or ['.build']:
+    args = sys.argv[1:]
+    steps_filter = None
+    captures = []
+    i = 0
+    while i < len(args):
+        if args[i] == '--steps' and i + 1 < len(args):
+            steps_filter = {s.strip() for s in args[i + 1].split(',') if s.strip()}
+            i += 2
+        else:
+            captures.append(args[i])
+            i += 1
+    for capture in captures or ['.build']:
         modes = ('sequence', 'limb', 'wind', 'near', 'grazing', 'edge', 'shadow', 'zoom',
                  'transition', 'climb', 'highlimb', 'highzoom', 'handoff')
         files = sorted(p for stem in modes for p in Path(capture).glob(stem + '*.rgba'))
+        if steps_filter is not None:
+            files = [p for p in files if any(p.stem.endswith(s) for s in steps_filter)]
         if not files:
             flags = ' or '.join('--' + mode for mode in modes)
             raise SystemExit(f'No sequence captures in {capture}. Run render.exe {flags} first.')

@@ -215,7 +215,30 @@ struct Harness {
 int main(int argc, char** argv) {
     const char* snapPath = argc>1 ? argv[1] : ".build/replay/snapshot_720x360.bin";
     const char* tag = argc>2 ? argv[2] : "720";
-    bool fullSuite = !(argc>3 && !strcmp(argv[3],"--atlas-only"));
+    bool atlasOnly = false;
+    bool runBench = false;
+    bool runAtlas = true;
+    bool skipRef = false;
+    float fbSteps = 32.f;
+    float fbDiv = 2.f;
+    const char* fbOutDir = nullptr;
+    const char* snap2Arg = nullptr;
+    const char* tag2Arg = nullptr;
+    for (int ai = 3; ai < argc; ++ai) {
+        if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
+        else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
+        else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
+        else if (!strcmp(argv[ai], "--with-ref160")) { skipRef = false; }
+        else if (!strcmp(argv[ai], "--out-dir") && ai + 1 < argc) { fbOutDir = argv[++ai]; }
+        else if (!strcmp(argv[ai], "--steps") && ai + 1 < argc) { fbSteps = (float)atoi(argv[++ai]); }
+        else if (!strcmp(argv[ai], "--divisor") && ai + 1 < argc) { fbDiv = (float)atoi(argv[++ai]); }
+        else if (argv[ai][0] != '-') {
+            if (!snap2Arg) snap2Arg = argv[ai];
+            else if (!tag2Arg) tag2Arg = argv[ai];
+        }
+    }
+    bool fullSuite = !atlasOnly;
 
     Harness H;
     EXPECT(H.init());
@@ -253,14 +276,16 @@ int main(int argc, char** argv) {
     double ms=0;
     char out[256];
 
-    // --flight-bench: 1440p div-2 32-step replay flight perf & consistency suite
-    if (argc > 3 && !strcmp(argv[3], "--flight-bench")) {
+    // --flight-bench (or --all): 1440p replay flight perf & consistency suite
+    if (runBench) {
         const int RW = 2560, RH = 1440;
-        const int skipRef = (argc > 4 && !strcmp(argv[4], "--no-ref")) ? 1 : 0;
         char dir[192];
-        snprintf(dir, sizeof dir, ".build/runs/r5/%s", tag);
-        CreateDirectoryA(".build/runs", nullptr);
-        CreateDirectoryA(".build/runs/r5", nullptr);
+        if (fbOutDir && fbOutDir[0]) snprintf(dir, sizeof dir, "%s", fbOutDir);
+        else {
+            snprintf(dir, sizeof dir, ".build/runs/r5/%s", tag);
+            CreateDirectoryA(".build/runs", nullptr);
+            CreateDirectoryA(".build/runs/r5", nullptr);
+        }
         CreateDirectoryA(dir, nullptr);
 
         // Pre-bake the global replay atlas so bakeStrip never contaminates flight timings.
@@ -415,7 +440,7 @@ int main(int argc, char** argv) {
 
             // Cold start for this scenario
             H.frameId += 10;
-            Params p0 = makePose(0, 32, 2);
+            Params p0 = makePose(0, fbSteps, fbDiv);
             for (int k=0; k<10; k++) renderFrame(p0, axes, nullptr);
 
             double times[64];
@@ -427,7 +452,7 @@ int main(int argc, char** argv) {
             const int* stPtr = sc.saveMulti ? saveTicks4 : saveTicks1;
             int stCount = sc.saveMulti ? 4 : 1;
             for (int tick=0; tick<sc.ticks; tick++) {
-                Params p = makePose(tick, 32, 2);
+                Params p = makePose(tick, fbSteps, fbDiv);
                 double tms = 0;
                 renderFrame(p, axes, &tms);
                 int curStride = (int)(renderer.previous.orbit[2] > 0.5f ? renderer.previous.orbit[2] : 1.f);
@@ -458,9 +483,9 @@ int main(int argc, char** argv) {
             for (int li=0; li<nLive; li++) {
                 int tick = liveTicks[li];
                 uint8_t* liveBuf = liveBufs[li];
-                // Settled 32-step div-2 at same pose
+                // Settled live-budget pose
                 H.frameId += 10;
-                Params ps = makePose(tick, 32, 2);
+                Params ps = makePose(tick, fbSteps, fbDiv);
                 for (int k=0; k<16; k++) renderFrame(ps, axes, nullptr);
                 uint8_t* set32 = nullptr;
                 EXPECT(readFrame(&set32));
@@ -471,7 +496,7 @@ int main(int argc, char** argv) {
                 uint8_t* ref160 = nullptr;
                 if (!skipRef) {
                     H.frameId += 10;
-                    Params pr = makePose(tick, 160, 2);
+                    Params pr = makePose(tick, 160, fbDiv);
                     for (int k=0; k<16; k++) renderFrame(pr, axes, nullptr);
                     EXPECT(readFrame(&ref160));
                     compareBuf(set32, ref160, refMae, refP99);
@@ -492,8 +517,10 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
         }
-        free(src); free(snap); free(shader); free(noise);
-        return 0;
+        if (!runAtlas) {
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
     }
 
     // 1. Full global equirectangular cloud atlas (2880x1440 via DirectOrbit style.w=7)
@@ -509,8 +536,10 @@ int main(int argc, char** argv) {
     }
 
     if (!fullSuite) {
-        free(src); free(snap); free(shader); free(noise);
-        return 0;
+        if (!runAtlas) {
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
     }
 
     // 2. Four full-globe 3D orbital disks (1200x1200, 14,500 km altitude) including South Pole!
@@ -623,17 +652,17 @@ int main(int argc, char** argv) {
 #endif
 
     // 5. Also test compact 360x180 production snapshot without recompiling shaders!
-    if (argc > 3 && strcmp(argv[3], "--atlas-only") != 0) {
+    if (snap2Arg) {
         long snap2Sz = 0;
-        char* snap2 = loadFile(argv[3], &snap2Sz);
-        const char* tag2 = argc > 4 ? argv[4] : "360";
+        char* snap2 = loadFile(snap2Arg, &snap2Sz);
+        const char* tag2 = tag2Arg ? tag2Arg : "360";
         auto* nextEarth = new (malloc(sizeof(EarthProvider))) EarthProvider;
         EXPECT(nextEarth->init(H.device.p, snap2, (int)snap2Sz));
         renderer.clearEarth();
         renderer.earth = nextEarth;
         renderer.epoch[0] = renderer.epoch[1] = INT64_MIN;
         printf("Swapped ASVR snapshot %s (%ld bytes, %ux%u, %u storms)\n",
-               argv[3], snap2Sz, renderer.earth->replayW, renderer.earth->replayH, renderer.earth->stormCount);
+               snap2Arg, snap2Sz, renderer.earth->replayW, renderer.earth->replayH, renderer.earth->stormCount);
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};

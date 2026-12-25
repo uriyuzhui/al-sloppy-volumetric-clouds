@@ -177,7 +177,7 @@ static bool checkParticles(ID3D11Device* device,ID3D11DeviceContext* ctx,
     return SubmitParticles(0,nullptr,nullptr) && SubmitExhaust(0,nullptr);
 }
 
-enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb, highZoom, highLimb, handoff };
+enum class Sequence { none, sky, limb, wind, nearBank, grazing, edge, shadow, zoom, transition, climb, highZoom, highLimb, handoff, all };
 
 static bool runMotion(ID3D11Device* device, ID3D11DeviceContext* ctx,
                       ID3D11Texture2D* color, ID3D11Texture2D* read,
@@ -502,20 +502,12 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
     return true;
 }
 
-static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1, int motion = 0) {
+static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scene, int flags = -1, int motion = 0,
+                int divMask = 0x1e, const int* reqSteps = nullptr, int reqStepCount = 0) {
     const bool sequence=scene!=Sequence::none;
-    const bool transition=scene==Sequence::transition;
-    const bool highZoom=scene==Sequence::highZoom;
-    const bool handoff=scene==Sequence::handoff;
-    const bool highLimb=scene==Sequence::highLimb || handoff;
-    const bool climb=scene==Sequence::climb || highZoom;
-    const bool zoom=scene==Sequence::zoom;
-    const bool edge=scene==Sequence::edge || zoom;
-    const bool shadow=scene==Sequence::shadow;
-    const bool limb=sequence && scene!=Sequence::sky && !edge && !shadow && !climb;
-    const bool wind=scene==Sequence::wind;
-    const bool closeView=scene==Sequence::nearBank;
-    const bool grazing=scene==Sequence::grazing;
+    const bool allSeq=scene==Sequence::all;
+    const bool limbInit=sequence && !allSeq && scene!=Sequence::sky && scene!=Sequence::edge && scene!=Sequence::zoom &&
+                        scene!=Sequence::shadow && scene!=Sequence::climb && scene!=Sequence::highZoom;
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL level;
@@ -528,17 +520,22 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     info.Width=w;info.Height=h;info.MipLevels=info.ArraySize=info.SampleDesc.Count=1;
     info.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
     info.BindFlags=D3D11_BIND_RENDER_TARGET;
-    Ref<ID3D11Texture2D> color,z,read;
+    Ref<ID3D11Texture2D> color,z,z32,read;
     Ref<ID3D11RenderTargetView> target;
-    Ref<ID3D11DepthStencilView> dsv;
+    Ref<ID3D11DepthStencilView> dsv,dsv32;
     CHECK(device->CreateTexture2D(&info,nullptr,&color.p));
     CHECK(device->CreateRenderTargetView(color.p,nullptr,&target.p));
     info.Usage=D3D11_USAGE_STAGING; info.BindFlags=0; info.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     CHECK(device->CreateTexture2D(&info,nullptr,&read.p));
     info.Usage=D3D11_USAGE_DEFAULT; info.CPUAccessFlags=0;
-    info.Format=limb ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D24_UNORM_S8_UINT; info.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+    info.Format=limbInit ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D24_UNORM_S8_UINT; info.BindFlags=D3D11_BIND_DEPTH_STENCIL;
     CHECK(device->CreateTexture2D(&info,nullptr,&z.p));
     CHECK(device->CreateDepthStencilView(z.p,nullptr,&dsv.p));
+    if (allSeq) {
+        info.Format=DXGI_FORMAT_D32_FLOAT;
+        CHECK(device->CreateTexture2D(&info,nullptr,&z32.p));
+        CHECK(device->CreateDepthStencilView(z32.p,nullptr,&dsv32.p));
+    }
     char* noise=readFile(".build/billow.raw");
     char* src=readFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl");
     if(!Setup(color.p,noise,src)) return false;
@@ -560,128 +557,161 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     if (!sequence && !benchmark && !detail && !uhd &&
         !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
-        // The grazing sweep starts cold, pans, then advances weather
-        // by 20 simulated seconds per frame to force history rejection.
-        struct Sweep {
-            const char* prefix;
-            int warmup, tilt, pan, crop;
-            float altitude, initial, increment;
+        const Sequence allList[] = {
+            Sequence::sky, Sequence::climb, Sequence::edge, Sequence::zoom,
+            Sequence::highZoom, Sequence::nearBank, Sequence::wind, Sequence::limb,
+            Sequence::highLimb, Sequence::handoff, Sequence::transition, Sequence::shadow,
+            Sequence::grazing
         };
-        Sweep view={limb ? "limb" : "sequence",32,80,24,480,11000,-.115f,.0008f};
-        if (wind)      view={"wind",32,144,24,336,5200,-.233f,.0008f};
-        if (closeView) view={"near",32,48,24,800,3100,.12f,-.016f};
-        if (grazing)   view={"grazing",0,24,12,388,3650,-.07f,.005f};
-        if (edge)      view={"edge",22,24,8,320,1900,.075f,0};
-        if (zoom)      view={"zoom",22,23,10,790,1900,.075f,0};
-        // No wind or camera motion. Across a whole 4x4 refresh cycle
-        // the same rays should keep the same shadow on the water.
-        if (shadow)    view={"shadow",32,48,1,540,900,-.12f,0};
-        if (transition) view={"transition",24,54,4,80,175000,-.549f,.0008f};
-        if (climb)      view={"climb",22,23,12,644,7400,-.08f,0};
-        if (highLimb) view={"highlimb",26,60,1,0,67000,-.47f,0};
-        // Just inside the blend, a missing volume hit used to push
-        // cloud ranges almost to zero. Include both ice and the sea.
-        if (handoff) view={"handoff",32,76,1,0,160200,-.640f,0};
-        if (highZoom) view={"highzoom",8,9,12,680,62000,-.47f,0};
-        const int steps[]={32,48,96};
-        for(int budget:steps) {
-            if (closeView && budget!=32) continue;
-            if ((wind || grazing || edge || transition || climb || highLimb) && budget==96) continue;
-            char name[80];
-            snprintf(name,sizeof name,".build/%s%d.rgba",view.prefix,budget);
-            FILE* file=fopen(name,"wb");
-            if (!file) return false;
-            int div=budget==96 ? 1 : 2;
-            for(int k=0;k<view.tilt+2*view.pan;k++) {
-                int motion=k<view.tilt ? 0 : k<view.tilt+view.pan ? k-view.tilt : view.pan;
-                float pitch=view.initial+view.increment*motion;
-                float c=cosf(pitch),s=sinf(pitch);
-                Params p={{0,6371000+view.altitude,0,6371000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,3000000},
-                    {0,s,c,0},{.6f,.09f,sqrtf(.64f-.09f*.09f),.25f},
-                    {1350,6900,.36f,.0017f},{1.65f,float(budget),0,0},{float(div),0,0,12500},{.45f,.65f}};
-                const float sky[]={.16f,.31f,.45f,1};
-                const float daylight[]={.33f,.47f,.56f,1};
-                const float blueSky[]={.145f,.35f,.66f,1};
-                if (transition || climb || highLimb) {
-                    p.layer[2]=.49f;
-                    p.sun[1]=.47f; p.sun[2]=sqrtf(.64f-.47f*.47f);
-                    if (highLimb || highZoom) {
-                        p.style[0]=2; p.layer[2]=highZoom ? .72f : .52f;
-                        p.sun[1]=highZoom ? .045f : .09f;
-                        p.sun[2]=sqrtf(.64f-p.sun[1]*p.sun[1]); p.sun[3]=.5f;
-                        p.camera[0]=.2f*k; p.style[2]=.000004f*k;
+        const Sequence singleList[] = { scene };
+        const Sequence* list = allSeq ? allList : singleList;
+        const int listCount = allSeq ? int(sizeof allList / sizeof allList[0]) : 1;
+        const int defaultSteps[] = {32, 48, 96};
+        const int defaultAllSteps[] = {32};
+        const int* stepsPtr = reqStepCount > 0 ? reqSteps : (allSeq ? defaultAllSteps : defaultSteps);
+        const int stepsCount = reqStepCount > 0 ? reqStepCount : (allSeq ? 1 : 3);
+        int sceneIdBase = 0;
+        for (int si = 0; si < listCount; ++si) {
+            const Sequence cur = list[si];
+            const bool transition=cur==Sequence::transition;
+            const bool highZoom=cur==Sequence::highZoom;
+            const bool handoff=cur==Sequence::handoff;
+            const bool highLimb=cur==Sequence::highLimb || handoff;
+            const bool climb=cur==Sequence::climb || highZoom;
+            const bool zoom=cur==Sequence::zoom;
+            const bool edge=cur==Sequence::edge || zoom;
+            const bool shadow=cur==Sequence::shadow;
+            const bool limb=cur!=Sequence::sky && !edge && !shadow && !climb;
+            const bool wind=cur==Sequence::wind;
+            const bool closeView=cur==Sequence::nearBank;
+            const bool grazing=cur==Sequence::grazing;
+            ID3D11Texture2D* curZ = (allSeq && limb) ? z32.p : z.p;
+            ID3D11DepthStencilView* curDsv = (allSeq && limb) ? dsv32.p : dsv.p;
+            ctx->OMSetRenderTargets(1,&target.p,curDsv);
+            // The grazing sweep starts cold, pans, then advances weather
+            // by 20 simulated seconds per frame to force history rejection.
+            struct Sweep {
+                const char* prefix;
+                int warmup, tilt, pan, crop;
+                float altitude, initial, increment;
+            };
+            Sweep view={limb ? "limb" : "sequence",32,80,24,480,11000,-.115f,.0008f};
+            if (wind)      view={"wind",32,144,24,336,5200,-.233f,.0008f};
+            if (closeView) view={"near",32,48,24,800,3100,.12f,-.016f};
+            if (grazing)   view={"grazing",0,24,12,388,3650,-.07f,.005f};
+            if (edge)      view={"edge",22,24,8,320,1900,.075f,0};
+            if (zoom)      view={"zoom",22,23,10,790,1900,.075f,0};
+            // No wind or camera motion. Across a whole 4x4 refresh cycle
+            // the same rays should keep the same shadow on the water.
+            if (shadow)    view={"shadow",32,48,1,540,900,-.12f,0};
+            if (transition) view={"transition",24,54,4,80,175000,-.549f,.0008f};
+            if (climb)      view={"climb",22,23,12,644,7400,-.08f,0};
+            if (highLimb) view={"highlimb",26,60,1,0,67000,-.47f,0};
+            // Just inside the blend, a missing volume hit used to push
+            // cloud ranges almost to zero. Include both ice and the sea.
+            if (handoff) view={"handoff",32,76,1,0,160200,-.640f,0};
+            if (highZoom) view={"highzoom",8,9,12,680,62000,-.47f,0};
+            for(int bi=0;bi<stepsCount;++bi) {
+                int budget=stepsPtr[bi];
+                if (closeView && budget!=32) continue;
+                if ((wind || grazing || edge || transition || climb || highLimb) && budget==96) continue;
+                char name[80];
+                snprintf(name,sizeof name,".build/%s%d.rgba",view.prefix,budget);
+                FILE* file=fopen(name,"wb");
+                if (!file) return false;
+                int div=budget==96 ? 1 : 2;
+                for(int k=0;k<view.tilt+2*view.pan;k++) {
+                    int motion=k<view.tilt ? 0 : k<view.tilt+view.pan ? k-view.tilt : view.pan;
+                    float pitch=view.initial+view.increment*motion;
+                    float c=cosf(pitch),s=sinf(pitch);
+                    Params p={{0,6371000+view.altitude,0,6371000},{.96f,0,0,.1f},{0,.54f*c,-.54f*s,3000000},
+                        {0,s,c,0},{.6f,.09f,sqrtf(.64f-.09f*.09f),.25f},
+                        {1350,6900,.36f,.0017f},{1.65f,float(budget),0,0},{float(div),0,0,12500},{.45f,.65f}};
+                    const float sky[]={.16f,.31f,.45f,1};
+                    const float daylight[]={.33f,.47f,.56f,1};
+                    const float blueSky[]={.145f,.35f,.66f,1};
+                    if (transition || climb || highLimb) {
+                        p.layer[2]=.49f;
+                        p.sun[1]=.47f; p.sun[2]=sqrtf(.64f-.47f*.47f);
+                        if (highLimb || highZoom) {
+                            p.style[0]=2; p.layer[2]=highZoom ? .72f : .52f;
+                            p.sun[1]=highZoom ? .045f : .09f;
+                            p.sun[2]=sqrtf(.64f-p.sun[1]*p.sun[1]); p.sun[3]=.5f;
+                            p.camera[0]=.2f*k; p.style[2]=.000004f*k;
+                        }
+                        if (handoff) {
+                            p.right[0]=1.0264f; p.up[1]=.57735f*c; p.up[2]=-.57735f*s;
+                            p.sun[1]=.75f; p.sun[2]=sqrtf(.64f-.75f*.75f);
+                        }
+                        if (climb) {
+                            int tick=k-view.warmup;
+                            float travel=(highZoom ? 2400.f : 1500.f)*(tick<0 ? 0 : tick<=12 ? tick : 24-tick);
+                            for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*travel;
+                        }
                     }
-                    if (handoff) {
-                        p.right[0]=1.0264f; p.up[1]=.57735f*c; p.up[2]=-.57735f*s;
-                        p.sun[1]=.75f; p.sun[2]=sqrtf(.64f-.75f*.75f);
+                    if (shadow) {
+                        p.layer[2]=.49f;
+                        p.sun[1]=.38f; p.sun[2]=sqrtf(.64f-.38f*.38f); p.sun[3]=.5f;
+                        p.effects[0]=0;
                     }
-                    if (climb) {
-                        int tick=k-view.warmup;
-                        float travel=(highZoom ? 2400.f : 1500.f)*(tick<0 ? 0 : tick<=12 ? tick : 24-tick);
-                        for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*travel;
+                    if (edge) {
+                        // A 1 m density scan at this height first detects the
+                        // bank at x=452 m, 10 m to the left of the camera.
+                        p.camera[0]=462; p.camera[2]=-443;
+                        p.layer[2]=.56f;
+                        float yaw=-.5f+(zoom ? 0 : .003f*motion), ct=cosf(yaw), st=sinf(yaw);
+                        p.right[0]=.96f*ct; p.right[2]=-.96f*st;
+                        p.up[0]=-.54f*st*s; p.up[2]=-.54f*ct*s;
+                        p.forward[0]=st*c; p.forward[2]=ct*c;
+                        if (zoom) {
+                            // Pull back from the bank, then return to exactly
+                            // the same position without changing the weather.
+                            int tick=k-view.warmup;
+                            float distance=35.f*(tick<0 ? 0 : tick<=10 ? tick : 20-tick);
+                            for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*distance;
+                        }
                     }
-                }
-                if (shadow) {
-                    p.layer[2]=.49f;
-                    p.sun[1]=.38f; p.sun[2]=sqrtf(.64f-.38f*.38f); p.sun[3]=.5f;
-                    p.effects[0]=0;
-                }
-                if (edge) {
-                    // A 1 m density scan at this height first detects the
-                    // bank at x=452 m, 10 m to the left of the camera.
-                    p.camera[0]=462; p.camera[2]=-443;
-                    p.layer[2]=.56f;
-                    float yaw=-.5f+(zoom ? 0 : .003f*motion), ct=cosf(yaw), st=sinf(yaw);
-                    p.right[0]=.96f*ct; p.right[2]=-.96f*st;
-                    p.up[0]=-.54f*st*s; p.up[2]=-.54f*ct*s;
-                    p.forward[0]=st*c; p.forward[2]=ct*c;
-                    if (zoom) {
-                        // Pull back from the bank, then return to exactly
-                        // the same position without changing the weather.
-                        int tick=k-view.warmup;
-                        float distance=35.f*(tick<0 ? 0 : tick<=10 ? tick : 20-tick);
-                        for(int axis=0;axis<3;axis++) p.camera[axis]-=p.forward[axis]*distance;
+                    if (closeView || edge) {
+                        p.sun[1]=.65f;
+                        p.sun[2]=sqrtf(.64f-.65f*.65f);
                     }
+                    if (closeView) {
+                        // Sweep across a humid bank and expose new pixels along the bottom.
+                        p.layer[2]=.85f;
+                        equator(p,.53f);
+                    }
+                    if (wind || (grazing && k>=view.tilt+view.pan)) {
+                        int tick=grazing ? k-view.tilt-view.pan+1 : k;
+                        p.camera[0]=(grazing ? 320.f : .32f)*tick;
+                        p.style[2]=(grazing ? .00582f : .00000582f)*tick;
+                    }
+                    ctx->ClearRenderTargetView(target.p,edge ? blueSky : (wind || grazing) ? daylight : sky);
+                    if (limb) {
+                        if ((k==0 || (k>view.tilt && k<=view.tilt+view.pan)) && !seaDepth(device.p,ctx.p,curZ,pitch,view.altitude,handoff ? 1.15470054 : 1.08)) return false;
+                    } else ctx->ClearDepthStencilView(curDsv,D3D11_CLEAR_DEPTH,0,0);
+                    if(k>=view.warmup) ctx->Begin(clock.p);
+                    int id=sceneIdBase+budget*1000+k;
+                    SubmitFrame(id,(float*)&p); drawEvent(id);
+                    if(strncmp(message,"Rendering",9)) return false;
+                    if(k>=view.warmup) ctx->End(clock.p);
+                    if(k<view.warmup) continue;
+                    ctx->CopyResource(read.p,color.p);
+                    D3D11_MAPPED_SUBRESOURCE map;
+                    CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
+                    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
+                    UINT64 a,b;
+                    if(ctx->GetData(clock.p,&data,sizeof data,0)!=S_OK || data.Disjoint ||
+                       ctx->GetData(stamps[0].p,&a,sizeof a,0)!=S_OK ||
+                       ctx->GetData(stamps[4].p,&b,sizeof b,0)!=S_OK) return false;
+                    printf("%d %d %.4f\n",budget,k,1000.*(b-a)/data.Frequency);
+                    for(int y=view.crop;y<view.crop+(handoff ? 1440 : 640);y++)
+                        if(fwrite((char*)map.pData+y*map.RowPitch+640*4,4,1280,file)!=1280) return false;
+                    ctx->Unmap(read.p,0);
                 }
-                if (closeView || edge) {
-                    p.sun[1]=.65f;
-                    p.sun[2]=sqrtf(.64f-.65f*.65f);
-                }
-                if (closeView) {
-                    // Sweep across a humid bank and expose new pixels along the bottom.
-                    p.layer[2]=.85f;
-                    equator(p,.53f);
-                }
-                if (wind || (grazing && k>=view.tilt+view.pan)) {
-                    int tick=grazing ? k-view.tilt-view.pan+1 : k;
-                    p.camera[0]=(grazing ? 320.f : .32f)*tick;
-                    p.style[2]=(grazing ? .00582f : .00000582f)*tick;
-                }
-                ctx->ClearRenderTargetView(target.p,edge ? blueSky : (wind || grazing) ? daylight : sky);
-                if (limb) {
-                    if ((k==0 || (k>view.tilt && k<=view.tilt+view.pan)) && !seaDepth(device.p,ctx.p,z.p,pitch,view.altitude,handoff ? 1.15470054 : 1.08)) return false;
-                } else ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
-                if(k>=view.warmup) ctx->Begin(clock.p);
-                int id=budget*1000+k;
-                SubmitFrame(id,(float*)&p); drawEvent(id);
-                if(strncmp(message,"Rendering",9)) return false;
-                if(k>=view.warmup) ctx->End(clock.p);
-                if(k<view.warmup) continue;
-                ctx->CopyResource(read.p,color.p);
-                D3D11_MAPPED_SUBRESOURCE map;
-                CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
-                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
-                UINT64 a,b;
-                if(ctx->GetData(clock.p,&data,sizeof data,0)!=S_OK || data.Disjoint ||
-                   ctx->GetData(stamps[0].p,&a,sizeof a,0)!=S_OK ||
-                   ctx->GetData(stamps[4].p,&b,sizeof b,0)!=S_OK) return false;
-                printf("%d %d %.4f\n",budget,k,1000.*(b-a)/data.Frequency);
-                for(int y=view.crop;y<view.crop+(handoff ? 1440 : 640);y++)
-                    if(fwrite((char*)map.pData+y*map.RowPitch+640*4,4,1280,file)!=1280) return false;
-                ctx->Unmap(read.p,0);
+                fclose(file);
+                puts(message); fflush(stdout);
             }
-            fclose(file);
-            puts(message); fflush(stdout);
+            sceneIdBase += 200000;
         }
         return true;
     }
@@ -702,6 +732,7 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     if (benchmark) puts("override divisor view sun_ms trace_ms history_ms composite_ms light_ms field_ms");
     for(int bi=0;bi<(sweep ? 6 : 1);bi++)
     for(int div=1;div<=(benchmark && !sweep ? 4 : 1);div++)
+    if (!benchmark || sweep || (divMask & (1 << div)))
     for(int frame=0;frame<stills+76;frame++) {
         int budget=budgets[bi];
         if (sweep && frame==91) continue;
@@ -1022,12 +1053,39 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
 }
 int main(int argc, char** argv) {
     int flags=-1;
+    int divMask=0x1e; // default: divs 1,2,3,4 (backwards compatible)
+    int reqSteps[8]={};
+    int reqStepCount=0;
     const char* mode="";
     for(int i=1;i<argc;i++) {
         if(!strcmp(argv[i],"--flags") && i+1<argc) { flags=atoi(argv[++i]); continue; }
+        if(!strcmp(argv[i],"--divisor") && i+1<argc) {
+            divMask=0;
+            const char* p=argv[++i];
+            while(*p) {
+                int v=atoi(p);
+                if(v>=1 && v<=4) divMask |= (1<<v);
+                while(*p && *p!=',') ++p;
+                if(*p==',') ++p;
+            }
+            if(!divMask) divMask=(1<<2);
+            continue;
+        }
+        if(!strcmp(argv[i],"--steps") && i+1<argc) {
+            reqStepCount=0;
+            const char* p=argv[++i];
+            while(*p && reqStepCount<8) {
+                int v=atoi(p);
+                if(v>0) reqSteps[reqStepCount++]=v;
+                while(*p && *p!=',') ++p;
+                if(*p==',') ++p;
+            }
+            continue;
+        }
         mode=argv[i];
     }
     Sequence scene=Sequence::none;
+    if (!strcmp(mode,"--all-seq")) scene=Sequence::all;
     if (!strcmp(mode,"--sequence")) scene=Sequence::sky;
     if (!strcmp(mode,"--limb")) scene=Sequence::limb;
     if (!strcmp(mode,"--wind")) scene=Sequence::wind;
@@ -1045,7 +1103,8 @@ int main(int argc, char** argv) {
     int motion=!strcmp(mode,"--motion") ? 1 : !strcmp(mode,"--flight") ? 2 :
                !strcmp(mode,"--consistency") ? 3 : !strcmp(mode,"--consistency32") ? 4 : 0;
     bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
-                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion);
+                scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion,
+                divMask,reqSteps,reqStepCount);
     puts(message);
     return !ok;
 }

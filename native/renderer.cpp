@@ -154,14 +154,62 @@ static bool lightDrifted(const float* cam, const LightBasis& b, float limit) {
     return fabsf(hx) > limit || fabsf(hy) > limit;
 }
 
+static void shaderHashMix(unsigned long long& h1, unsigned long long& h2, const void* data, size_t n) {
+    const unsigned char* p = (const unsigned char*)data;
+    for (size_t i = 0; i < n; ++i) {
+        h1 = (h1 ^ p[i]) * 1099511628211ULL;
+        h2 = (h2 ^ (unsigned long long)(p[i] ^ (i & 255))) * 0x9e3779b97f4a7c15ULL;
+        h2 ^= h2 >> 29;
+    }
+}
+
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob, bool replay=false) {
+    const size_t srcLen = strlen(src);
+    char cachePath[512] = {};
+    const char* cacheDir = getenv("ASVC_SHADER_CACHE");
+    if (cacheDir && cacheDir[0]) {
+        unsigned long long h1 = 14695981039346656037ULL, h2 = 0xcbf29ce484222325ULL;
+        shaderHashMix(h1, h2, src, srcLen);
+        shaderHashMix(h1, h2, entry, strlen(entry));
+        shaderHashMix(h1, h2, profile, strlen(profile));
+        shaderHashMix(h1, h2, replay ? "R1_O3_v1" : "R0_O3_v1", 8);
+        snprintf(cachePath, sizeof cachePath, "%s\\%s_%s_%s_%016llx%016llx.dxbc",
+                 cacheDir, entry, profile, replay ? "R1" : "R0", h1, h2);
+        FILE* f = fopen(cachePath, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+                if (SUCCEEDED(D3DCreateBlob((size_t)sz, &blob.p)) &&
+                    (long)fread(blob->GetBufferPointer(), 1, (size_t)sz, f) == sz) {
+                    fclose(f);
+                    return true;
+                }
+                blob.clear();
+            }
+            fclose(f);
+        }
+    }
     Ref<ID3DBlob> log;
     const D3D_SHADER_MACRO macros[] = { {"ASVC_REPLAY","1"}, {nullptr,nullptr} };
-    HRESULT hr=D3DCompile(src,strlen(src),"asvc.hlsl",replay ? macros : nullptr,nullptr,entry,profile,
+    HRESULT hr=D3DCompile(src,srcLen,"asvc.hlsl",replay ? macros : nullptr,nullptr,entry,profile,
                           D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob.p,&log.p);
     if (FAILED(hr)) {
         snprintf(message,sizeof message,"%s",log.p ? (char*)log->GetBufferPointer() : "Compiler failed");
         return false;
+    }
+    if (cachePath[0] && blob.p) {
+        CreateDirectoryA(cacheDir, nullptr);
+        char tmpPath[544];
+        snprintf(tmpPath, sizeof tmpPath, "%s.%lu.tmp", cachePath, (unsigned long)GetCurrentProcessId());
+        FILE* f = fopen(tmpPath, "wb");
+        if (f) {
+            size_t sz = blob->GetBufferSize();
+            bool ok = fwrite(blob->GetBufferPointer(), 1, sz, f) == sz;
+            fclose(f);
+            if (ok) MoveFileExA(tmpPath, cachePath, MOVEFILE_REPLACE_EXISTING);
+            else DeleteFileA(tmpPath);
+        }
     }
     return true;
 }
