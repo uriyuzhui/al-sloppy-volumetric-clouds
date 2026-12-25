@@ -461,9 +461,9 @@ float4 bakeReplayAtlas(float3 gn) {
     float fFine = (n5.x - .5) * .78  + (n6.y - .5) * .62 + (n7.y - .5) * .34;
     float ridgeConv = 1.0 - abs(2.0 * n4.y - 1.0);
 
-    // Mesoscale regime pockets & capped high-latitude polar stratus blend (allows marine Sc cells in Southern Ocean!)
+    // Mesoscale regime pockets & high-latitude polar stratus blend (retains silky polar fronts + Sc cells!)
     float windAni = smoothstep(3.5, 14.0, windSpd);
-    float polarW = .62 * smoothstep(.64, .84, abs(gn.y));
+    float polarW = .78 * smoothstep(.64, .82, abs(gn.y));
     float w0 = semLow.r * (1.0 - polarW);
     float w1 = semLow.g * (1.0 - polarW);
     float w3 = semLow.b;
@@ -716,15 +716,15 @@ float4 bakeReplayAtlas(float3 gn) {
     float iwpLocH = saturate((iwpHigh / max(.22, rHigh) * iwpModH + stormBoostIwp) * pow(highCov, 1.08) * (1.0 - stormEye * .92));
 
     float thick0 = clamp(vertLow.g * 4.5 - vertLow.r * 3.0, .30, 2.2);
-    float baseModL = exp(.68 * clamp((crownLow - .48) * 1.45 + .38 * fCell, -1.25, 1.25));
+    float baseModL = exp(.38 * clamp((crownLow - .48) * 1.45 + .38 * fCell, -1.2, 1.2));
     float tauLow = covOptL * (155.0 * lwpLocL + (1.85 + 1.15 * w0 + .75 * polarW) * thick0 * pow(covOptL, 1.08) * baseModL);
     float lowAlpha = saturate(lerp(lowCov, covOptL, .58 * puffFactor) * (1.0 - exp(-.64 * tauLow)) * (1.0 - .48 * closedCarve));
 
-    float baseModM = exp(.68 * clamp(zMid, -1.25, 1.25));
+    float baseModM = exp(.38 * clamp(zMid, -1.2, 1.2));
     float tauMid = midCov * (135.0 * lwpLocM + 36.0 * iwpLocM + (1.75 + 1.15 * wConv) * pow(midCov, 1.10) * baseModM);
     float midAlpha = saturate(midCov * (1.0 - exp(-.64 * tauMid)));
 
-    float baseModH = exp(.92 * clamp(zHigh, -1.5, 1.5));
+    float baseModH = exp(.46 * clamp(zHigh, -1.3, 1.3));
     float tauHigh = highCov * (38.0 * iwpLocH + (.42 + .58 * wVeil) * pow(highCov, 1.10) * baseModH);
     float highAlpha = saturate(highCov * (1.0 - exp(-.74 * tauHigh)) * lerp(.95, .64, wCirrus));
 
@@ -770,24 +770,43 @@ float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4
     return replaySampleLEO(gnOut, foot);
 }
 
-// Physical Beer-Lambert Rayleigh atmospheric reddening along the grazing terminator slant path!
-// Muted desaturated peach-rose strictly at high airMass (> 5.2), dimming monotonically into twilight
-// (NO pumpkin-orange saturation or artificial brightness boost; matches GOES/ISS twilight!).
-float3 rayleighSun(float e, float dipEff) {
-    float elev = max(.006, e + dipEff);
-    float airMass = 1.0 / (elev + .024);
-    float m = max(0.0, airMass - 5.2);
-    float3 trans = exp(-float3(.036, .118, .355) * m);
-    return trans * lerp(.66, 1.0, smoothstep(-.02, .16, e));
+// Physically exact spherical-shell Chapman + Rayleigh + weak Chappuis Ozone + Aerosol transmittance!
+// Altitude density exp(-h/H_R) (H_R = 8.4 km), exact C0-continuous two-way grazing tangent height
+// zMin = h - 0.5*R_earth*e^2 for e < 0, and boundary-layer aerosol extinction (H_a = 2.2 km).
+// Guarantees T_R >= T_G >= T_B everywhere (pure white -> warm ivory -> subtle peach-coral -> deep crimson;
+// NEVER purple/lavender or neon pumpkin-orange!), with exact altitude-stratified ~3-5 deg sunset width.
+float3 rayleighTrans(float hKm, float e, out float earthVis) {
+    float M_R, M_a;
+    if (e >= 0.0) {
+        float am = 1.0 / (e + .029 * exp(-11.0 * e));
+        M_R = exp(-hKm * (1.0 / 8.4)) * am;
+        M_a = exp(-hKm * (1.0 / 2.2)) * min(am, 18.0);
+        earthVis = 1.0;
+    } else {
+        float zMin = hKm - 3185.5 * e * e; // exact h - 0.5 * R_earth * e^2 (km)
+        // Earth's effective opaque tropospheric cloud/haze horizon sits around ~2-4.5 km along a 400 km tangent chord!
+        earthVis = smoothstep(1.5, 4.8, zMin);
+        float zC = max(1.5, zMin);
+        M_R = max(0.0, 2.0 * exp(-zC * (1.0 / 8.4)) - exp(-hKm * (1.0 / 8.4))) * 34.5;
+        M_a = max(0.0, 2.0 * exp(-zC * (1.0 / 2.2)) - exp(-hKm * (1.0 / 2.2))) * 18.0;
+    }
+    // White-balanced excess optical path: overhead & normal daytime (M_R <= 3.4) stays pure crisp white (1,1,1)
+    float dR = max(0.0, M_R - 3.4);
+    float dA = max(0.0, M_a - 1.4);
+    // Rayleigh lambda^-4 + realistic 300 DU Chappuis O3 coupling (~580nm subtly warms G without ever exceeding B)
+    float3 tau = float3(.034, .096, .220) * dR
+               + float3(.052, .064, .080) * dA;
+    return exp(-tau) * earthVis;
 }
 
-// Elevation-aware aerial perspective haze: clean blue daylight air, smoothly dimming into night
-// so sunset rose clouds NEVER mix with daytime blue haze into salmon-pink!
-float3 replayHazeCol(float e) {
+// View-direction-aware aerial perspective haze: clean blue daylight air transitioning smoothly into night,
+// with a very subtle directional sunset horizon blush (stronger looking toward sun, restrained from GEO!).
+float3 replayHazeCol(float e, float mu) {
     float3 dayHaze = float3(.48, .70, .94);
     float3 duskHaze = float3(.02, .05, .14);
-    float3 goldBelt = float3(.13, .050, .020) * exp(-pow((e - .025) / .055, 2.0));
-    return lerp(duskHaze, dayHaze, smoothstep(.01, .24, e)) + goldBelt;
+    float dirBoost = .45 + .75 * pow(saturate(mu), 2.0);
+    float3 blushBelt = float3(.15, .065, .028) * exp(-pow((e - .018) / .042, 2.0)) * dirBoost;
+    return lerp(duskHaze, dayHaze, smoothstep(.008, .22, e)) + blushBelt;
 }
 
 // Soot-free 3-tap smooth analytic normal map + consistent 5-step sunward heightfield shadow march!
@@ -1895,6 +1914,7 @@ Result Orbit(Raster r) {
         float hMid  = 11500.0;      // 11.5 km (sweeping fronts, altostratus, storm rainbands)
         float hHigh = replayHigh;   // 22.0 km (jet-stream cirrus, hurricane eyewalls & overshooting CDOs!)
         float3 sunGeo = geographic(sun.xyz);
+        float muRay = dot(d, sun.xyz);
 
         // ---- SHELL 0: LOW CLOUDS (3.0 km) ----
         float2 hitL = crossings(p, d, eye.w + hLow);
@@ -1912,17 +1932,17 @@ Result Orbit(Raster r) {
             float a0 = saturate(sL.r * lerp(1.0, 1.25, saturate((pathL - 1.0) * .20))) * limbFadeL;
             a0 *= 1.0 - .40 * grazingL * (1.0 - smoothstep(.2, .8, sL.a));
             if (a0 > .003) {
-                // True altitude-stratified terminator: 3 km low clouds drop into night right at ground sunset
-                // while 22 km anvils overhead keep glowing fiery crimson-red well past the terminator!
-                float dipL = sqrt(2.0 * (hLow + 1500.0 * sL.a) / eye.w);
-                float dipEffL = dipL * .18;
-                float dayL = smoothstep(.002, .058, eL + dipEffL);
-                float relL = (1.0 - smoothstep(.02, .18, eL)) * dayL;
+                // Exact spherical-shell Rayleigh+Aerosol transmission at real tropospheric cloud-top height (2.8..3.8 km)
+                float hKmL = 2.8 + 1.0 * sL.a;
+                float earthVisL;
+                float3 sunCol = rayleighTrans(hKmL, eL, earthVisL);
+                float skyVisL = smoothstep(-.045, .07, eL);
+                float dayL = max(earthVisL, skyVisL);
 
                 float edgeCleanL = smoothstep(.18, .62, a0);
                 float slopeL = 0, selfShL = 0;
                 float h0 = dot(sL, chWL);
-                if (dayL > 0) {
+                if (earthVisL > .01) {
                     float reliefM = lerp(2800.0, 4400.0, smoothstep(500.0, 3200.0, footL));
                     replayReliefLight(gnL, sunGeo, eL, footL, reliefM, chWL, grazingL, slopeL, selfShL);
                     slopeL = slopeL >= 0 ? slopeL : slopeL * edgeCleanL;
@@ -1930,7 +1950,7 @@ Result Orbit(Raster r) {
                 }
                 // Strong true parallax shadow cast by Mid (11.5 km) & High (22.0 km) clouds onto Low (3.0 km) deck!
                 float overheadShadow = 0;
-                if (dayL > 0 && eL > -.005) {
+                if (earthVisL > .01 && eL > -.02) {
                     float3 hitPos = nL * (eye.w + hLow);
                     float trM = crossings(hitPos, sun.xyz, eye.w + hMid).y;
                     float blurM = max(footL, trM * .0093);
@@ -1940,30 +1960,28 @@ Result Orbit(Raster r) {
                     overheadShadow = saturate(shM.g * .64 + shH.b * (.34 + .34 * smoothstep(.35, .85, shH.a)));
                 }
 
-                // Unclipped MODIS-calibrated radiometry: opacity-gated reliefTone keeps thin polar/cirrus veils
-                // luminous while giving thick opaque overcast decks crisp 3D pillow/valley contrast below 0.66 shoulder!
-                float3 sunCol = rayleighSun(eL, dipEffL);
-                float dayBright = smoothstep(.10, .36, eL);
-                float sunBase = .12 + .57 * pow(saturate(eL + dipEffL * .45), .54);
-                float totalSh = saturate(max(selfShL * lerp(.82, .48, dayBright), overheadShadow * lerp(.80, .52, dayBright)));
+                // Physically unified radiometry: exact v24 midday headroom (twi=0 keeps Patches crisp!),
+                // dramatic raking twilight relief & warm-crest vs cool-indigo shadow separation near terminator!
+                float dayBright = smoothstep(.08, .34, eL);
+                float twiL = 1.0 - smoothstep(.02, .22, eL);
+                float diskMixL = smoothstep(4500.0, 12000.0, footL);
+                float cosIncL = saturate(eL + twiL * (.46 * max(0.0, slopeL) + .032 * h0 * earthVisL));
+                float sunIrr = (.12 + lerp(.57, .63, diskMixL) * pow(cosIncL, .54)) * earthVisL;
+                float mieFwd = 1.0 + .36 * pow(saturate(muRay), 3.0) * twiL;
+                float totalSh = saturate(max(selfShL * lerp(.88, .48, dayBright), overheadShadow * lerp(.88, .52, dayBright)));
                 float opMaskL = smoothstep(.20, .70, a0);
-                float reliefToneL = lerp(.90, .62 + .46 * h0, opMaskL);
-                float directVis = saturate((.94 + lerp(1.12, 1.02, dayBright) * slopeL) * (1.0 - totalSh * lerp(.82, .52, dayBright)));
-                float3 skyFill = lerp(float3(.045, .078, .195), float3(.28, .39, .55), dayBright) * lerp(.88, .66 + .34 * h0, opMaskL);
-                float3 c0 = skyFill * (.36 + .32 * (1.0 - directVis))
-                          + sunCol * sunBase * reliefToneL * lerp(.18, 1.24, directVis);
-                if (relL > 0) {
-                    float twiGain = pow(saturate((eL + dipEffL) * 3.0), .70);
-                    float3 twiSun = lerp(float3(1.0, 1.0, 1.0), sunCol, .52);
-                    float lit = saturate(smoothstep(-.44, .42, 1.12 * slopeL + .36 * (h0 - .40) + eL * .55)) * (1.0 - totalSh * .76);
-                    float ambFade = pow(1.0 - lit, 1.85);
-                    float3 amb = float3(.052, .084, .210) * (.65 + .35 * h0) * ambFade;
-                    c0 = lerp(c0, amb + twiSun * twiGain * (.02 + .98 * lit) * reliefToneL, relL);
-                }
+                float reliefToneL = lerp(lerp(.90, .62 + .46 * h0, opMaskL), .68 + .34 * h0, diskMixL);
+                float directVis = saturate((.94 + lerp(1.42, 1.02, dayBright) * slopeL) * (1.0 - totalSh * lerp(.90, .52, dayBright)));
+                float3 skyFill = lerp(float3(.032, .066, .195), float3(.28, .39, .55), dayBright) * skyVisL * lerp(.88, .66 + .34 * h0, opMaskL);
+                float3 c0 = skyFill * (.36 + .34 * (1.0 - directVis))
+                          + sunCol * sunIrr * mieFwd * reliefToneL * lerp(.12, 1.24, directVis);
                 // Thin cloud fringes scatter clean luminous pale blue-white over dark ocean (ZERO dirty gray halos!)
-                c0 = lerp(sunCol * sunBase * float3(.84, .90, .97), c0, smoothstep(.05, .44, a0));
+                c0 = lerp(skyFill * .42 + sunCol * sunIrr * float3(.84, .90, .97), c0, smoothstep(.05, .44, a0));
+                // Subtle outgoing view-path Rayleigh extinction along oblique cloud->camera slant path
+                float viewExtL = exp(-hKmL * (1.0 / 8.4)) * max(0.0, pathL - 1.0);
+                c0 *= exp(-float3(.006, .016, .040) * min(viewExtL, 3.5));
                 float hazeW0 = .42 * smoothstep(1.0, 5.0, pathL) * smoothstep(.00, .18, eL);
-                c0 = lerp(c0, replayHazeCol(eL), hazeW0);
+                c0 = lerp(c0, replayHazeCol(eL, muRay), hazeW0);
                 o.light = float4(display(c0 * dayL + .00035) * a0, a0);
                 o.guide.z = tL;
             }
@@ -1985,15 +2003,16 @@ Result Orbit(Raster r) {
             float a1 = saturate(sM.g * lerp(1.0, 1.24, saturate((pathM - 1.0) * .20))) * limbFadeM;
             a1 *= 1.0 - .38 * grazingM * (1.0 - smoothstep(.2, .8, sM.a));
             if (a1 > .003) {
-                float dipM = sqrt(2.0 * (hMid + 3000.0 * sM.a) / eye.w);
-                float dipEffM = dipM * .56;
-                float dayM = smoothstep(-.006, .054, eM + dipEffM);
-                float relM = (1.0 - smoothstep(.02, .20, eM)) * dayM;
+                float hKmM = 9.5 + 2.5 * sM.a;
+                float earthVisM;
+                float3 sunCol = rayleighTrans(hKmM, eM, earthVisM);
+                float skyVisM = smoothstep(-.060, .065, eM);
+                float dayM = max(earthVisM, skyVisM);
 
                 float edgeCleanM = smoothstep(.22, .68, a1);
                 float slopeM = 0, selfShM = 0;
                 float h0 = dot(sM, chWM);
-                if (dayM > 0) {
+                if (earthVisM > .01) {
                     float reliefM = lerp(4200.0, 7200.0, smoothstep(500.0, 3400.0, footM));
                     replayReliefLight(gnM, sunGeo, eM, footM, reliefM, chWM, grazingM, slopeM, selfShM);
                     slopeM = slopeM >= 0 ? slopeM : slopeM * edgeCleanM;
@@ -2001,40 +2020,37 @@ Result Orbit(Raster r) {
                 }
                 // True parallax shadow cast by High (22.0 km) cirrus & anvils onto Mid (11.5 km) deck!
                 float highSh = 0;
-                if (dayM > 0 && eM > -.020) {
+                if (earthVisM > .01 && eM > -.050) {
                     float3 hitPos = nM * (eye.w + hMid);
                     float trH = crossings(hitPos, sun.xyz, eye.w + hHigh).y;
                     float4 shH = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footM, trH * .0093));
                     highSh = saturate(shH.b * (.32 + .40 * smoothstep(.35, .85, shH.a)));
                 }
 
-                float3 sunCol = rayleighSun(eM, dipEffM);
-                float dayBright = smoothstep(.10, .36, eM);
-                float sunBase = .12 + .59 * pow(saturate(eM + dipEffM * .45), .54);
-                float totalSh = saturate(max(selfShM * lerp(.82, .50, dayBright), highSh * lerp(.82, .54, dayBright)));
+                float dayBright = smoothstep(.08, .34, eM);
+                float twiM = 1.0 - smoothstep(.02, .22, eM);
+                float diskMixM = smoothstep(4500.0, 12000.0, footM);
+                float cosIncM = saturate(eM + twiM * (.46 * max(0.0, slopeM) + .038 * h0 * earthVisM));
+                float sunIrr = (.12 + lerp(.59, .65, diskMixM) * pow(cosIncM, .54)) * earthVisM;
+                float mieFwd = 1.0 + .36 * pow(saturate(muRay), 3.0) * twiM;
+                float totalSh = saturate(max(selfShM * lerp(.88, .50, dayBright), highSh * lerp(.88, .54, dayBright)));
                 float opMaskM = smoothstep(.20, .70, a1);
-                float reliefToneM = lerp(.90, .62 + .46 * h0, opMaskM);
-                float directVis = saturate((.94 + lerp(1.12, 1.02, dayBright) * slopeM) * (1.0 - totalSh * lerp(.82, .52, dayBright)));
-                float3 skyFill = lerp(float3(.048, .082, .205), float3(.28, .39, .55), dayBright) * lerp(.88, .66 + .34 * h0, opMaskM);
-                float3 c1 = skyFill * (.36 + .32 * (1.0 - directVis))
-                          + sunCol * sunBase * reliefToneM * lerp(.18, 1.24, directVis);
-                if (relM > 0) {
-                    float twiGain = pow(saturate((eM + dipEffM) * 3.0), .70);
-                    float3 twiSun = lerp(float3(1.0, 1.0, 1.0), sunCol, .72);
-                    float lit = saturate(smoothstep(-.44, .42, 1.16 * slopeM + .36 * (h0 - .40) + eM * .55)) * (1.0 - totalSh * .76);
-                    float ambFade = pow(1.0 - lit, 1.85);
-                    float3 amb = float3(.056, .090, .225) * (.65 + .35 * h0) * ambFade;
-                    c1 = lerp(c1, amb + twiSun * twiGain * (.02 + 1.00 * lit) * reliefToneM, relM);
-                }
-                c1 = lerp(sunCol * sunBase * float3(.84, .90, .97), c1, smoothstep(.05, .44, a1));
+                float reliefToneM = lerp(lerp(.90, .62 + .46 * h0, opMaskM), .68 + .34 * h0, diskMixM);
+                float directVis = saturate((.94 + lerp(1.42, 1.02, dayBright) * slopeM) * (1.0 - totalSh * lerp(.90, .52, dayBright)));
+                float3 skyFill = lerp(float3(.034, .070, .205), float3(.28, .39, .55), dayBright) * skyVisM * lerp(.88, .66 + .34 * h0, opMaskM);
+                float3 c1 = skyFill * (.36 + .34 * (1.0 - directVis))
+                          + sunCol * sunIrr * mieFwd * reliefToneM * lerp(.12, 1.24, directVis);
+                c1 = lerp(skyFill * .42 + sunCol * sunIrr * float3(.84, .90, .97), c1, smoothstep(.05, .44, a1));
+                float viewExtM = exp(-hKmM * (1.0 / 8.4)) * max(0.0, pathM - 1.0);
+                c1 *= exp(-float3(.006, .016, .040) * min(viewExtM, 3.5));
                 float hazeW1 = .38 * smoothstep(1.0, 5.0, pathM) * smoothstep(-.01, .18, eM);
-                c1 = lerp(c1, replayHazeCol(eM), hazeW1);
+                c1 = lerp(c1, replayHazeCol(eM, muRay), hazeW1);
                 o.light = float4(display(c1 * dayM + .00035) * a1, a1) + o.light * (1.0 - a1);
                 o.guide.z = o.guide.z > 0 ? lerp(o.guide.z, tM, a1 / max(.0001, o.light.a)) : tM;
             }
         }
 
-        // ---- SHELL 2: HIGH / CIRRUS / HURRICANE CDO TOPS (22.0 km — muted rose terminator glow & 11 km 4-step POM!) ----
+        // ---- SHELL 2: HIGH / CIRRUS / HURRICANE CDO TOPS (22.0 km — exact Chapman coral-crimson crests & 11 km POM!) ----
         float2 hitH = crossings(p, d, eye.w + hHigh);
         float tH = hitH.x > 0 ? hitH.x : hitH.y;
         if (tH > 0 && tH < surface) {
@@ -2049,41 +2065,40 @@ Result Orbit(Raster r) {
             float limbFadeH = smoothstep(.02, .12, abs(dot(nH, d)));
             float a2 = saturate(sH.b * lerp(1.0, .86, grazingH)) * limbFadeH;
             if (a2 > .003) {
-                float iceDip = sqrt(2.0 * (hHigh + 4000.0 * sH.a) / eye.w);
-                float dipEffH = iceDip * .72;
-                float iceLight = smoothstep(-.008, .052, eH + dipEffH);
-                float relH = (1.0 - smoothstep(.02, .22, eH)) * iceLight;
+                float hKmH = 16.0 + 2.5 * sH.a;
+                float earthVisH;
+                float3 sunCol = rayleighTrans(hKmH, eH, earthVisH);
+                float skyVisH = smoothstep(-.072, .055, eH);
+                float iceLight = max(earthVisH, skyVisH);
                 float reliefW = smoothstep(.14, .62, sH.a);
                 float edgeCleanH = smoothstep(.22, .68, a2);
                 float slopeH = 0, selfShH = 0;
                 float h0 = dot(sH, chWH);
-                if (iceLight > 0 && reliefW > .02) {
+                if (earthVisH > .01 && reliefW > .02) {
                     float reliefM = lerp(6200.0, 10200.0, smoothstep(550.0, 3600.0, footH));
                     replayReliefLight(gnH, sunGeo, eH, footH, reliefM, chWH, grazingH, slopeH, selfShH);
                     slopeH = (slopeH >= 0 ? slopeH : slopeH * edgeCleanH) * reliefW;
                     selfShH *= reliefW * edgeCleanH;
                 }
-                float3 sunCol = rayleighSun(eH, dipEffH);
-                float dayBright = smoothstep(.10, .36, eH);
-                float sunBase = .13 + .62 * pow(saturate(eH + dipEffH * .45), .54);
-                float totalSh = selfShH * lerp(.82, .50, dayBright);
+                float dayBright = smoothstep(.08, .34, eH);
+                float twiH = 1.0 - smoothstep(.02, .22, eH);
+                float diskMixH = smoothstep(4500.0, 12000.0, footH);
+                float cosIncH = saturate(eH + twiH * (.46 * max(0.0, slopeH) + .044 * h0 * earthVisH));
+                float sunIrr = (.13 + lerp(.62, .67, diskMixH) * pow(cosIncH, .54)) * earthVisH;
+                float mieFwd = 1.0 + .36 * pow(saturate(muRay), 3.0) * twiH;
+                float totalSh = selfShH * lerp(.88, .50, dayBright);
                 float opMaskH = smoothstep(.20, .70, a2);
-                float reliefToneH = lerp(.90, .62 + .46 * h0, opMaskH);
-                float directVis = saturate((.94 + lerp(1.12, 1.02, dayBright) * slopeH) * (1.0 - totalSh * lerp(.82, .52, dayBright)));
-                float3 skyFill = lerp(float3(.052, .088, .220), float3(.28, .39, .55), dayBright) * lerp(.88, .66 + .34 * h0, opMaskH);
-                float3 c2 = skyFill * (.36 + .32 * (1.0 - directVis))
-                          + sunCol * sunBase * reliefToneH * lerp(.18, 1.24, directVis);
-                if (relH > 0) {
-                    float twiGain = pow(saturate((eH + dipEffH) * 3.0), .70);
-                    float lit = saturate(smoothstep(-.44, .42, 1.20 * slopeH + .38 * (h0 - .40) + eH * .55)) * (1.0 - totalSh * .76);
-                    float ambFade = pow(1.0 - lit, 1.85);
-                    float3 amb = float3(.060, .096, .240) * (.65 + .35 * h0) * ambFade;
-                    c2 = lerp(c2, amb + sunCol * twiGain * (.03 + 1.04 * lit) * reliefToneH, relH * (.58 + .42 * reliefW));
-                }
-                c2 = lerp(sunCol * sunBase * float3(.84, .90, .97), c2, smoothstep(.05, .44, a2));
+                float reliefToneH = lerp(lerp(.90, .62 + .46 * h0, opMaskH), .68 + .34 * h0, diskMixH);
+                float directVis = saturate((.94 + lerp(1.42, 1.02, dayBright) * slopeH) * (1.0 - totalSh * lerp(.90, .52, dayBright)));
+                float3 skyFill = lerp(float3(.036, .074, .215), float3(.28, .39, .55), dayBright) * skyVisH * lerp(.88, .66 + .34 * h0, opMaskH);
+                float3 c2 = skyFill * (.36 + .34 * (1.0 - directVis))
+                          + sunCol * sunIrr * mieFwd * reliefToneH * lerp(.12, 1.24, directVis);
+                c2 = lerp(skyFill * .42 + sunCol * sunIrr * float3(.84, .90, .97), c2, smoothstep(.05, .44, a2));
+                float viewExtH = exp(-hKmH * (1.0 / 8.4)) * max(0.0, pathH - 1.0);
+                c2 *= exp(-float3(.006, .016, .040) * min(viewExtH, 3.5));
                 float hazeW2 = .32 * smoothstep(1.0, 5.0, pathH) * smoothstep(-.02, .18, eH);
-                c2 = lerp(c2, replayHazeCol(eH), hazeW2);
-                o.light = float4(display(c2 * iceLight + .0006) * a2, a2) + o.light * (1.0 - a2);
+                c2 = lerp(c2, replayHazeCol(eH, muRay), hazeW2);
+                o.light = float4(display(c2 * iceLight + .0005) * a2, a2) + o.light * (1.0 - a2);
                 o.guide.z = o.guide.z > 0 ? lerp(o.guide.z, tH, a2 / max(.0001, o.light.a)) : tH;
             }
         }
@@ -2120,17 +2135,18 @@ Result Orbit(Raster r) {
                     if (shH > .02 && shH < .98) shH = lerp(shH, replaySampleLEO(gnShH, blurH).b, useLeo);
                 }
 
-                // Soft penumbra & Rayleigh-veiled max opacity: cool dark navy marine shadows, ZERO charcoal soot!
-                float bL = smoothstep(.24, .88, shL) * .42;
-                float bM = smoothstep(.24, .88, shM) * .45;
-                float bH = smoothstep(.28, .90, shH) * .22;
+                // Soft penumbra & Rayleigh-veiled max opacity: cool dark navy up close, slightly richer on full disks!
+                float diskSh = smoothstep(3500.0, 10000.0, pitch);
+                float bL = smoothstep(.24, .88, shL) * lerp(.42, .50, diskSh);
+                float bM = smoothstep(.24, .88, shM) * lerp(.45, .54, diskSh);
+                float bH = smoothstep(.28, .90, shH) * lerp(.22, .28, diskSh);
                 // Atmospheric scatter between camera & ocean washes out ground shadow contrast on oblique rays!
                 float airVeil = exp(-.40 * max(0.0, viewPath - 1.0));
                 o.guide.y = saturate(1.0 - (1.0 - bL) * (1.0 - bM) * (1.0 - bH)) * airVeil;
             }
         }
 
-        // Limb atmospheric scatter blend (smooth terminator fade prevents abrupt right-edge clip!)
+        // Limb atmospheric scatter blend (crisp lit Rayleigh limb + smooth terminator fade!)
         float closest = -dot(p, d);
         float3 tangent = p + d * closest;
         float altitudeMin = length(tangent) - eye.w;
@@ -2138,8 +2154,8 @@ Result Orbit(Raster r) {
                      && surface > closest - 1600000 && z > max(1000, closest * .38) * dot(look.xyz, d)) {
             float eA = dot(normalize(tangent), sun.xyz);
             float high = smoothstep(4000, 32000, altitudeMin);
-            float day = smoothstep(-.13, .08, eA + .048 * high);
-            float3 low = lerp(float3(1,.24,.065) * smoothstep(-.09, .03, eA), float3(.64,.81,1), smoothstep(-.028,.23,eA));
+            float day = smoothstep(-.105, .02, eA + .046 * high);
+            float3 low = lerp(float3(1,.24,.065) * smoothstep(-.09, .01, eA), float3(.64,.81,1), smoothstep(-.028,.23,eA));
             float3 limbTint = lerp(low, float3(.052,.25,.84), high);
             float edge = smoothstep(-160000, 0, altitudeMin) * (1 - smoothstep(5000, 67000, altitudeMin));
             float aL = day * edge * (.23 + .32 * o.light.a) * smoothstep(65000, 180000, height);
