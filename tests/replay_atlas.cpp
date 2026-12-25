@@ -287,18 +287,26 @@ int main(int argc, char** argv) {
     const float identityAxes[12]={1,0,0,0, 0,1,0,0, 0,0,1,0};
     double ms=0;
     char out[256];
+    char outDir[192];
+    if (fbOutDir && fbOutDir[0]) snprintf(outDir, sizeof outDir, "%s", fbOutDir);
+    else snprintf(outDir, sizeof outDir, ".build/runs/%s/replay", tag);
+    {
+        char tmp[192];
+        snprintf(tmp, sizeof tmp, "%s", outDir);
+        for (char* p = tmp; *p; ++p) {
+            if (*p == '/' || *p == '\\') {
+                char ch = *p; *p = '\0';
+                if (tmp[0]) CreateDirectoryA(tmp, nullptr);
+                *p = ch;
+            }
+        }
+        CreateDirectoryA(tmp, nullptr);
+    }
 
     // --flight-bench (or --all): replay flight perf & consistency suite
     if (runBench) {
         const int RW = fbW, RH = fbH;
-        char dir[192];
-        if (fbOutDir && fbOutDir[0]) snprintf(dir, sizeof dir, "%s", fbOutDir);
-        else {
-            snprintf(dir, sizeof dir, ".build/runs/r5/%s", tag);
-            CreateDirectoryA(".build/runs", nullptr);
-            CreateDirectoryA(".build/runs/r5", nullptr);
-        }
-        CreateDirectoryA(dir, nullptr);
+        const char* dir = outDir;
 
         // Pre-bake the global replay atlas so bakeStrip never contaminates flight timings.
         {
@@ -541,7 +549,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/global_atlas_%s.rgba",tag);
+        snprintf(out,sizeof out,"%s/global_atlas_%s.rgba",outDir,tag);
         EXPECT(H.renderToFile(2880,1440,p,identityAxes,33,out,&ms));
         printf("Baked replay atlas[0]: %ux%u (readyStrips=%d)\n", renderer.atlas[0].width, renderer.atlas[0].height, renderer.readyStrips[0]);
         fflush(stdout);
@@ -568,7 +576,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+14500000.f,0,0,6371000},{0,0,.38f,1200.f},{0,.38f,0,6e12f},
                   {-1,0,0,1.f},{dv.sx,dv.sy,dv.sz,.82f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/disk_%s_%s.rgba",dv.name,tag);
+        snprintf(out,sizeof out,"%s/disk_%s_%s.rgba",outDir,dv.name,tag);
         EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,nullptr,true));
     }
 
@@ -579,7 +587,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+5200000.f,0,0,6371000},{0,0,.48f,1200.f},{0,.48f,0,6e12f},
                   {-1,0,0,1.f},{.78f,.34f,-.52f,.85f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/disk_hurricanes_zoom_%s.rgba",tag);
+        snprintf(out,sizeof out,"%s/disk_hurricanes_zoom_%s.rgba",outDir,tag);
         EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,nullptr,true));
     }
 
@@ -593,7 +601,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+2400000.f,0,0,6371000},{0,0,.44f,1200.f},{cp*.44f,-sp*.44f,0,6e12f},
                   {sp,cp,0,1.f},{.14f,.12f,-.98f,.88f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/disk_terminator_cyclone_%s.rgba",tag);
+        snprintf(out,sizeof out,"%s/disk_terminator_cyclone_%s.rgba",outDir,tag);
         EXPECT(H.renderToFile(1200,1200,p,axes,1,out,&ms,nullptr,true));
     }
 
@@ -606,7 +614,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+260000.f,0,0,6371000},{0,0,.96f,1200.f},{cp*.54f,-sp*.54f,0,6e12f},
                   {sp,cp,0,1.f},{.32f,.18f,.93f,.88f},{1350,6900,.36f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/leo_oblique_%s.rgba",tag);
+        snprintf(out,sizeof out,"%s/leo_oblique_%s.rgba",outDir,tag);
         EXPECT(H.renderToFile(1280,720,p,axes,1,out,&ms,nullptr,true));
     }
 
@@ -631,7 +639,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+470000.f,0,0,6371000},{0,0,.55f,1200.f},{0,.55f,0,6e12f},
                   {-1,0,0,1.f},{.58f,.48f,-.65f,.86f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/orbit_%s_%s.rgba",cv.name,tag);
+        snprintf(out,sizeof out,"%s/orbit_%s_%s.rgba",outDir,cv.name,tag);
         EXPECT(H.renderToFile(512,512,p,axes,1,out,&ms,nullptr,true));
     }
 
@@ -657,7 +665,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+fv.alt,0,0,6371000},{0,0,.96f,.1f},{cp*.54f,-sp*.54f,0,3000000.f},
                   {sp,cp,0,0.f},{.58f,.48f,.66f,.55f},{1350,6900,.36f,.0017f},
                   {1.65f,32,0,0},{2.f,0,.75f,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/flight_%s_%s.rgba",fv.name,tag);
+        snprintf(out,sizeof out,"%s/flight_%s_%s.rgba",outDir,fv.name,tag);
         // Warm up 10 frames so the 128^3 lighting volume (6 frames) finishes & settles!
         EXPECT(H.renderToFile(1280,720,p,axes,10,out,&ms));
     }
@@ -678,7 +686,7 @@ int main(int argc, char** argv) {
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
-        snprintf(out,sizeof out,".build/replay/global_atlas_%s.rgba",tag2);
+        snprintf(out,sizeof out,"%s/global_atlas_%s.rgba",outDir,tag2);
         EXPECT(H.renderToFile(2880,1440,p,identityAxes,1,out,&ms));
         free(snap2);
     }

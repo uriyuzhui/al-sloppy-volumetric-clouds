@@ -29,6 +29,12 @@ def compiler():
     return [zig,'c++','-O2','-fno-exceptions','-fno-rtti','-nostdlib++']
 
 
+def prune_build_temps():
+    for pattern in ('*.lib', '*.pdb'):
+        for item in CACHE.glob(pattern):
+            item.unlink(missing_ok=True)
+
+
 def compile_code(ksp):
     subprocess.run([*compiler(),'-shared','-s',
                     'native/renderer.cpp','-ld3dcompiler_47','-o',NATIVE], check=True)
@@ -38,6 +44,7 @@ def compile_code(ksp):
     subprocess.run([csc,'/nologo','/target:library','/optimize+',
                     f'/out:{CACHE/"asvc.dll"}',
                     *[f'/r:{libs}/{lib}.dll' for lib in refs], str(ROOT/'src/asvc.cs')],check=True)
+    prune_build_temps()
 
 
 def validate():
@@ -88,11 +95,16 @@ def build(args):
     if args.test or args.uhd:
         test = CACHE/'render.exe'
         subprocess.run([*compiler(),'tests/render.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
+        prune_build_temps()
         subprocess.run([test],check=True)
         subprocess.run([test,"--detail"],check=True)
         if args.uhd:
             subprocess.run([test,'--uhd'],check=True)
         subprocess.run([sys.executable,'tests/check.py']+(['--uhd'] if args.uhd else []),check=True)
+        for prefix in ('view','detail','uhd'):
+            for ext in ('*.rgba','*.png'):
+                for item in CACHE.glob(prefix+ext):
+                    item.unlink(missing_ok=True)
     DATA.mkdir(parents=True,exist_ok=True)
     (OUT/'Plugins').mkdir(exist_ok=True)
     files = {SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',

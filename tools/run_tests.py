@@ -87,6 +87,8 @@ def main() -> int:
     ap.add_argument('--skip-bench', action='store_true', help='Skip render.exe --benchmark.')
     ap.add_argument('--skip-motion', action='store_true', help='Skip render.exe --motion.')
     ap.add_argument('--tag', default='latest', help='Output tag under .build/runs/<tag>/ (default: latest).')
+    ap.add_argument('--keep-captures', action='store_true',
+                    help='Keep disposable raw .rgba/.png captures after checks finish (default: auto-prune).')
     ap.add_argument('--snapshot', default='.build/replay/earth.bin', help='ASVR replay snapshot path.')
     ap.add_argument('--baseline-bench', type=Path, default=None,
                     help='Optional baseline bench.log for delta comparison summary.')
@@ -244,6 +246,27 @@ def main() -> int:
                 out_dir / 'qa.log'))
         else:
             print(f'SKIP qa_inspect: no panel directory at {panel_dir}')
+
+    if not args.keep_captures:
+        removed_count = 0
+        removed_bytes = 0
+        for pattern in ('*.rgba', '*.png', '*.lib', '*.pdb'):
+            for p in BUILD.glob(pattern):
+                if p.is_file():
+                    removed_bytes += p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    removed_count += 1
+        replay_dir = out_dir / 'replay'
+        if replay_dir.exists():
+            for p in replay_dir.glob('*.rgba'):
+                if p.is_file():
+                    removed_bytes += p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    removed_count += 1
+            if not any(replay_dir.iterdir()):
+                replay_dir.rmdir()
+        if removed_count:
+            print(f'Cleaned {removed_count} disposable capture/build files ({removed_bytes / (1024 * 1024):.1f} MB)')
 
     total_s = time.perf_counter() - t_all
     print('\n=== SUMMARY ===')
