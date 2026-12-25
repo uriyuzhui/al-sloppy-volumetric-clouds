@@ -305,13 +305,17 @@ def _eval_fast_case(capture, name):
     return name, line, metrics_dict
 
 
-def inspect_fast32(capture, tag='fast32'):
+def inspect_fast32(capture, tag='fast32', workers=None):
     capture = Path(capture)
     print(f'{"case":12s} | {"lag_mae":>7s} {"lag_p99":>7s} | {"step_w":>6s} {"step99":>6s} | {"long_w":>6s} {"long99":>6s} | {"std":>5s} {"edge":>5s} | {"extra":s}')
     found = {}
-    workers = min(8, os.cpu_count() or 4)
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        results = list(ex.map(lambda n: _eval_fast_case(capture, n), CASES32))
+    if workers is None:
+        workers = min(8, os.cpu_count() or 4)
+    if workers <= 1:
+        results = [_eval_fast_case(capture, n) for n in CASES32]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(lambda n: _eval_fast_case(capture, n), CASES32))
     for item in results:
         if item is None:
             continue
@@ -498,12 +502,25 @@ def inspect_dir(capture, sheet_dir=None):
 
 
 if __name__ == '__main__':
-    if '--fast' in sys.argv or '--fast32' in sys.argv:
-        tag = 'fast' if '--fast' in sys.argv else 'fast32'
-        args = [a for a in sys.argv[1:] if a not in ('--fast', '--fast32')]
-        ok = inspect_fast32(args[0] if args else '.build', tag=tag)
+    args = sys.argv[1:]
+    workers = None
+    positional = []
+    fast_tag = None
+    i = 0
+    while i < len(args):
+        if args[i] == '--workers' and i + 1 < len(args):
+            workers = max(1, int(args[i + 1]))
+            i += 2
+        elif args[i] in ('--fast', '--fast32'):
+            fast_tag = 'fast' if args[i] == '--fast' else 'fast32'
+            i += 1
+        else:
+            positional.append(args[i])
+            i += 1
+    if fast_tag is not None:
+        ok = inspect_fast32(positional[0] if positional else '.build', tag=fast_tag, workers=workers)
     else:
-        cap = sys.argv[1] if len(sys.argv) > 1 else '.build'
-        sheets = sys.argv[2] if len(sys.argv) > 2 else None
+        cap = positional[0] if positional else '.build'
+        sheets = positional[1] if len(positional) > 1 else None
         ok = inspect_dir(cap, sheets)
     sys.exit(0 if ok else 1)

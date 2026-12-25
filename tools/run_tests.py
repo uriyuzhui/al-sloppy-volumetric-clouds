@@ -6,6 +6,7 @@ environment variables.
 
 Examples:
     python tools/run_tests.py
+    python tools/run_tests.py --workers 1
     python tools/run_tests.py --divisor 1,2,3,4 --steps 32,48,96 --with-ref160
     python tools/run_tests.py --only-replay --res 1920x1080 --tag laptop
     python tools/run_tests.py --with-legacy-earth --no-shader-cache
@@ -69,6 +70,8 @@ def main() -> int:
     ap.add_argument('--divisor', default='2', help='Benchmark/consistency divisor(s), comma-separated (default: 2).')
     ap.add_argument('--steps', default='32', help='Sequence/consistency/flight step budget(s), comma-separated (default: 32).')
     ap.add_argument('--res', default='2560x1440', help='Replay flight-bench resolution WxH (default: 2560x1440).')
+    ap.add_argument('--workers', type=int, default=4,
+                    help='Max parallel CPU workers for Phase 1 quality checks (1 = fully sequential; Phase 2 profiling always runs isolated).')
     ap.add_argument('--shader-cache', type=Path, default=BUILD / 'shader_cache',
                     help='Directory for DXBC disk cache passed via CLI (default: .build/shader_cache).')
     ap.add_argument('--no-shader-cache', action='store_true', help='Disable DXBC disk cache.')
@@ -116,75 +119,103 @@ def main() -> int:
         results.append(res)
         return res[1]
 
-    # Parallel compile pre-warm: overlaps stock FXC compile inside replay FXC compile on cold cache.
+    # Phase 0: Pre-warm shader cache (parallel when --workers >= 2).
     need_stock = not args.only_replay
     need_replay = not args.skip_replay
+    workers = max(1, args.workers)
     if cache_dir is not None and need_stock and need_replay and snap.exists():
-        with ThreadPoolExecutor(max_workers=2) as pre:
-            f_stock = pre.submit(run_step, 'prewarm_stock',
-                                 [render_exe, '--compile-only', *cache_flags], out_dir / 'prewarm_stock.log')
-            f_replay = pre.submit(run_step, 'prewarm_replay',
-                                  [replay_exe, str(snap), args.tag, '--compile-only', *cache_flags],
-                                  out_dir / 'prewarm_replay.log')
-            results.append(f_stock.result())
-            results.append(f_replay.result())
+        if workers >= 2:
+            with ThreadPoolExecutor(max_workers=2) as pre:
+                f_stock = pre.submit(run_step, 'prewarm_stock',
+                                     [render_exe, '--compile-only', *cache_flags], out_dir / 'prewarm_stock.log')
+                f_replay = pre.submit(run_step, 'prewarm_replay',
+                                      [replay_exe, str(snap), args.tag, '--compile-only', *cache_flags],
+                                      out_dir / 'prewarm_replay.log')
+                results.append(f_stock.result())
+                results.append(f_replay.result())
+        else:
+            run_gpu('prewarm_stock', [render_exe, '--compile-only', *cache_flags], 'prewarm_stock.log')
+            run_gpu('prewarm_replay', [replay_exe, str(snap), args.tag, '--compile-only', *cache_flags],
+                    'prewarm_replay.log')
 
-    # Pipeline CPU-bound Python checks behind serialized GPU captures (disjoint .rgba outputs).
-    with ThreadPoolExecutor(max_workers=4) as cpu_pool:
-        if need_stock:
+    # Phase 1: Quality / correctness checks (CPU checkers pipelined with --workers workers).
+    # Drain ALL Phase 1 workers completely before Phase 2 so timing measurements run on an idle system.
+    if need_stock:
+        with _PRINT_LOCK:
+            print(f'--- Phase 1: quality checks (workers={workers}) ---', flush=True)
+        def _submit_cpu(pool: ThreadPoolExecutor | None, name: str, cmd: list[str], log_name: str) -> None:
+            if pool is not None:
+                cpu_futures.append(pool.submit(run_step, name, cmd, out_dir / log_name))
+            else:
+                results.append(run_step(name, cmd, out_dir / log_name))
+
+        def _run_phase1(pool: ThreadPoolExecutor | None) -> None:
             if args.with_legacy_earth:
-                cpu_futures.append(cpu_pool.submit(validate_legacy_earth, cache_dir, out_dir / 'legacy_earth.log'))
+                if pool is not None:
+                    cpu_futures.append(pool.submit(validate_legacy_earth, cache_dir, out_dir / 'legacy_earth.log'))
+                else:
+                    results.append(validate_legacy_earth(cache_dir, out_dir / 'legacy_earth.log'))
 
             if not args.skip_views:
                 rc1 = run_gpu('views', [render_exe, *cache_flags], 'views.log')
                 rc2 = run_gpu('detail', [render_exe, '--detail', *cache_flags], 'detail.log')
                 if rc1 == 0 and rc2 == 0:
-                    cpu_futures.append(cpu_pool.submit(
-                        run_step, 'check_py', [sys.executable, 'tests/check.py'], out_dir / 'check.log'))
+                    _submit_cpu(pool, 'check_py', [sys.executable, 'tests/check.py'], 'check.log')
 
             if args.with_ref160:
                 rc = run_gpu('consistency_ref',
                              [render_exe, '--consistency', '--steps', first_step, '--divisor', first_div, *cache_flags],
                              'consistency_ref.log')
                 if rc == 0:
-                    cpu_futures.append(cpu_pool.submit(
-                        run_step, 'consistency_py', [sys.executable, 'tests/check_consistency.py'],
-                        out_dir / 'consistency.log'))
+                    _submit_cpu(pool, 'consistency_py',
+                                [sys.executable, 'tests/check_consistency.py'], 'consistency.log')
             else:
                 rc = run_gpu('consistency_fast',
                              [render_exe, '--consistency-fast', '--steps', first_step, '--divisor', first_div, *cache_flags],
                              'consistency_fast.log')
                 if rc == 0:
-                    cpu_futures.append(cpu_pool.submit(
-                        run_step, 'consistency_py', [sys.executable, 'tests/check_consistency.py', '--fast'],
-                        out_dir / 'consistency.log'))
+                    _submit_cpu(pool, 'consistency_py',
+                                [sys.executable, 'tests/check_consistency.py', '--fast', '--workers', str(workers)],
+                                'consistency.log')
 
             if not args.skip_flight:
                 rc = run_gpu('flight', [render_exe, '--flight', *cache_flags], 'flight_run.log')
                 if rc == 0:
-                    cpu_futures.append(cpu_pool.submit(
-                        run_step, 'flight_py', [sys.executable, 'tests/check_flight.py'], out_dir / 'flight.log'))
-
-            if not args.skip_bench:
-                rc = run_gpu('benchmark', [render_exe, '--benchmark', '--divisor', args.divisor, *cache_flags],
-                             'bench.log')
-                bench_summary = BUILD / 'runs' / 'r4' / 'bench_summary.py'
-                if rc == 0 and args.baseline_bench and args.baseline_bench.exists() and bench_summary.exists():
-                    cpu_futures.append(cpu_pool.submit(
-                        run_step, 'bench_cmp',
-                        [sys.executable, str(bench_summary), str(args.baseline_bench), str(out_dir / 'bench.log')],
-                        out_dir / 'bench_cmp.log'))
-
-            if not args.skip_motion:
-                run_gpu('motion', [render_exe, '--motion', *cache_flags], 'motion.log')
+                    _submit_cpu(pool, 'flight_py', [sys.executable, 'tests/check_flight.py'], 'flight.log')
 
             if not args.skip_seq:
                 rc = run_gpu('sequences', [render_exe, '--all-seq', '--steps', args.steps, *cache_flags],
                              'sequences.log')
                 if rc == 0:
-                    cpu_futures.append(cpu_pool.submit(
-                        run_step, 'seq_py', [sys.executable, 'tests/check_sequence.py', '--steps', args.steps],
-                        out_dir / 'seq.log'))
+                    _submit_cpu(pool, 'seq_py',
+                                [sys.executable, 'tests/check_sequence.py', '--steps', args.steps], 'seq.log')
+
+        if workers >= 2:
+            with ThreadPoolExecutor(max_workers=workers) as cpu_pool:
+                _run_phase1(cpu_pool)
+                for fut in cpu_futures:
+                    results.append(fut.result())
+            cpu_futures.clear()
+        else:
+            _run_phase1(None)
+
+    # Phase 2: Isolated profiling & timing benchmarks (strictly sequential, zero background workers).
+    has_phase2 = (need_stock and (not args.skip_bench or not args.skip_motion)) or need_replay
+    if has_phase2:
+        with _PRINT_LOCK:
+            print('--- Phase 2: isolated profiling (sequential, idle CPU/GPU) ---', flush=True)
+        if need_stock:
+            if not args.skip_bench:
+                rc = run_gpu('benchmark', [render_exe, '--benchmark', '--divisor', args.divisor, *cache_flags],
+                             'bench.log')
+                bench_summary = BUILD / 'runs' / 'r4' / 'bench_summary.py'
+                if rc == 0 and args.baseline_bench and args.baseline_bench.exists() and bench_summary.exists():
+                    results.append(run_step(
+                        'bench_cmp',
+                        [sys.executable, str(bench_summary), str(args.baseline_bench), str(out_dir / 'bench.log')],
+                        out_dir / 'bench_cmp.log'))
+            if not args.skip_motion:
+                run_gpu('motion', [render_exe, '--motion', *cache_flags], 'motion.log')
 
         if need_replay:
             if not snap.exists():
@@ -203,9 +234,6 @@ def main() -> int:
                 if not args.with_ref160:
                     cmd.append('--no-ref')
                 run_gpu('replay', cmd, 'replay.log')
-
-        for fut in cpu_futures:
-            results.append(fut.result())
 
     if args.qa:
         panel_dir = out_dir / 'panel'
