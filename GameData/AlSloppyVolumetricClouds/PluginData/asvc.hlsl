@@ -1575,7 +1575,8 @@ Result Volume(Raster r) {
         int samples = stride>150*style.x ? 2 : 1;
         if (t<16000*style.x && inside>.1)
             samples = min(t<8000*style.x ? 5 : 4, 1+(int)(stride/(78*style.x)));
-        samples = max(samples,min(12,(int)ceil(grid*stride/(style.x*400))));
+        float longWeight = max(grid, (1-farBlend)*smoothstep(30000,90000,span/style.x)*(1-smoothstep(.12,.30,groundCos)));
+        samples = max(samples,min(12,(int)ceil(longWeight*stride/(style.x*400))));
         if (inside>0 && t<850*style.x)
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
         float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
@@ -1599,10 +1600,9 @@ Result Volume(Raster r) {
                 prevT = sampleT;
                 prevEmpty = true;
             } else {
-                bool refineZone = sampleT<38000*style.x || shellWeight>.5 || overhead>.5;
-                bool backBracket = prevEmpty && transmission>.25 && ds>75*style.x && refineZone;
+                bool backBracket = prevEmpty && transmission>.25 && ds>75*style.x;
                 bool midRefine = !backBracket && transmission>.25 && ds>100*style.x &&
-                                 rho*ds*layer.w>.105 && refineZone;
+                                 rho*ds*layer.w>.105;
                 entered = backBracket;
                 [branch] if (backBracket || midRefine) {
                     // Single lexical refinement loop keeps FXC register pressure low:
