@@ -21,7 +21,7 @@ struct AsvrHeader {
     char magic[4];         // "ASVR"
     uint32_t version;      // 2
     uint32_t flags;        // bit0: periodic loop
-    uint32_t codec;        // 0 = raw, 1 = zlib (RFC 1950)
+    uint32_t codec;        // 0 = raw, 1 = zlib (RFC 1950), 2 = channel-planar Paeth + zlib
     uint32_t frameCount;   // >= 1
     uint32_t dtSeconds;    // e.g. 21600 (6h), 10800 (3h), 3600 (1h)
     uint32_t mapCount;     // 4..8
@@ -65,12 +65,16 @@ struct AsvrStream {
     AsvrFrameEntry* index = nullptr;
     uint8_t* compScratch = nullptr;
     size_t compScratchCap = 0;
+    uint8_t* planarScratch = nullptr;
+    size_t planarScratchCap = 0;
 
     void close() {
         if (file) { fclose(file); file = nullptr; }
         if (index) { free(index); index = nullptr; }
         if (compScratch) { free(compScratch); compScratch = nullptr; }
         compScratchCap = 0;
+        if (planarScratch) { free(planarScratch); planarScratch = nullptr; }
+        planarScratchCap = 0;
         header = {};
         frameRawBytes = 0;
         for (int i = 0; i < ASVR_MAX_MAPS; ++i) mapIndexById[i] = -1;
@@ -106,7 +110,7 @@ struct AsvrStream {
 
         if (fread(&header, sizeof header, 1, f) != 1) { fclose(f); return false; }
         if (memcmp(header.magic, "ASVR", 4) != 0 || header.version != 2 ||
-            header.codec > 1 || header.frameCount == 0 || header.frameCount > 200000 ||
+            header.codec > 2 || header.frameCount == 0 || header.frameCount > 200000 ||
             header.dtSeconds == 0 || header.mapCount < 4 || header.mapCount > ASVR_MAX_MAPS) {
             fclose(f);
             return false;
@@ -152,10 +156,15 @@ struct AsvrStream {
             }
             if (index[i].compressedBytes > maxComp) maxComp = index[i].compressedBytes;
         }
-        if (header.codec == 1 && maxComp > 0) {
+        if ((header.codec == 1 || header.codec == 2) && maxComp > 0) {
             compScratch = (uint8_t*)malloc(maxComp);
             if (!compScratch) { fclose(f); file = nullptr; close(); return false; }
             compScratchCap = maxComp;
+        }
+        if (header.codec == 2 && frameRawBytes > 0) {
+            planarScratch = (uint8_t*)malloc(frameRawBytes);
+            if (!planarScratch) { fclose(f); file = nullptr; close(); return false; }
+            planarScratchCap = frameRawBytes;
         }
         file = f;
         return true;
@@ -183,8 +192,40 @@ struct AsvrStream {
         if (e.compressedBytes > compScratchCap) return false;
         if (fread(compScratch, 1, e.compressedBytes, file) != e.compressedBytes) return false;
         size_t decoded = 0;
-        return asvc_zlib::inflateZlib(compScratch, e.compressedBytes, dst, frameRawBytes, &decoded) &&
-               decoded == frameRawBytes;
+        if (header.codec == 1) {
+            return asvc_zlib::inflateZlib(compScratch, e.compressedBytes, dst, frameRawBytes, &decoded) &&
+                   decoded == frameRawBytes;
+        }
+        // codec == 2: channel-planar PNG Paeth filter + RFC-1950 zlib
+        if (!planarScratch || planarScratchCap < frameRawBytes) return false;
+        if (!asvc_zlib::inflateZlib(compScratch, e.compressedBytes, planarScratch, frameRawBytes, &decoded) ||
+            decoded != frameRawBytes)
+            return false;
+        for (uint32_t m = 0; m < header.mapCount; ++m) {
+            const uint32_t w = maps[m].width;
+            const uint32_t h = maps[m].height;
+            const size_t nPx = size_t(w) * size_t(h);
+            const size_t mOff = mapOffsets[m];
+            uint8_t* out = dst + mOff;
+            for (int c = 0; c < 4; ++c) {
+                const uint8_t* src = planarScratch + mOff + size_t(c) * nPx;
+                for (uint32_t y = 0; y < h; ++y) {
+                    const size_t row = size_t(y) * w;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const int a = (x > 0) ? (int)out[(row + x - 1) * 4 + c] : 0;
+                        const int b = (y > 0) ? (int)out[(row - w + x) * 4 + c] : 0;
+                        const int ul = (x > 0 && y > 0) ? (int)out[(row - w + x - 1) * 4 + c] : 0;
+                        const int p = a + b - ul;
+                        const int pa = p > a ? p - a : a - p;
+                        const int pb = p > b ? p - b : b - p;
+                        const int pc = p > ul ? p - ul : ul - p;
+                        const int pred = (pa <= pb && pa <= pc) ? a : ((pb <= pc) ? b : ul);
+                        out[(row + x) * 4 + c] = (uint8_t)((src[row + x] + pred) & 0xFF);
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     void resolveTime(double ut, uint32_t& k0, uint32_t& k1, float& blend) const {

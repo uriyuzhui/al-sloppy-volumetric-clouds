@@ -104,6 +104,160 @@ def _pack_map(channels: list[np.ndarray], res: tuple[int, int]) -> bytes:
     return stacked.tobytes()
 
 
+def _paeth_enc_plane(p: np.ndarray) -> np.ndarray:
+    h, w = p.shape
+    a = np.zeros((h, w), dtype=np.int16)
+    a[:, 1:] = p[:, :-1]
+    b = np.zeros((h, w), dtype=np.int16)
+    b[1:, :] = p[:-1, :]
+    c = np.zeros((h, w), dtype=np.int16)
+    c[1:, 1:] = p[:-1, :-1]
+    pr = a + b - c
+    pa = np.abs(pr - a)
+    pb = np.abs(pr - b)
+    pc = np.abs(pr - c)
+    pred = np.where((pa <= pb) & (pa <= pc), a, np.where(pb <= pc, b, c))
+    return ((p.astype(np.int16) - pred) & 0xFF).astype(np.uint8)
+
+
+def _encode_paeth_planar(raw_map: bytes, w: int, h: int) -> bytes:
+    arr = np.frombuffer(raw_map, dtype=np.uint8).reshape((h, w, 4))
+    return b"".join(_paeth_enc_plane(arr[..., c]).tobytes() for c in range(4))
+
+
+QUANT_PRESETS = {
+    "none": {},
+    "light": {"layers": 0xFF, "state": 0xFE, "sem": 0xFC, "vert": 0xFC, "aux": 0xFC, "thermo": 0xFC},
+    "med": {"layers": 0xFF, "state": 0xFC, "sem": 0xF8, "vert": 0xF8, "aux": 0xF8, "thermo": 0xF8},
+}
+
+
+# Phase 2 calibrated ridge coefficients (fit on 2017-01-19 + 2017-04-19, validated on 07-19/09-08/10-18).
+# Note: dew-point depression is omitted from base0/top0 regression because cbh provides 72% of low_base
+# and linear dd extrapolates poorly in arid regions (omitting dd improves val low_base r: 0.728 -> 0.883).
+SL_PROXY_COEFS = {
+    "base0": (0.615615, -0.202504, 0.439736, -0.204313, -0.433367, 0.157566, 0.0, -0.430214),
+    "top0": (1.138676, -0.347826, 0.344547, 0.672923, -0.132671, 0.097465, 0.0, 0.140234, 0.059737, -0.041706),
+    "top1": (3.364751, 1.016643, 1.143279, -0.679973, 2.400997, 1.422895, -0.067637, -0.055278, -0.098701, -0.636879),
+    "bridge_lm": (-0.014751, 0.472188, 0.206799, -0.01454, -0.139914, -0.058938, 0.133101, -0.014804, 0.008296, 0.011305),
+    "deep_col": (0.008235, 0.717873, -0.181744, -0.024064, -0.110475, 0.113673, -0.03503, 0.085004, -0.021985, -0.020957),
+}
+
+
+def build_sl_wb2_maps(
+    cov_full: np.ndarray,
+    *,
+    blh_m: np.ndarray,
+    cbh_m: np.ndarray,
+    liquid: np.ndarray,
+    ice: np.ndarray,
+    cape: np.ndarray,
+    rain: np.ndarray,
+    conv: np.ndarray,
+    t2m_k: np.ndarray,
+    dew_k: np.ndarray,
+    mslp_pa: np.ndarray,
+    u850: np.ndarray,
+    v850: np.ndarray,
+    u250: np.ndarray,
+    v250: np.ndarray,
+    land: np.ndarray,
+    lat_deg_1d: np.ndarray,
+    layers_res: tuple[int, int] = (360, 180),
+) -> dict[str, list[np.ndarray]]:
+    """Build Hybrid ASVR v2 maps from single-level ARCO + WB2 winds (no 37-level cube needed).
+
+    All 2D input arrays except `cov_full` (`(3, Hc, Wc)`, -180..+180 lon, north-first)
+    are expected on the same grid (e.g. `(360, 720)`). Uses the exact `replay_semantics.coarse_semantics`
+    physical affinities fed by Phase 2 calibrated vertical proxies.
+    """
+    _ensure_np()
+    _ensure_cv2()
+    from replay_semantics import coarse_semantics
+
+    h, w = blh_m.shape
+    low = _resize(cov_full[0], w, h)
+    mid = _resize(cov_full[1], w, h)
+    high = _resize(cov_full[2], w, h)
+    blh_km = np.clip(blh_m.astype(np.float32) / 1000.0, 0.05, 5.0)
+    liq = np.clip(liquid.astype(np.float32), 0.0, 2.0)
+    ic = np.clip(ice.astype(np.float32), 0.0, 2.0)
+    cp = np.clip(cape.astype(np.float32), 0.0, 6000.0)
+    rn = np.clip(rain.astype(np.float32), 0.0, 0.05)
+    cv = np.clip(conv.astype(np.float32), 0.0, 0.05)
+    liq_s = np.sqrt(np.clip(liq, 0.0, 1.0))
+    ice_s = np.sqrt(np.clip(ic, 0.0, 1.0))
+    cp_s = np.sqrt(np.clip(cp / 4000.0, 0.0, 1.0))
+    rn_s = np.sqrt(np.clip(rn / 1e-4, 0.0, 4.0))
+    cv_s = np.sqrt(np.clip(cv / 1e-4, 0.0, 4.0))
+    lat_abs = np.broadcast_to(np.abs(lat_deg_1d[:, None]) / 90.0, (h, w)).astype(np.float32)
+    ones = np.ones((h, w), dtype=np.float32)
+    dd_c = np.full((h, w), 0.35, dtype=np.float32)
+
+    def _lin(key: str, feats: list[np.ndarray]) -> np.ndarray:
+        coef = SL_PROXY_COEFS[key]
+        out = np.zeros((h, w), dtype=np.float32)
+        for c, f in zip(coef, feats):
+            if c != 0.0:
+                out += np.float32(c) * f
+        return out
+
+    base0 = _lin("base0", [ones, low, blh_km, liq_s, cp_s, land, dd_c, lat_abs])
+    cbh_km = np.where(np.isfinite(cbh_m) & (cbh_m > 5.0) & (cbh_m < 18000.0), cbh_m / 1000.0, np.nan).astype(np.float32)
+    low_cbh = np.isfinite(cbh_km) & (cbh_km < 2.8) & (low > 0.04)
+    base0 = np.clip(np.where(low_cbh, 0.72 * cbh_km + 0.28 * np.clip(base0, 0.05, 2.6), base0), 0.05, 2.6).astype(np.float32)
+    top0 = np.clip(np.maximum(_lin("top0", [ones, low, blh_km, liq_s, cp_s, land, dd_c, rn_s, cv_s, lat_abs]), base0 + 0.22), 0.30, 3.6).astype(np.float32)
+    thick0 = np.maximum(0.0, top0 - base0).astype(np.float32)
+    top1 = np.clip(_lin("top1", [ones, mid, high, liq_s, ice_s, cp_s, rn_s, cv_s, lat_abs, low * mid]), 2.2, 8.0).astype(np.float32)
+    base1 = np.clip(np.minimum(top1 - 0.5, 3.2), 1.6, 6.2).astype(np.float32)
+    bridge_lm = _sat(_lin("bridge_lm", [ones, low * mid, np.minimum(low, mid), liq_s, ice_s, cp_s, rn_s, cv_s, blh_km, lat_abs]))
+    deep_col = _sat(_lin("deep_col", [ones, low * mid * high, np.minimum(np.minimum(low, mid), high), mid * high, liq_s, ice_s, cp_s, rn_s, cv_s, lat_abs]))
+
+    dew_dep = np.clip(t2m_k - dew_k, 0.0, 30.0).astype(np.float32)
+    humidity = np.clip(1.0 - dew_dep / 8.0, 0.0, 1.0).astype(np.float32)
+    capped_proxy = ((0.55 * _sat((1.35 - blh_km) / 0.85) + 0.45 * _sat((1.55 - thick0) / 0.90))
+                    * (0.55 + 0.45 * humidity) * _sat(1.0 - cp / 450.0)).astype(np.float32)
+    deep_mbl = (_sat((blh_km - 0.55) / 0.90) * _sat((thick0 - 0.35) / 0.85) * (1.0 - 0.85 * land)).astype(np.float32)
+    cos_lat = np.maximum(0.2, np.cos(np.deg2rad(lat_deg_1d[:, None]))).astype(np.float32)
+    ddx = (np.roll(dew_k, -1, axis=1) - np.roll(dew_k, 1, axis=1)) * 0.5 / cos_lat
+    ddy = -np.gradient(dew_k, axis=0)
+    front_grad = np.hypot(ddx, ddy).astype(np.float32)
+
+    w_low = np.stack([u850, v850], axis=-1).astype(np.float32)
+    w_high = np.stack([u250, v250], axis=-1).astype(np.float32)
+    col = dict(
+        cover=np.stack([low, mid, high], axis=0),
+        base_km=np.stack([base0, base1, np.full_like(low, 8.2)], axis=0),
+        top_km=np.stack([top0, top1, np.full_like(low, 10.6)], axis=0),
+        thick_km=np.stack([thick0, np.maximum(0.35, top1 - base1), np.full_like(low, 2.4)], axis=0),
+        bridge_lm=bridge_lm, bridge_mh=np.zeros_like(low), deep_column=deep_col,
+        t2m_k=t2m_k.astype(np.float32), dew_dep=dew_dep, humidity=humidity, blh_km=blh_km,
+        capped_proxy=capped_proxy, deep_mbl=deep_mbl, front_grad=front_grad,
+        rain=rn, conv=cv, cape=cp, liquid=liq, ice=ic,
+        low_speed=np.linalg.norm(w_low, axis=-1).astype(np.float32),
+        high_speed=np.linalg.norm(w_high, axis=-1).astype(np.float32),
+        shear_lh_mag=np.linalg.norm(w_high - w_low, axis=-1).astype(np.float32),
+        land=land.astype(np.float32),
+    )
+    sem = coarse_semantics(col)
+    closed_w, open_w, streets_w = sem[0], sem[1], sem[3]
+    lsum = np.maximum(closed_w + open_w + streets_w + sem[2], 1e-5)
+    conn = np.clip(0.55 * bridge_lm + 0.45 * deep_col, 0.0, 1.0)
+    lw, lh = layers_res
+    return {
+        "layers": [_resize(cov_full[0], lw, lh), _resize(cov_full[1], lw, lh),
+                   _resize(cov_full[2], lw, lh), np.sqrt(np.clip(_resize(liq, lw, lh), 0.0, 1.0))],
+        "state": [ice_s, cp_s, (u850 + 32.0) / 64.0, (v850 + 32.0) / 64.0],
+        "sem": [closed_w / lsum, open_w / lsum, streets_w / lsum, sem[5]],
+        "vert": [base0 / 3.0, top0 / 4.5, conn, sem[6]],
+        "aux": [(u250 + 50.0) / 100.0, (v250 + 50.0) / 100.0, humidity,
+                np.sqrt(np.clip(rn / 2.5e-5, 0.0, 1.0))],
+        "thermo": [(t2m_k - 210.0) / 120.0, _sat(0.2 + 0.7 * high),
+                   np.clip((t2m_k - 62.0 + 8.0 * np.sin(np.deg2rad(lat_deg_1d[:, None])) ** 2 - 190.0) / 80.0, 0.0, 1.0),
+                   (mslp_pa / 100.0 - 1013.0 + 50.0) / 100.0],
+    }
+
+
 def _pack_storm_records(storms: list[tuple[np.ndarray, float, np.ndarray, float]]) -> tuple[int, bytes]:
     recs = []
     for center, peak, axis, eye_km in storms[:8]:
@@ -205,9 +359,13 @@ def write_asvr_v2(out_path: Path, map_res: dict[str, tuple[int, int]],
                   frames_maps: list[dict[str, list[np.ndarray]]],
                   frames_storms: list[list[tuple[np.ndarray, float, np.ndarray, float]]],
                   dt_seconds: int, periodic: bool, codec: str,
-                  epoch_start_ut: float = 0.0) -> dict:
+                  epoch_start_ut: float = 0.0, quant: str = "none") -> dict:
     assert len(frames_maps) == len(frames_storms)
-    codec_id = 1 if codec == "zlib" else 0
+    codec_map = {"raw": 0, "zlib": 1, "zlib-paeth": 2}
+    if codec not in codec_map:
+        raise ValueError(f"Unknown codec {codec!r}")
+    codec_id = codec_map[codec]
+    qmasks = QUANT_PRESETS[quant]
     flags = 1 if periodic else 0
     map_descs = []
     frame_raw_bytes = 0
@@ -226,18 +384,32 @@ def write_asvr_v2(out_path: Path, map_res: dict[str, tuple[int, int]],
     map_raw_totals = {name: 0 for name in map_res}
 
     for fm, fs in zip(frames_maps, frames_storms):
-        parts = []
+        raw_parts = []
+        enc_parts = []
         for name in MAP_ORDER:
             if name not in map_res:
                 continue
-            raw_m = _pack_map(fm[name], map_res[name])
-            parts.append(raw_m)
+            w, h = map_res[name]
+            raw_m = _pack_map(fm[name], (w, h))
+            mask = qmasks.get(name, 0xFF)
+            if mask != 0xFF:
+                raw_m = (np.frombuffer(raw_m, dtype=np.uint8) & mask).tobytes()
+            raw_parts.append(raw_m)
             map_raw_totals[name] += len(raw_m)
-            if codec_id == 1:
+            if codec_id == 2:
+                em = _encode_paeth_planar(raw_m, w, h)
+                enc_parts.append(em)
+                map_comp_totals[name] += len(zlib.compress(em, 6))
+            elif codec_id == 1:
                 map_comp_totals[name] += len(zlib.compress(raw_m, 6))
-        raw = b"".join(parts)
+        raw = b"".join(raw_parts)
         assert len(raw) == frame_raw_bytes
-        comp = zlib.compress(raw, level=6) if codec_id == 1 else raw
+        if codec_id == 2:
+            comp = zlib.compress(b"".join(enc_parts), level=6)
+        elif codec_id == 1:
+            comp = zlib.compress(raw, level=6)
+        else:
+            comp = raw
         sc, sbytes = _pack_storm_records(fs)
         entries.append((cur_offset, len(comp), len(raw), sc, 0, 0, 0, sbytes))
         blobs.append(comp)
@@ -280,7 +452,7 @@ def write_asvr_v2(out_path: Path, map_res: dict[str, tuple[int, int]],
         "total_bytes": total_bytes,
         "projected_1yr_6h_mib": round((sum(len(b) for b in blobs) / max(1, n_f)) * 1460 / 1048576, 1),
         "per_map_avg_raw_bytes": {k: round(v / max(1, n_f)) for k, v in map_raw_totals.items()},
-        "per_map_avg_zlib6_bytes": {k: round(v / max(1, n_f)) for k, v in map_comp_totals.items()} if codec_id == 1 else None,
+        "per_map_avg_zlib6_bytes": {k: round(v / max(1, n_f)) for k, v in map_comp_totals.items()} if codec_id >= 1 else None,
         "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
     }
 
@@ -398,7 +570,7 @@ def build_1962_week(args: argparse.Namespace) -> dict:
     }
     return write_asvr_v2(
         Path(args.out), map_res, frames_maps, tracked,
-        dt_seconds=6 * 3600, periodic=bool(args.periodic), codec=args.codec,
+        dt_seconds=6 * 3600, periodic=bool(args.periodic), codec=args.codec, quant=args.quant,
     )
 
 
@@ -458,7 +630,7 @@ def build_static_v2(args: argparse.Namespace) -> dict:
         "aux": args.aux_res,
         "thermo": args.thermo_res,
     }
-    return write_asvr_v2(Path(args.out), map_res, [fm], [storms], dt_seconds=21600, periodic=False, codec=args.codec)
+    return write_asvr_v2(Path(args.out), map_res, [fm], [storms], dt_seconds=21600, periodic=False, codec=args.codec, quant=args.quant)
 
 
 def inspect_asvr(path: Path) -> dict:
@@ -489,7 +661,7 @@ def inspect_asvr(path: Path) -> dict:
         "frames": fc,
         "dt_seconds": dt_s,
         "periodic": bool(flags & 1),
-        "codec": "zlib" if codec == 1 else "raw",
+        "codec": {0: "raw", 1: "zlib", 2: "zlib-paeth"}.get(codec, f"unknown({codec})"),
         "maps": maps,
         "avg_comp_bytes": round(sum(comp_sizes) / max(1, len(comp_sizes))),
         "projected_1yr_6h_mib": round((sum(comp_sizes) / max(1, len(comp_sizes))) * 1460 / 1048576, 1),
@@ -503,7 +675,9 @@ def main():
     ap.add_argument("--hour", type=int, default=48)
     ap.add_argument("--frames", type=int, default=29, help="Number of 6-hourly frames for 1962-week (29 = 7 days).")
     ap.add_argument("--periodic", action="store_true", help="Mark archive as periodic loop.")
-    ap.add_argument("--codec", choices=("zlib", "raw"), default="zlib")
+    ap.add_argument("--codec", choices=("zlib-paeth", "zlib", "raw"), default="zlib-paeth")
+    ap.add_argument("--quant", choices=("none", "light", "med"), default="none",
+                    help="Optional bit-mask quantization (default: none / lossless).")
     ap.add_argument("--layers-res", type=parse_res, default=(360, 180))
     ap.add_argument("--sem-res", type=parse_res, default=(360, 180))
     ap.add_argument("--state-res", type=parse_res, default=(180, 90))
