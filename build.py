@@ -154,7 +154,7 @@ def build(args):
                 raise SystemExit(f'Package verification failed for {path}')
     sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
-               'src/asvc.cs','native/renderer.cpp','native/weather.h','native/earth.h','tools/bake.py',
+               'src/asvc.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
                'docs/technical-note.md','tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',

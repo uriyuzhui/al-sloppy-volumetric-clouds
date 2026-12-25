@@ -34,8 +34,8 @@ struct EarthProvider {
         asvc_weather::Frame params;
     } maps[4];
     struct ReplaySlot {
-        Ref<ID3D11Texture2D> tex[5]; // layers, state, sem, vert, aux
-        Ref<ID3D11ShaderResourceView> srv[5];
+        Ref<ID3D11Texture2D> tex[6]; // layers, state, sem, vert, aux, flow
+        Ref<ID3D11ShaderResourceView> srv[6];
         uint32_t frameIdx = UINT32_MAX;
     } replaySlot[2];
     Ref<ID3D11ShaderResourceView> atlas[2];
@@ -55,6 +55,7 @@ struct EarthProvider {
     bool replayV2=false;
     bool hasAux=false;
     bool hasThermo=false;
+    bool hasFlow=false;
     UINT replayW=0, replayH=0, stormCount=0;
     float stormCore[8][4]={};
     float stormAxis[8][4]={};
@@ -183,11 +184,12 @@ struct EarthProvider {
         replayH=lay->height;
         hasAux=(stream.findMap(ASVR_MAP_AUX)!=nullptr);
         hasThermo=(stream.findMap(ASVR_MAP_THERMO)!=nullptr);
+        hasFlow=(stream.findMap(ASVR_MAP_FLOW)!=nullptr);
 
-        static const int slotIds[5]={ASVR_MAP_LAYERS,ASVR_MAP_STATE,ASVR_MAP_SEM,ASVR_MAP_VERT,ASVR_MAP_AUX};
+        static const int slotIds[6]={ASVR_MAP_LAYERS,ASVR_MAP_STATE,ASVR_MAP_SEM,ASVR_MAP_VERT,ASVR_MAP_AUX,ASVR_MAP_FLOW};
         for (int s=0;s<2;s++) {
             replaySlot[s].frameIdx=UINT32_MAX;
-            for (int m=0;m<5;m++) {
+            for (int m=0;m<6;m++) {
                 const AsvrMapDesc* md=stream.findMap(slotIds[m]);
                 if (!md) {
                     replaySlot[s].srv[m]=neutralSrv;
@@ -239,8 +241,8 @@ struct EarthProvider {
         if (replaySlot[slot].frameIdx==frameIdx && cpuFrame[slot]==frameIdx) return true;
         if (!stream.readFrame(frameIdx,cpuBuf[slot],stream.frameRawBytes)) return false;
         cpuFrame[slot]=frameIdx;
-        static const int slotIds[5]={ASVR_MAP_LAYERS,ASVR_MAP_STATE,ASVR_MAP_SEM,ASVR_MAP_VERT,ASVR_MAP_AUX};
-        for (int m=0;m<5;m++) {
+        static const int slotIds[6]={ASVR_MAP_LAYERS,ASVR_MAP_STATE,ASVR_MAP_SEM,ASVR_MAP_VERT,ASVR_MAP_AUX,ASVR_MAP_FLOW};
+        for (int m=0;m<6;m++) {
             const AsvrMapDesc* md=stream.findMap(slotIds[m]);
             if (!md || !replaySlot[slot].tex[m].p) continue;
             const uint8_t* ptr=cpuBuf[slot]+stream.mapOffset(slotIds[m]);
@@ -411,7 +413,7 @@ struct EarthProvider {
             memcpy(gb.stormAxis,stormAxis,sizeof stormAxis);
             gb.replayTime[0]=(k0==k1) ? 0.f : blend;
             gb.replayTime[1]=(float)stream.header.dtSeconds;
-            gb.replayTime[2]=hasAux ? 1.f : 0.f;
+            gb.replayTime[2]=(hasAux ? 1.f : 0.f) + (hasFlow ? 2.f : 0.f);
             gb.replayTime[3]=1.f/(float)blendLoH;
             ctx->UpdateSubresource(geography.p,0,nullptr,&gb,0,0);
             ctx->PSSetConstantBuffers(2,1,&geography.p);
@@ -429,9 +431,10 @@ struct EarthProvider {
                     ctx->PSSetShaderResources(18,2,extra);
                     ID3D11ShaderResourceView* dyn[]={
                         replaySlot[s1].srv[2].p,replaySlot[s1].srv[3].p,
-                        replaySlot[s0].srv[4].p,replaySlot[s1].srv[4].p
+                        replaySlot[s0].srv[4].p,replaySlot[s1].srv[4].p,
+                        replaySlot[s0].srv[5].p
                     };
-                    ctx->PSSetShaderResources(21,4,dyn);
+                    ctx->PSSetShaderResources(21,5,dyn);
 
                     D3D11_VIEWPORT vpHi={0,0,(float)blendHiW,(float)blendHiH,0,1};
                     ctx->RSSetViewports(1,&vpHi);
@@ -466,8 +469,8 @@ struct EarthProvider {
                 ID3D11ShaderResourceView* activeExtra[]={replaySlot[s0].srv[2].p,replaySlot[s0].srv[3].p};
                 ctx->PSSetShaderResources(18,2,activeExtra);
             }
-            ID3D11ShaderResourceView* none4[]={nullptr,nullptr,nullptr,nullptr};
-            ctx->PSSetShaderResources(21,4,none4);
+            ID3D11ShaderResourceView* none5[]={nullptr,nullptr,nullptr,nullptr,nullptr};
+            ctx->PSSetShaderResources(21,5,none5);
             return true;
         }
         if (body!=request.body || seed!=request.seed) pending=Schedule{};

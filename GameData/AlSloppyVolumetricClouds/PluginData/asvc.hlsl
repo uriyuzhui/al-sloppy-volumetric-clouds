@@ -141,6 +141,7 @@ Texture2D<float4> replaySem1 : register(t21);  // ASVR v2 slot B semantics
 Texture2D<float4> replayVert1 : register(t22); // ASVR v2 slot B vertical
 Texture2D<float4> replayAux0 : register(t23);  // ASVR v2 slot A: u_high, v_high, surf_rh, sqrt(rain)
 Texture2D<float4> replayAux1 : register(t24);  // ASVR v2 slot B aux
+Texture2D<float4> replayFlow0 : register(t25); // ASVR v2 forward DIS flow k0->k1: dxL, dyL, dxH, dyH (+-8 px on 360x180)
 
 #ifdef ASVC_REPLAY
 bool isReplay() { return true; }
@@ -203,19 +204,35 @@ BlendOut BlendReplayHi(Raster r) {
     float2 uvLo = float2(r.uv.x, clamp(r.uv.y, edgeLo, 1.0 - edgeLo));
     float t = replayTime.x;
     float dt = replayTime.y;
-    float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
-    float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
-    float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
-    float4 x0 = replayTime.z > .5 ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
-    float4 x1 = replayTime.z > .5 ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
-    float2 wHigh = replayTime.z > .5 ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
-    float2 wMid = lerp(wLow, wHigh, .55);
-    float2 uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeHi);
-    float2 uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeHi);
-    float2 uv0M = geoUVEdge(advectSphere(gn, -wMid,  dt * t), edgeHi);
-    float2 uv1M = geoUVEdge(advectSphere(gn,  wMid,  dt * (1.0 - t)), edgeHi);
-    float2 uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeHi);
-    float2 uv1H = geoUVEdge(advectSphere(gn,  wHigh, dt * (1.0 - t)), edgeHi);
+    bool hasAux = fmod(replayTime.z, 2.0) > .5;
+    bool hasFlow = replayTime.z >= 1.5;
+    float2 uv0L, uv1L, uv0M, uv1M, uv0H, uv1H;
+    [branch] if (hasFlow) {
+        float4 fl = replayFlow0.SampleLevel(wrapLinear, uvLo, 0);
+        float2 dL = ((fl.rg - .5) * 16.0) / float2(360.0, 180.0);
+        float2 dH = ((fl.ba - .5) * 16.0) / float2(360.0, 180.0);
+        float2 dM = lerp(dL, dH, .55);
+        uv0L = float2(r.uv.x - dL.x * t, clamp(r.uv.y - dL.y * t, edgeHi, 1.0 - edgeHi));
+        uv1L = float2(r.uv.x + dL.x * (1.0 - t), clamp(r.uv.y + dL.y * (1.0 - t), edgeHi, 1.0 - edgeHi));
+        uv0M = float2(r.uv.x - dM.x * t, clamp(r.uv.y - dM.y * t, edgeHi, 1.0 - edgeHi));
+        uv1M = float2(r.uv.x + dM.x * (1.0 - t), clamp(r.uv.y + dM.y * (1.0 - t), edgeHi, 1.0 - edgeHi));
+        uv0H = float2(r.uv.x - dH.x * t, clamp(r.uv.y - dH.y * t, edgeHi, 1.0 - edgeHi));
+        uv1H = float2(r.uv.x + dH.x * (1.0 - t), clamp(r.uv.y + dH.y * (1.0 - t), edgeHi, 1.0 - edgeHi));
+    } else {
+        float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
+        float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
+        float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
+        float4 x0 = hasAux ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+        float4 x1 = hasAux ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+        float2 wHigh = hasAux ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
+        float2 wMid = lerp(wLow, wHigh, .55);
+        uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeHi);
+        uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeHi);
+        uv0M = geoUVEdge(advectSphere(gn, -wMid,  dt * t), edgeHi);
+        uv1M = geoUVEdge(advectSphere(gn,  wMid,  dt * (1.0 - t)), edgeHi);
+        uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeHi);
+        uv1H = geoUVEdge(advectSphere(gn,  wHigh, dt * (1.0 - t)), edgeHi);
+    }
     float4 l0L = layers0.SampleLevel(wrapLinear, uv0L, 0);
     float4 l1L = layers1.SampleLevel(wrapLinear, uv1L, 0);
     float4 l0M = layers0.SampleLevel(wrapLinear, uv0M, 0);
@@ -238,16 +255,29 @@ BlendOut BlendReplayLo(Raster r) {
     float2 uvLo = float2(r.uv.x, clamp(r.uv.y, edgeLo, 1.0 - edgeLo));
     float t = replayTime.x;
     float dt = replayTime.y;
-    float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
-    float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
-    float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
-    float4 x0 = replayTime.z > .5 ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
-    float4 x1 = replayTime.z > .5 ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
-    float2 wHigh = replayTime.z > .5 ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
-    float2 uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeLo);
-    float2 uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeLo);
-    float2 uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeLo);
-    float2 uv1H = geoUVEdge(advectSphere(gn,  wHigh, dt * (1.0 - t)), edgeLo);
+    bool hasAux = fmod(replayTime.z, 2.0) > .5;
+    bool hasFlow = replayTime.z >= 1.5;
+    float2 uv0L, uv1L, uv0H, uv1H;
+    [branch] if (hasFlow) {
+        float4 fl = replayFlow0.SampleLevel(wrapLinear, uvLo, 0);
+        float2 dL = ((fl.rg - .5) * 16.0) / float2(360.0, 180.0);
+        float2 dH = ((fl.ba - .5) * 16.0) / float2(360.0, 180.0);
+        uv0L = float2(r.uv.x - dL.x * t, clamp(r.uv.y - dL.y * t, edgeLo, 1.0 - edgeLo));
+        uv1L = float2(r.uv.x + dL.x * (1.0 - t), clamp(r.uv.y + dL.y * (1.0 - t), edgeLo, 1.0 - edgeLo));
+        uv0H = float2(r.uv.x - dH.x * t, clamp(r.uv.y - dH.y * t, edgeLo, 1.0 - edgeLo));
+        uv1H = float2(r.uv.x + dH.x * (1.0 - t), clamp(r.uv.y + dH.y * (1.0 - t), edgeLo, 1.0 - edgeLo));
+    } else {
+        float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
+        float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
+        float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
+        float4 x0 = hasAux ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+        float4 x1 = hasAux ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+        float2 wHigh = hasAux ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
+        uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeLo);
+        uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeLo);
+        uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeLo);
+        uv1H = geoUVEdge(advectSphere(gn,  wHigh, dt * (1.0 - t)), edgeLo);
+    }
     float4 st0 = state0.SampleLevel(wrapLinear, uv0L, 0);
     float4 st1 = state1.SampleLevel(wrapLinear, uv1L, 0);
     float4 v0L = replayVert.SampleLevel(wrapLinear, uv0L, 0);
