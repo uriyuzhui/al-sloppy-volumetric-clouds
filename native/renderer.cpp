@@ -154,9 +154,10 @@ static bool lightDrifted(const float* cam, const LightBasis& b, float limit) {
     return fabsf(hx) > limit || fabsf(hy) > limit;
 }
 
-static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob) {
+static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob, bool replay=false) {
     Ref<ID3DBlob> log;
-    HRESULT hr=D3DCompile(src,strlen(src),"asvc.hlsl",nullptr,nullptr,entry,profile,
+    const D3D_SHADER_MACRO macros[] = { {"ASVC_REPLAY","1"}, {nullptr,nullptr} };
+    HRESULT hr=D3DCompile(src,strlen(src),"asvc.hlsl",replay ? macros : nullptr,nullptr,entry,profile,
                           D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob.p,&log.p);
     if (FAILED(hr)) {
         snprintf(message,sizeof message,"%s",log.p ? (char*)log->GetBufferPointer() : "Compiler failed");
@@ -209,29 +210,30 @@ struct Renderer {
     }
 
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
+        const bool rep = provider && provider->replayMode;
         Ref<ID3D11PixelShader> generator, gAtlas;
-        if (provider && !provider->replayMode) {
+        if (provider && !rep) {
             Ref<ID3DBlob> code;
-            if (!compile(src,"WeatherProbe","ps_5_0",code)) return false;
+            if (!compile(src,"WeatherProbe","ps_5_0",code,false)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
-        if (provider && provider->replayMode) {
+        if (rep) {
             Ref<ID3DBlob> code;
-            if (!compile(src,"GlobalAtlas","ps_5_0",code)) return false;
+            if (!compile(src,"GlobalAtlas","ps_5_0",code,true)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gAtlas.p));
         }
         Ref<ID3DBlob> v, m, a, r, t, b, o, d, f, l;
-        if (!compile(src,"Triangle","vs_5_0",v)
-            || !compile(src,"BakeWeather","ps_5_0",b)
-            || !compile(src,"Orbit","ps_5_0",o)
-            || !compile(src,"DirectOrbit","ps_5_0",d)) return false;
+        if (!compile(src,"Triangle","vs_5_0",v,rep)
+            || !compile(src,"BakeWeather","ps_5_0",b,rep)
+            || !compile(src,"Orbit","ps_5_0",o,rep)
+            || !compile(src,"DirectOrbit","ps_5_0",d,rep)) return false;
 #ifndef ASVC_FAST_ORBIT
-        if (!compile(src,"March","ps_5_0",m)
-            || !compile(src,"Transmission","ps_5_0",t)
-            || !compile(src,"Accumulate","ps_5_0",a)
-            || !compile(src,"Flare","ps_5_0",f)
-            || !compile(src,"LightSlice","ps_5_0",l)
-            || !compile(src,"Resolve","ps_5_0",r)) return false;
+        if (!compile(src,"March","ps_5_0",m,rep)
+            || !compile(src,"Transmission","ps_5_0",t,rep)
+            || !compile(src,"Accumulate","ps_5_0",a,rep)
+            || !compile(src,"Flare","ps_5_0",f,rep)
+            || !compile(src,"LightSlice","ps_5_0",l,rep)
+            || !compile(src,"Resolve","ps_5_0",r,rep)) return false;
 #endif
         Ref<ID3D11VertexShader> vs;
         Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds, fs, ls;

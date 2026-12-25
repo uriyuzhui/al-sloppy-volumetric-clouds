@@ -228,7 +228,12 @@ int main(int argc, char** argv) {
     EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&anchor.p)));
 
     long noiseSz=0, shaderSz=0, snapSz=0;
-    char* noise = loadFile("../ksp-volumetric-clouds/.build/billow.raw", &noiseSz);
+    char* noise = nullptr;
+    {
+        FILE* fn = fopen(".build/billow.raw", "rb");
+        if (fn) { fclose(fn); noise = loadFile(".build/billow.raw", &noiseSz); }
+        else noise = loadFile("../ksp-volumetric-clouds/.build/billow.raw", &noiseSz);
+    }
     EXPECT(noiseSz == 128*128*128*4);
     char* shader = loadFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl", &shaderSz);
     char* snap = loadFile(snapPath, &snapSz);
@@ -247,6 +252,249 @@ int main(int argc, char** argv) {
     const float identityAxes[12]={1,0,0,0, 0,1,0,0, 0,0,1,0};
     double ms=0;
     char out[256];
+
+    // --flight-bench: 1440p div-2 32-step replay flight perf & consistency suite
+    if (argc > 3 && !strcmp(argv[3], "--flight-bench")) {
+        const int RW = 2560, RH = 1440;
+        const int skipRef = (argc > 4 && !strcmp(argv[4], "--no-ref")) ? 1 : 0;
+        char dir[192];
+        snprintf(dir, sizeof dir, ".build/runs/r5/%s", tag);
+        CreateDirectoryA(".build/runs", nullptr);
+        CreateDirectoryA(".build/runs/r5", nullptr);
+        CreateDirectoryA(dir, nullptr);
+
+        // Pre-bake the global replay atlas so bakeStrip never contaminates flight timings.
+        {
+            Params wp={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
+                       {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
+                       {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
+            D3D11_TEXTURE2D_DESC td2={};
+            td2.Width=64; td2.Height=64; td2.MipLevels=td2.ArraySize=td2.SampleDesc.Count=1;
+            td2.Format=DXGI_FORMAT_R8G8B8A8_UNORM; td2.BindFlags=D3D11_BIND_RENDER_TARGET;
+            Ref<ID3D11Texture2D> s2, d2;
+            Ref<ID3D11RenderTargetView> rtv2;
+            Ref<ID3D11DepthStencilView> dsv2;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td2,nullptr,&s2.p)));
+            EXPECT(SUCCEEDED(H.device->CreateRenderTargetView(s2.p,nullptr,&rtv2.p)));
+            td2.Format=DXGI_FORMAT_D24_UNORM_S8_UINT; td2.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td2,nullptr,&d2.p)));
+            EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(d2.p,nullptr,&dsv2.p)));
+            H.ctx->OMSetRenderTargets(1,&rtv2.p,dsv2.p);
+            const float bg0[]={0,0,0,1};
+            for (int k=0; k<34; k++) {
+                H.ctx->ClearRenderTargetView(rtv2.p,bg0);
+                H.ctx->ClearDepthStencilView(dsv2.p,D3D11_CLEAR_DEPTH,0.f,0);
+                ++H.frameId;
+                SubmitEarth(H.frameId,(float*)&wp,0.0,73129,17,identityAxes);
+                drawEvent(H.frameId);
+            }
+            printf("Pre-baked replay atlas[0]: %ux%u (readyStrips=%d)\n",
+                   renderer.atlas[0].width, renderer.atlas[0].height, renderer.readyStrips[0]);
+            fflush(stdout);
+        }
+
+        // Reusable 1440p target
+        D3D11_TEXTURE2D_DESC td={};
+        td.Width=RW; td.Height=RH; td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+        td.Format=DXGI_FORMAT_R8G8B8A8_UNORM; td.BindFlags=D3D11_BIND_RENDER_TARGET;
+        Ref<ID3D11Texture2D> screen, depth, read;
+        Ref<ID3D11RenderTargetView> rtv;
+        Ref<ID3D11DepthStencilView> dsv;
+        EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&screen.p)));
+        EXPECT(SUCCEEDED(H.device->CreateRenderTargetView(screen.p,nullptr,&rtv.p)));
+        td.BindFlags=0; td.Usage=D3D11_USAGE_STAGING; td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&read.p)));
+        td.Format=DXGI_FORMAT_D24_UNORM_S8_UINT; td.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+        td.Usage=D3D11_USAGE_DEFAULT; td.CPUAccessFlags=0;
+        EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&depth.p)));
+        EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(depth.p,nullptr,&dsv.p)));
+        const float bg[]={.06f,.16f,.30f,1.f};
+
+        auto renderFrame = [&](const Params& p, const float axes[12], double* outMs) {
+            H.ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
+            if (outMs) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
+            H.ctx->ClearRenderTargetView(rtv.p,bg);
+            H.ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
+            ++H.frameId;
+            SubmitEarth(H.frameId,(float*)&p,0.0,73129,17,axes);
+            drawEvent(H.frameId);
+            if (outMs) {
+                H.ctx->End(H.tEnd.p); H.ctx->End(H.disjoint.p);
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT freq={};
+                UINT64 a=0,b=0;
+                while (H.ctx->GetData(H.disjoint.p,&freq,sizeof freq,0)==S_FALSE) Sleep(1);
+                while (H.ctx->GetData(H.tBegin.p,&a,sizeof a,0)==S_FALSE) Sleep(1);
+                while (H.ctx->GetData(H.tEnd.p,&b,sizeof b,0)==S_FALSE) Sleep(1);
+                *outMs = (!freq.Disjoint && freq.Frequency) ? 1000.0*double(b-a)/double(freq.Frequency) : -1.0;
+            }
+        };
+        auto readFrame = [&](uint8_t** outBuf) -> bool {
+            uint8_t* buf = (uint8_t*)malloc((size_t)RW*RH*4);
+            H.ctx->CopyResource(read.p,screen.p);
+            D3D11_MAPPED_SUBRESOURCE pix={};
+            CHECK(H.ctx->Map(read.p,0,D3D11_MAP_READ,0,&pix));
+            for (int y=0;y<RH;y++)
+                memcpy(buf+(size_t)y*RW*4, (uint8_t*)pix.pData+y*pix.RowPitch, (size_t)RW*4);
+            H.ctx->Unmap(read.p,0);
+            *outBuf = buf;
+            return true;
+        };
+        auto saveBuf = [&](const char* name, const uint8_t* buf) {
+            char path[256];
+            snprintf(path, sizeof path, "%s/%s", dir, name);
+            FILE* f=fopen(path,"wb");
+            if (f) { fwrite(buf,1,(size_t)RW*RH*4,f); fclose(f); }
+        };
+        auto compareBuf = [&](const uint8_t* a, const uint8_t* b, double& mae, double& p99) {
+            static uint32_t hist[256];
+            memset(hist,0,sizeof hist);
+            double sum=0;
+            size_t npx=(size_t)RW*RH;
+            for (size_t i=0;i<npx;i++) {
+                int dr=abs((int)a[i*4+0]-(int)b[i*4+0]);
+                int dg=abs((int)a[i*4+1]-(int)b[i*4+1]);
+                int db=abs((int)a[i*4+2]-(int)b[i*4+2]);
+                double d=(dr+dg+db)/3.0;
+                sum+=d;
+                int bi=(int)(d+0.5); if (bi>255) bi=255;
+                hist[bi]++;
+            }
+            mae=sum/(double)npx;
+            size_t thresh=(size_t)(npx*0.99), acc=0;
+            p99=0;
+            for (int i=0;i<256;i++) { acc+=hist[i]; if (acc>=thresh) { p99=(double)i; break; } }
+        };
+
+        struct BenchSc {
+            const char* name;
+            float lon, lat, alt0, alt1, pitchDeg;
+            float dollyPerTick, latPerTick, yawDegPerTick;
+            float fov0, fov1;
+            float sx, sy, sz, sunW;
+            int ticks;
+            bool saveMulti;
+        };
+        const BenchSc cases[] = {
+            {"cape_backlit_dolly", -80.66f, 28.55f, 3200.f, 3200.f, -4.f,  200.f,  0.f, 0.f,  1.f, 1.f,  .45f, .28f, .85f, .55f, 16, true},
+            {"open_cell_pan",     -100.00f,-15.00f, 3400.f, 3400.f,-10.f,    0.f, 90.f, 0.5f, 1.f, 1.f,  .58f, .48f, .66f, .55f, 16, false},
+            {"cape_grazing_zoom",  -80.66f, 28.55f, 5600.f, 7600.f, -8.f,    0.f,  0.f, 0.f,  1.f, 0.5f, .58f, .48f, .66f, .55f, 16, false},
+            {"irma_eyewall",       -71.20f, 21.20f,13000.f,13000.f,-24.f,    0.f,  0.f, 0.f,  1.f, 1.f,  .58f, .48f, .66f, .55f, 16, false},
+            {"peru_stratus",       -82.00f,-15.00f, 3400.f, 3400.f,-14.f,    0.f,  0.f, 0.f,  1.f, 1.f,  .58f, .48f, .66f, .55f, 16, false},
+        };
+        const int saveTicks4[] = {0, 5, 10, 15};
+        const int saveTicks1[] = {12};
+
+        printf("case                mean_ms p95_ms  strides  tick  lag_mae lag_p99  ref_mae ref_p99  live_ref_mae live_ref_p99\n");
+        fflush(stdout);
+        for (const auto& sc : cases) {
+            float axes[12], ed[3];
+            geoBasis(sc.lon, sc.lat, axes, ed);
+            float slen = sqrtf(sc.sx*sc.sx + sc.sy*sc.sy + sc.sz*sc.sz);
+            float snx = sc.sx/slen, sny = sc.sy/slen, snz = sc.sz/slen;
+            auto makePose = [&](int tick, float steps, float div) -> Params {
+                float u = sc.ticks > 1 ? (float)tick / (float)(sc.ticks - 1) : 0.f;
+                float alt = sc.alt0 + (sc.alt1 - sc.alt0) * u;
+                float fov = sc.fov0 + (sc.fov1 - sc.fov0) * u;
+                double pr = sc.pitchDeg * (3.141592653589793/180.0);
+                double yr = (sc.yawDegPerTick * tick) * (3.141592653589793/180.0);
+                float sp = (float)sin(pr), cp = (float)cos(pr);
+                float sy = (float)sin(yr), cy = (float)cos(yr);
+                // Base forward=(sp,cp,0), up=(cp,-sp,0), right=(0,0,1); yaw rotates in local (Y,Z) plane.
+                float fx = sp, fy = cp * cy, fz = cp * sy;
+                float ux = cp, uy = -sp * cy, uz = -sp * sy;
+                float rx = 0.f, ry = -sy, rz = cy;
+                float posX = 6371000.f + alt;
+                float posY = sc.dollyPerTick * tick * cp;
+                float posZ = sc.latPerTick * tick;
+                float rxS = rx * .96f * fov, ryS = ry * .96f * fov, rzS = rz * .96f * fov;
+                float uxS = ux * .54f * fov, uyS = uy * .54f * fov, uzS = uz * .54f * fov;
+                return Params{{posX,posY,posZ,6371000.f},{rxS,ryS,rzS,.1f},{uxS,uyS,uzS,3000000.f},
+                              {fx,fy,fz,0.f},{snx,sny,snz,sc.sunW},{1350,6900,.36f,.0017f},
+                              {1.65f,steps,0,0},{div,0,.75f,12500},{.45f,.65f}};
+            };
+
+            // Cold start for this scenario
+            H.frameId += 10;
+            Params p0 = makePose(0, 32, 2);
+            for (int k=0; k<10; k++) renderFrame(p0, axes, nullptr);
+
+            double times[64];
+            int nTimes = 0;
+            uint8_t* liveBufs[4] = {};
+            int liveTicks[4] = {};
+            int nLive = 0;
+            int strideCounts[5] = {};
+            const int* stPtr = sc.saveMulti ? saveTicks4 : saveTicks1;
+            int stCount = sc.saveMulti ? 4 : 1;
+            for (int tick=0; tick<sc.ticks; tick++) {
+                Params p = makePose(tick, 32, 2);
+                double tms = 0;
+                renderFrame(p, axes, &tms);
+                int curStride = (int)(renderer.previous.orbit[2] > 0.5f ? renderer.previous.orbit[2] : 1.f);
+                if (curStride >= 1 && curStride <= 4) strideCounts[curStride]++;
+                if (tick >= 4 && nTimes < 64) times[nTimes++] = tms;
+                for (int s=0; s<stCount; s++) {
+                    if (tick == stPtr[s] && nLive < 4) {
+                        uint8_t* buf = nullptr;
+                        EXPECT(readFrame(&buf));
+                        liveBufs[nLive] = buf;
+                        liveTicks[nLive] = tick;
+                        nLive++;
+                    }
+                }
+            }
+            for (int i=0;i<nTimes;i++)
+                for (int j=i+1;j<nTimes;j++)
+                    if (times[j]<times[i]) { double tmp=times[i]; times[i]=times[j]; times[j]=tmp; }
+            double meanMs = 0;
+            for (int i=0;i<nTimes;i++) meanMs += times[i];
+            meanMs = nTimes ? meanMs / nTimes : 0;
+            int p95Idx = nTimes ? (int)(nTimes * 0.95) : 0;
+            if (p95Idx >= nTimes) p95Idx = nTimes - 1;
+            double p95Ms = nTimes ? times[p95Idx] : 0;
+            char stStr[32];
+            snprintf(stStr, sizeof stStr, "%d/%d/%d/%d", strideCounts[1], strideCounts[2], strideCounts[3], strideCounts[4]);
+
+            for (int li=0; li<nLive; li++) {
+                int tick = liveTicks[li];
+                uint8_t* liveBuf = liveBufs[li];
+                // Settled 32-step div-2 at same pose
+                H.frameId += 10;
+                Params ps = makePose(tick, 32, 2);
+                for (int k=0; k<16; k++) renderFrame(ps, axes, nullptr);
+                uint8_t* set32 = nullptr;
+                EXPECT(readFrame(&set32));
+                double lagMae=0, lagP99=0;
+                compareBuf(liveBuf, set32, lagMae, lagP99);
+
+                double refMae=0, refP99=0, lrefMae=0, lrefP99=0;
+                uint8_t* ref160 = nullptr;
+                if (!skipRef) {
+                    H.frameId += 10;
+                    Params pr = makePose(tick, 160, 2);
+                    for (int k=0; k<16; k++) renderFrame(pr, axes, nullptr);
+                    EXPECT(readFrame(&ref160));
+                    compareBuf(set32, ref160, refMae, refP99);
+                    compareBuf(liveBuf, ref160, lrefMae, lrefP99);
+                }
+
+                char fn[128];
+                snprintf(fn, sizeof fn, "replay_%s_t%02d_live.rgba", sc.name, tick); saveBuf(fn, liveBuf);
+                snprintf(fn, sizeof fn, "replay_%s_t%02d_set32.rgba", sc.name, tick); saveBuf(fn, set32);
+                if (!skipRef) {
+                    snprintf(fn, sizeof fn, "replay_%s_t%02d_ref160.rgba", sc.name, tick); saveBuf(fn, ref160);
+                    free(ref160);
+                }
+                free(set32);
+                free(liveBuf);
+                printf("%-19s %6.2f  %6.2f  %-8s t%02d   %5.2f  %5.0f    %5.2f  %5.0f       %5.2f       %5.0f\n",
+                       sc.name, meanMs, p95Ms, stStr, tick, lagMae, lagP99, refMae, refP99, lrefMae, lrefP99);
+                fflush(stdout);
+            }
+        }
+        free(src); free(snap); free(shader); free(noise);
+        return 0;
+    }
 
     // 1. Full global equirectangular cloud atlas (2880x1440 via DirectOrbit style.w=7)
     // Warm up 33 frames so all 64 strips (2/frame) of the native 16384x8192 dual Lambert atlas bake & mipmap!

@@ -110,7 +110,7 @@ def build(args):
         shutil.copy2(src,dst)
     # Snapshot the shipped profiles before any local preview overrides.
     files = list(files.values())
-    for active, reference in [('home.cfg', 'home_default.cfg'), ('rss.cfg', 'rss_default.config')]:
+    for active, reference in [('home.cfg', 'home_default.cfg'), ('rss.cfg', 'rss_default.cfg')]:
         shutil.copy2(DATA/active, DATA/reference)
         files.append(DATA/reference)
     # Keep links usable when the README is installed outside the repository.

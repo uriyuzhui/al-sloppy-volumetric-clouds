@@ -137,7 +137,11 @@ Texture2D<float4> state1 : register(t15);
 Texture2D<float4> replaySem : register(t18);  // R=closed, G=open, B=streets, A=convMid
 Texture2D<float4> replayVert : register(t19); // R=lowBase/3km, G=lowTop/4.5km, B=conn, A=cirrus
 
-bool isReplay() { return longitudeZero.w > .5; }
+#ifdef ASVC_REPLAY
+bool isReplay() { return true; }
+#else
+bool isReplay() { return false; }
+#endif
 
 float3 geographic(float3 n) {
     return float3(dot(n,longitudeZero.xyz),dot(n,northPole.xyz),dot(n,longitudeEast.xyz));
@@ -154,15 +158,20 @@ float2 geoUV(float3 n) {
 void earthSample(float3 n,float blend,out float4 layers,out float4 state) {
     float2 uv = geoUV(n);
     float4 a = layers0.SampleLevel(wrapLinear,uv,0);
-    float4 b = layers1.SampleLevel(wrapLinear,uv,0);
     float4 c = state0.SampleLevel(wrapLinear,uv,0);
-    float4 d = state1.SampleLevel(wrapLinear,uv,0);
     a.a *= a.a;
-    b.a *= b.a;
     c.xy *= c.xy;
+#ifdef ASVC_REPLAY
+    layers = a;
+    state = c;
+#else
+    float4 b = layers1.SampleLevel(wrapLinear,uv,0);
+    float4 d = state1.SampleLevel(wrapLinear,uv,0);
+    b.a *= b.a;
     d.xy *= d.xy;
     layers = lerp(a,b,blend);
     state = lerp(c,d,blend);
+#endif
 }
 
 // Exact orthonormal 3x3 rotations for incommensurate aperiodic 3D spherical sampling.
@@ -838,32 +847,20 @@ float3 earthOffset(float3 n) {
 }
 
 float4 earthWeather(float3 n) {
-    // 100% branchless so unrolled 15-probe LightSlice/March shadow loops compile instantaneously.
     float3 gn = geographic(n);
-    float2 uv = geoUV(gn);
     float4 layers,state;
     earthSample(gn,orbit.y,layers,state);
-    float rep = saturate(longitudeZero.w);
+#ifdef ASVC_REPLAY
+    float2 uv = geoUV(gn);
     float4 sem = replaySem.SampleLevel(wrapLinear,uv,0);
     float4 vert = replayVert.SampleLevel(wrapLinear,uv,0);
-    float3 q = lerp(n*(eye.w/83000), gn*(6371.0/82.0), rep);
+    float3 q = gn*(6371.0/82.0);
     float4 field0 = noise3(q);
     float bank = field0.a-.5;
     float pockets = noise3(q.zxy*2.31+.14*(field0.abr-.5)).b-.5;
-
-    // Legacy procedural Earth path (exact original formula when rep == 0)
-    float lift = smoothstep(.015,.24,state.y)*smoothstep(.008,.16,layers.a+state.x);
-    float stable0 = smoothstep(.30,.91,layers.r+.27*layers.g)*(1-.87*lift);
-    float low0 = layers.r;
-    float supply0 = low0+low0*(1-low0)*(1.75*bank+.68*pockets);
-    float cover0 = smoothstep(.012,.16,low0)*saturate(.13+.62*supply0+.18*stable0);
-    float base0 = .07-.14*stable0+.056*bank-.06*lift+.064*stable0*pockets;
-    float upper0 = .44+.38*layers.g+.05*bank;
-    float4 legacyOut = float4(cover0,stable0,base0,upper0);
-
-    // Typed ERA5 replay flight path (active when rep == 1; zero branches)
+    // Typed ERA5 replay flight path (compiled cleanly without legacy ALU)
     float w0 = sem.r, w1 = sem.g, w3 = sem.b, w2 = saturate(1-w0-w1-w3);
-    float mod = w0*(.65*bank+.35*pockets) + w1*(1.65*pockets+.75*bank) + (w2+w3)*(1.15*bank+.85*pockets);
+    float mod = w0*(.65*bank+.35*pockets) + w1*(1.35*pockets+.75*bank) + (w2+w3)*(1.15*bank+.85*pockets);
     float hasStorm = step(.5, northPole.w);
     float rho0 = length(gn-stormCore[0].xyz)*6371.0/max(10.0, stormAxis[0].w);
     float sEye = hasStorm*saturate((1.24-rho0)*1.7)*smoothstep(22.0,34.0,stormCore[0].w);
@@ -875,12 +872,25 @@ float4 earthWeather(float3 n) {
     // CAPE and storm eyewalls so fair-weather trade cumulus never spawns stray anvils.
     float deepConv = saturate(sem.a*.85 + vert.b*.95 + smoothstep(.18,.55,state.y)*.55 + sWall);
     float stableR = saturate(max(w0*(1-state.y*1.6) + .42*(1-sem.a), (1-smoothstep(.28,.65,deepConv))*.82));
-    float coverR = smoothstep(.015,.14,lowR)*saturate(.12+.64*supplyR+.18*stableR);
+    float coverR = smoothstep(.038,.17,lowR)*saturate(.12+.64*supplyR+.18*stableR);
     float baseR = lerp(-.14,.16,saturate(vert.r*1.15)) - .06*saturate(vert.b+sWall) + .04*bank;
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
-    float4 replayOut = float4(coverR,stableR,baseR,upperR);
-
-    return lerp(legacyOut, replayOut, rep);
+    return float4(coverR,stableR,baseR,upperR);
+#else
+    float3 q = n*(eye.w/83000);
+    float4 field0 = noise3(q);
+    float bank = field0.a-.5;
+    float pockets = noise3(q.zxy*2.31+.14*(field0.abr-.5)).b-.5;
+    // Legacy procedural Earth path (exact original formula)
+    float lift = smoothstep(.015,.24,state.y)*smoothstep(.008,.16,layers.a+state.x);
+    float stable0 = smoothstep(.30,.91,layers.r+.27*layers.g)*(1-.87*lift);
+    float low0 = layers.r;
+    float supply0 = low0+low0*(1-low0)*(1.75*bank+.68*pockets);
+    float cover0 = smoothstep(.012,.16,low0)*saturate(.13+.62*supply0+.18*stable0);
+    float base0 = .07-.14*stable0+.056*bank-.06*lift+.064*stable0*pockets;
+    float upper0 = .44+.38*layers.g+.05*bank;
+    return float4(cover0,stable0,base0,upper0);
+#endif
 }
 #endif
 
@@ -1180,9 +1190,9 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     float calm = interior*(1-.48*smoothstep(.48,.79,folds.b));
     mass += lerp(relief,(folds.r-.5)*.21,calm)*(1-.46*organized);
     // Skip high-frequency erosion when mass is already outside the range
-    // where fine detail can move bank/support off 0 or 1. Fade bead before
-    // edge so subpixel 35 m tufts cannot sparkle near the distant horizon.
-    [branch] if (fine>0 && mass>-.03 && mass<.29) {
+    // where fine detail can move bank/support off 0 or 1. Prevent positive
+    // erosion from lifting sub-threshold air into detached micro-crumbs.
+    [branch] if (fine>0 && mass>.012 && mass<.29) {
         float3 detailUV = flowUV*9.63 + (folds.abr-.5)*.127;
         float4 edge = noise3(mul(float3x3(.8,-.6,0,.48,.64,-.6,.36,.48,.8),detailUV));
         float erosion = (edge.g-.485)*lerp(.13,.16,crisp) + (edge.r-.5)*.05;
@@ -1192,7 +1202,7 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
         float3 beadUV = detailUV.zxy*3.53 + (edge.bra-.5)*.115;
         float4 bead = noise3(beadUV);
         erosion += saturate(fine*2-1)*(bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
-        mass += fine*(min(0,erosion)+max(0,erosion)*smoothstep(-.03,.06,mass))*
+        mass += fine*(min(0,erosion)+max(0,erosion)*smoothstep(.012,.055,mass))*
                 (1-.37*organized)*(1-.41*calm);
     }
     // Narrow the density ramp on rising crowns and drier broken banks while
@@ -2514,6 +2524,24 @@ Result Volume(Raster r) {
             tb = min(end, max(next, t + 600*style.x));
             wb = weather(p+d*tb);
         }
+        // Conservative weather + altitude envelope skip: avoid running inner sub-samples
+        // across provably clear sky/ocean intervals.
+        float hA = flightHeight(p+d*t, t, slope, height);
+        float hB = flightHeight(p+d*next, next, slope, height);
+        float hMin = min(hA, hB), hMax = max(hA, hB);
+        if (t < alongRay && alongRay < next)
+            hMin = min(hMin, (rMid - eye.w - layer.x) / (layer.y - layer.x));
+        bool longWeather = (tb - ta) > 8000*style.x;
+        bool mayLow = (longWeather || max(wa.x, wb.x) >= .035) && hMax > min(wa.z, wb.z) + .005 && hMin < max(wa.z, wb.z) + 1.16;
+        bool mayMid = (longWeather || max(wa.w, wb.w) > .54) && hMax > .65;
+        bool mayStorm = options.w > layer.y && hMin < (options.w - layer.x) / (layer.y - layer.x) && (longWeather || min(wa.y, wb.y) < .96);
+        if (!mayLow && !mayMid && !mayStorm) {
+            prevT = next;
+            prevEmpty = true;
+            t = next;
+            idx++;
+            continue;
+        }
         // Integrate transmittance front to back. Keep lighting() outside the j-loop
         // (preserving FXC register occupancy), splitting a cloud-hitting outer step
         // while transmission is still high so the sunlit entry skin and core each get lit.
@@ -2527,6 +2555,7 @@ Result Volume(Raster r) {
             samples = max(samples,min(5,(int)ceil(stride/(style.x*12+.11*t))));
         float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
         samples = max(samples,min(4,(int)ceil(subWeight*stride/(195*style.x))));
+        if (!mayLow && !mayMid) samples = min(samples, 2);
         float ds = stride/samples;
         float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
         bool needFine = transmission>.15;
@@ -2879,10 +2908,10 @@ Result Accumulate(Raster r) {
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
     float motion = length((uv-r.uv)*size);
     float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
-    [branch] if (orbit.z>=2 && motion>.005 && old.w>=2 && (old.z<.8*old.x || distant)) {
+    [branch] if (orbit.z>=2 && motion>.005 && old.w>=1.25 && (old.z<.8*old.x || distant)) {
         float4 cubic = sampleHistory(uv,size);
         // Limit ringing and keep empty pixels transparent.
-        prior += clamp(cubic-prior,-.035,.035);
+        prior += clamp(cubic-prior,-.025,.025);
         prior = prior.a>0 ? prior/max(1,prior.a) : 0;
     }
 
