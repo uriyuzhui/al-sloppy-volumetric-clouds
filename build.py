@@ -41,12 +41,24 @@ def compile_code(ksp):
 
 
 def validate():
+    import time
     dll = ctypes.CDLL(str(NATIVE))
+    t0 = time.perf_counter()
     if not dll.Validate((SOURCE/'asvc.hlsl').read_bytes()):
         error = ctypes.create_string_buffer(4096)
         dll.Status(error, len(error))
         raise SystemExit(error.value.decode(errors='replace'))
-    print('D3D11 shaders validated')
+    dt_stock = time.perf_counter() - t0
+    earth_src = b'#define ASVC_EARTH 1\n' + (SOURCE/'asvc.hlsl').read_bytes() + b'\n' + (ROOT/'tools/weather/synoptic.hlsl').read_bytes()
+    t1 = time.perf_counter()
+    if not dll.Validate(earth_src):
+        error = ctypes.create_string_buffer(4096)
+        dll.Status(error, len(error))
+        raise SystemExit(f'ASVC_EARTH shader validation failed: {error.value.decode(errors="replace")}')
+    dt_earth = time.perf_counter() - t1
+    print(f'D3D11 shaders validated (stock={dt_stock:.2f}s, ASVC_EARTH={dt_earth:.2f}s)')
+    if dt_earth > 15.0:
+        print(f'WARNING: ASVC_EARTH shader compile took {dt_earth:.1f}s (> 15s threshold)!')
 
 
 def earth_preview(files):

@@ -7,6 +7,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 // The plugin is built without the C++ standard library.
 inline void* operator new(size_t,void* storage) noexcept { return storage; }
@@ -39,6 +40,19 @@ struct Guard {
     ~Guard() { ReleaseSRWLockExclusive(&mutex); }
 };
 static char message[4096] = "Waiting for camera";
+// [DIAG-TEMP] Startup timing diagnostics — remove before release
+static LARGE_INTEGER diagFreq = {};
+static char startupLog[2048] = "";
+static size_t startupLen = 0;
+static bool diagCompiling = false;
+static bool diagAtlasStarted = false, diagAtlasLogged = false;
+static LARGE_INTEGER diagAtlasStart = {};
+static double diagNowMs(LARGE_INTEGER a, LARGE_INTEGER b) {
+    if (!diagFreq.QuadPart) QueryPerformanceFrequency(&diagFreq);
+    return diagFreq.QuadPart ? 1000.0 * double(b.QuadPart - a.QuadPart) / double(diagFreq.QuadPart) : 0.0;
+}
+static void diagClear() { startupLog[0] = 0; startupLen = 0; }
+// [DIAG-TEMP] end
 // Development switch (Configure): bit0 lighting volume, bit1 density field,
 // bit2 fixed-resolution integration, bit3 shell unification, bit4 STBN,
 // bit5 keep the sparse sub-grid during FOV zoom (A/B for the zoom policy).
@@ -154,10 +168,109 @@ static bool lightDrifted(const float* cam, const LightBasis& b, float limit) {
     return fabsf(hx) > limit || fabsf(hy) > limit;
 }
 
+static uint64_t diagFnv1a(const void* data, size_t len, uint64_t h) {
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+static bool cacheDirPath(wchar_t* outDir, size_t cap) {
+    HMODULE hm = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)&cacheDirPath, &hm))
+        return false;
+    DWORD n = GetModuleFileNameW(hm, outDir, (DWORD)cap);
+    if (!n || n >= cap) return false;
+    wchar_t* slash = nullptr;
+    for (wchar_t* q = outDir; *q; ++q)
+        if (*q == L'\\' || *q == L'/') slash = q;
+    if (!slash) return false;
+    *slash = 0;
+    size_t len = wcslen(outDir);
+    if (len + 16 >= cap) return false;
+    wcscpy(outDir + len, L"\\shader_cache");
+    return true;
+}
+static void cacheFilePath(const char* src, const char* entry, const char* profile, UINT flags,
+                          wchar_t* outDir, size_t dirCap, wchar_t* outFile, size_t fileCap) {
+    outDir[0] = 0; outFile[0] = 0;
+    if (!cacheDirPath(outDir, dirCap)) return;
+    size_t srcLen = strlen(src);
+    uint64_t h0 = 14695981039346656037ULL;
+    uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+    const char ver[] = "asvc-dxbc-v1";
+    h0 = diagFnv1a(ver, sizeof(ver), h0); h1 = diagFnv1a(ver, sizeof(ver), h1);
+    h0 = diagFnv1a(&flags, sizeof(flags), h0); h1 = diagFnv1a(&flags, sizeof(flags), h1);
+    h0 = diagFnv1a(profile, strlen(profile) + 1, h0); h1 = diagFnv1a(profile, strlen(profile) + 1, h1);
+    h0 = diagFnv1a(entry, strlen(entry) + 1, h0); h1 = diagFnv1a(entry, strlen(entry) + 1, h1);
+    h0 = diagFnv1a(src, srcLen, h0); h1 = diagFnv1a(src, srcLen, h1);
+    // Mix second hash uniquely so h0 and h1 are independent
+    h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL; h1 ^= h1 >> 33;
+    wchar_t wEntry[64] = {};
+    for (int i = 0; i < 63 && entry[i]; i++) wEntry[i] = (wchar_t)entry[i];
+    _snwprintf(outFile, fileCap, L"%ls\\%016llx%016llx_%ls.dxbc", outDir,
+               (unsigned long long)h0, (unsigned long long)h1, wEntry);
+    outFile[fileCap - 1] = 0;
+}
+
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob) {
+    const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    LARGE_INTEGER t0 = {}, t1 = {};
+    if (diagCompiling) QueryPerformanceCounter(&t0); // [DIAG-TEMP]
+    wchar_t cDir[MAX_PATH], cFile[MAX_PATH];
+    cacheFilePath(src, entry, profile, flags, cDir, MAX_PATH, cFile, MAX_PATH);
+    if (cFile[0]) {
+        FILE* f = _wfopen(cFile, L"rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            rewind(f);
+            if (sz > 32 && sz < 16 * 1024 * 1024) {
+                Ref<ID3DBlob> cached;
+                if (SUCCEEDED(D3DCreateBlob((SIZE_T)sz, &cached.p)) &&
+                    fread(cached->GetBufferPointer(), 1, (size_t)sz, f) == (size_t)sz) {
+                    fclose(f);
+                    blob.take(cached);
+                    if (diagCompiling && startupLen + 1 < sizeof(startupLog)) { // [DIAG-TEMP]
+                        QueryPerformanceCounter(&t1);
+                        int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                                         "%s=%.0fms(cache) ", entry, diagNowMs(t0, t1));
+                        if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+                    }
+                    return true;
+                }
+            }
+            fclose(f);
+        }
+    }
     Ref<ID3DBlob> log;
     HRESULT hr=D3DCompile(src,strlen(src),"asvc.hlsl",nullptr,nullptr,entry,profile,
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob.p,&log.p);
+                          flags,0,&blob.p,&log.p);
+    if (SUCCEEDED(hr) && cFile[0] && blob.p && blob->GetBufferSize() > 32) {
+        CreateDirectoryW(cDir, nullptr);
+        wchar_t tmpFile[MAX_PATH];
+        _snwprintf(tmpFile, MAX_PATH, L"%ls.tmp", cFile);
+        tmpFile[MAX_PATH - 1] = 0;
+        FILE* wf = _wfopen(tmpFile, L"wb");
+        if (wf) {
+            size_t bsz = blob->GetBufferSize();
+            if (fwrite(blob->GetBufferPointer(), 1, bsz, wf) == bsz) {
+                fclose(wf);
+                MoveFileExW(tmpFile, cFile, MOVEFILE_REPLACE_EXISTING);
+            } else {
+                fclose(wf);
+                DeleteFileW(tmpFile);
+            }
+        }
+    }
+    if (diagCompiling && startupLen + 1 < sizeof(startupLog)) { // [DIAG-TEMP]
+        QueryPerformanceCounter(&t1);
+        int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                         "%s=%.0fms(fxc) ", entry, diagNowMs(t0, t1));
+        if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+    }
     if (FAILED(hr)) {
         snprintf(message,sizeof message,"%s",log.p ? (char*)log->GetBufferPointer() : "Compiler failed");
         return false;
@@ -209,30 +322,40 @@ struct Renderer {
     }
 
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
+        diagCompiling = true; // [DIAG-TEMP]
+        LARGE_INTEGER st0 = {}, st1 = {};
+        QueryPerformanceCounter(&st0);
         Ref<ID3D11PixelShader> generator, gAtlas;
         if (provider && !provider->replayMode) {
             Ref<ID3DBlob> code;
-            if (!compile(src,"WeatherProbe","ps_5_0",code)) return false;
+            if (!compile(src,"WeatherProbe","ps_5_0",code)) { diagCompiling = false; return false; }
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
         if (provider && provider->replayMode) {
             Ref<ID3DBlob> code;
-            if (!compile(src,"GlobalAtlas","ps_5_0",code)) return false;
+            if (!compile(src,"GlobalAtlas","ps_5_0",code)) { diagCompiling = false; return false; }
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gAtlas.p));
         }
         Ref<ID3DBlob> v, m, a, r, t, b, o, d, f, l;
         if (!compile(src,"Triangle","vs_5_0",v)
             || !compile(src,"BakeWeather","ps_5_0",b)
             || !compile(src,"Orbit","ps_5_0",o)
-            || !compile(src,"DirectOrbit","ps_5_0",d)) return false;
+            || !compile(src,"DirectOrbit","ps_5_0",d)) { diagCompiling = false; return false; }
 #ifndef ASVC_FAST_ORBIT
         if (!compile(src,"March","ps_5_0",m)
             || !compile(src,"Transmission","ps_5_0",t)
             || !compile(src,"Accumulate","ps_5_0",a)
             || !compile(src,"Flare","ps_5_0",f)
             || !compile(src,"LightSlice","ps_5_0",l)
-            || !compile(src,"Resolve","ps_5_0",r)) return false;
+            || !compile(src,"Resolve","ps_5_0",r)) { diagCompiling = false; return false; }
 #endif
+        diagCompiling = false; // [DIAG-TEMP]
+        if (startupLen + 1 < sizeof(startupLog)) {
+            QueryPerformanceCounter(&st1);
+            int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                             "shadersTotal=%.0fms ", diagNowMs(st0, st1));
+            if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+        }
         Ref<ID3D11VertexShader> vs;
         Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds, fs, ls;
         CHECK(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs.p));
@@ -387,6 +510,9 @@ struct Renderer {
             epoch[0] = replayTag;
             readyStrips[0] = 0;
             epoch[1] = INT64_MIN; // preview not yet baked
+            diagAtlasStarted = true; // [DIAG-TEMP]
+            diagAtlasLogged = false;
+            QueryPerformanceCounter(&diagAtlasStart);
         }
         if (readyStrips[0] < replayStrips) {
             for (int k=0; k<2 && readyStrips[0]<replayStrips; k++) {
@@ -399,6 +525,16 @@ struct Renderer {
                     } else return false;
                 }
                 ++readyStrips[0];
+            }
+            if (diagAtlasStarted && !diagAtlasLogged && readyStrips[0] >= replayStrips) { // [DIAG-TEMP]
+                LARGE_INTEGER tEnd = {};
+                QueryPerformanceCounter(&tEnd);
+                diagAtlasLogged = true;
+                if (startupLen + 1 < sizeof(startupLog)) {
+                    int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                                     "atlasReady(%dx%d)=%.0fms ", 2*replaySize, replaySize, diagNowMs(diagAtlasStart, tEnd));
+                    if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+                }
             }
         }
         ID3D11ShaderResourceView* maps[2];
@@ -986,23 +1122,49 @@ static bool setup(ID3D11Resource* anchor,const void* bytes,const char* src,Earth
 }
 API void* Setup(ID3D11Resource* anchor, const void* bytes, const char* src) {
     Guard lock;
-    return setup(anchor,bytes,src,nullptr) ? (void*)drawEvent : nullptr;
+    diagClear(); // [DIAG-TEMP]
+    LARGE_INTEGER t0 = {}, t1 = {};
+    QueryPerformanceCounter(&t0);
+    bool ok = setup(anchor,bytes,src,nullptr);
+    QueryPerformanceCounter(&t1);
+    if (startupLen + 1 < sizeof(startupLog)) {
+        int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                         "Setup=%.0fms ", diagNowMs(t0, t1));
+        if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+    }
+    return ok ? (void*)drawEvent : nullptr;
 }
 API void* SetupEarth(ID3D11Resource* anchor,const void* bytes,const char* src,const uint8_t* data,int size) {
     Guard lock;
+    diagClear(); // [DIAG-TEMP]
+    LARGE_INTEGER t0 = {}, t1 = {}, t2 = {};
+    QueryPerformanceCounter(&t0);
     if (!src || !data || (size!=asvc_weather::atlasBytes && !EarthProvider::isReplay(data,size))) return nullptr;
     void* memory=malloc(sizeof(EarthProvider));
     if (!memory) return nullptr;
     auto* candidate=new (memory) EarthProvider;
     Ref<ID3D11Device> device;
     anchor->GetDevice(&device.p);
-    if (!candidate->init(device.p,data,size) || !setup(anchor,bytes,src,candidate)) {
+    bool initOk = candidate->init(device.p,data,size);
+    QueryPerformanceCounter(&t1);
+    if (startupLen + 1 < sizeof(startupLog)) {
+        int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                         "earthInit=%.0fms ", diagNowMs(t0, t1));
+        if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+    }
+    if (!initOk || !setup(anchor,bytes,src,candidate)) {
         candidate->~EarthProvider();
         free(memory);
         return nullptr;
     }
     renderer.clearEarth();
     renderer.earth=candidate;
+    QueryPerformanceCounter(&t2);
+    if (startupLen + 1 < sizeof(startupLog)) {
+        int n = snprintf(startupLog + startupLen, sizeof(startupLog) - startupLen,
+                         "SetupEarth=%.0fms ", diagNowMs(t0, t2));
+        if (n > 0) startupLen += size_t(n) < sizeof(startupLog) - startupLen ? size_t(n) : sizeof(startupLog) - startupLen - 1;
+    }
     return (void*)drawEvent;
 }
 API int Reload(const char* src) {
@@ -1050,17 +1212,24 @@ API void Status(char* dst, int capacity) {
     Guard lock;
     snprintf(dst,capacity,"%s",message);
 }
+// [DIAG-TEMP] Startup timing diagnostics — remove before release
+API void StartupTimings(char* dst, int capacity) {
+    Guard lock;
+    snprintf(dst,capacity,"%s",startupLog);
+}
 API int Validate(const char* src) {
-    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i,j;
-    return compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
-           compile(src,"Accumulate","ps_5_0",d) &&
-           compile(src,"Transmission","ps_5_0",e) &&
-           compile(src,"BakeWeather","ps_5_0",f) &&
-           compile(src,"Orbit","ps_5_0",g) &&
-           compile(src,"DirectOrbit","ps_5_0",h) &&
-           compile(src,"Flare","ps_5_0",i) &&
-           compile(src,"LightSlice","ps_5_0",j) &&
-           compile(src,"Resolve","ps_5_0",c);
+    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i,j,k;
+    bool ok = compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
+              compile(src,"Accumulate","ps_5_0",d) &&
+              compile(src,"Transmission","ps_5_0",e) &&
+              compile(src,"BakeWeather","ps_5_0",f) &&
+              compile(src,"Orbit","ps_5_0",g) &&
+              compile(src,"DirectOrbit","ps_5_0",h) &&
+              compile(src,"Flare","ps_5_0",i) &&
+              compile(src,"LightSlice","ps_5_0",j) &&
+              compile(src,"Resolve","ps_5_0",c);
+    if (ok && strstr(src, "#define ASVC_EARTH")) ok = compile(src,"GlobalAtlas","ps_5_0",k);
+    return ok;
 }
 
 // Development switch for A/B captures: bit0 lighting volume, bit1 density

@@ -40,6 +40,7 @@ namespace asvc
         internal static SetupEarthProc SetupEarth;
         internal static SubmitEarthProc SubmitEarth;
         internal static StatusProc Status;
+        internal static StatusProc StartupTimings; // [DIAG-TEMP]
 
         static T Bind<T>(IntPtr dll, string name) where T : class
         {
@@ -59,12 +60,24 @@ namespace asvc
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
             Status = Bind<StatusProc>(dll,"Status");
+            // [DIAG-TEMP] optional binding — remove before release
+            IntPtr diagPtr = GetProcAddress(dll, "StartupTimings");
+            StartupTimings = diagPtr != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(diagPtr, typeof(StatusProc)) as StatusProc : null;
         }
 
         internal static string Report()
         {
             var text = new StringBuilder(4096);
             Status(text, text.Capacity);
+            return text.ToString();
+        }
+
+        // [DIAG-TEMP] Startup timing diagnostics — remove before release
+        internal static string DiagTimings()
+        {
+            if (StartupTimings == null) return "";
+            var text = new StringBuilder(2048);
+            StartupTimings(text, text.Capacity);
             return text.ToString();
         }
     }
@@ -238,6 +251,8 @@ namespace asvc
             DontDestroyOnLoad(gameObject);
             try
             {
+                var swTotal = System.Diagnostics.Stopwatch.StartNew(); // [DIAG-TEMP]
+                var sw = System.Diagnostics.Stopwatch.StartNew(); // [DIAG-TEMP]
                 if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11 ||
                     IntPtr.Size != 8 || !SystemInfo.usesReversedZBuffer ||
                     Application.platform != RuntimePlatform.WindowsPlayer)
@@ -255,15 +270,23 @@ namespace asvc
                 rss = selected == "Earth";
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
                 LoadPanel();
+                long tPanel = sw.ElapsedMilliseconds; sw.Reset(); sw.Start(); // [DIAG-TEMP]
                 Native.Load(Path.Combine(directory,"asvc64.d3d11"));
+                long tLoad = sw.ElapsedMilliseconds; sw.Reset(); sw.Start(); // [DIAG-TEMP]
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
+                long tBillow = sw.ElapsedMilliseconds; sw.Reset(); sw.Start(); // [DIAG-TEMP]
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
                 IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
                 if (selected == "Earth" && profile.earthWeather) SetupEarth(anchor,bytes);
                 if (!earthReady) render = Native.Setup(anchor,bytes,File.ReadAllText(shaderPath));
+                long tSetup = sw.ElapsedMilliseconds; // [DIAG-TEMP]
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
+                // [DIAG-TEMP] Startup timing summary — remove before release
+                Debug.Log(Prefix + "[DIAG-TEMP] Start ms: LoadPanel=" + tPanel + " Native.Load=" + tLoad
+                    + " billow=" + tBillow + " setup=" + tSetup + " total=" + swTotal.ElapsedMilliseconds
+                    + " | native: " + Native.DiagTimings());
                 Debug.Log(Prefix + "Ready. Alt+C toggles clouds. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
@@ -278,19 +301,23 @@ namespace asvc
         {
             try
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew(); // [DIAG-TEMP]
                 generatorPath = Path.Combine(directory,"synoptic.hlsl");
                 generatorTime = File.GetLastWriteTimeUtc(generatorPath);
                 string path = Path.Combine(directory,"earth.bin");
                 byte[] atlas = File.ReadAllBytes(path);
+                long tRead = sw.ElapsedMilliseconds; sw.Reset(); sw.Start(); // [DIAG-TEMP]
                 bool isReplay = atlas.Length > 288 && atlas[0] == (byte)'A' && atlas[1] == (byte)'S' &&
                                 atlas[2] == (byte)'V' && atlas[3] == (byte)'R';
                 if (!isReplay && atlas.Length != 240*120*4*24)
                     throw new InvalidDataException("Invalid Earth atlas size");
                 render = Native.SetupEarth(anchor,noise,EarthSource(),atlas,atlas.Length);
+                long tNative = sw.ElapsedMilliseconds; // [DIAG-TEMP]
                 if (render == IntPtr.Zero)
                     throw new InvalidOperationException(Native.Report());
                 earthReady = true;
                 earthReplay = isReplay;
+                Debug.Log(Prefix + "[DIAG-TEMP] SetupEarth ms: readEarth=" + tRead + " (" + atlas.Length + " B) Native.SetupEarth=" + tNative);
                 Debug.Log(Prefix + (isReplay ? "Earth ERA5 replay weather available" : "Earth weather available"));
             }
             catch (Exception ex)
