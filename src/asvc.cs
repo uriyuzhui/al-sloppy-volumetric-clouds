@@ -79,6 +79,7 @@ namespace asvc
         public readonly int stage;
         public readonly float haze, mapDivisor, stormTop, shafts, shine;
         public readonly bool earthWeather;
+        public readonly float replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed;
         public readonly bool reducePausedRendering;
         public readonly bool menuClouds, restoreExhaust;
         public readonly ulong seed;
@@ -113,6 +114,13 @@ namespace asvc
             menuClouds = !data.HasValue("menuClouds") || Read(data,"menuClouds",0,1)==1;
             restoreExhaust = !data.HasValue("restoreExhaust") || Read(data,"restoreExhaust",0,1)==1;
             earthWeather = data.HasValue("earthWeather") && Read(data,"earthWeather",0,1) == 1;
+            replayLow = data.HasValue("replayLow") ? Read(data,"replayLow",100,49998) : 3000;
+            replayMid = data.HasValue("replayMid") ? Read(data,"replayMid",101,49999) : 11500;
+            replayHigh = data.HasValue("replayHigh") ? Read(data,"replayHigh",102,50000) : 22000;
+            if (!(replayLow < replayMid && replayMid < replayHigh))
+                throw new FormatException("Expected replayLow < replayMid < replayHigh");
+            weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;
+            replaySpeed = data.HasValue("replaySpeed") ? Read(data,"replaySpeed",0,100) : 1;
             reducePausedRendering = !data.HasValue("reducePausedRendering") ||
                 Read(data,"reducePausedRendering",0,1) == 1;
             seed = data.HasValue("weatherSeed") ?
@@ -211,6 +219,8 @@ namespace asvc
         bool active = true;
         bool paused, ownsInterval;
         bool lastScaled;
+        Camera stockCamera;
+        bool stockInverted;
         float nextPoll;
         MainMenuEnvLogic menu;
         MeshFilter globe;
@@ -263,7 +273,8 @@ namespace asvc
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
                 IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
-                if (selected == "Earth" && profile.earthWeather) SetupEarth(anchor,bytes);
+                if (profile.earthWeather && (rss || File.Exists(Path.Combine(directory,"earth.bin"))))
+                    SetupEarth(anchor,bytes);
                 if (!earthReady) render = Native.Setup(anchor,bytes,File.ReadAllText(shaderPath));
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
@@ -297,6 +308,8 @@ namespace asvc
                 bool isMagic = hdr[0] == (byte)'A' && hdr[1] == (byte)'S' &&
                                hdr[2] == (byte)'V' && hdr[3] == (byte)'R';
                 uint ver = BitConverter.ToUInt32(hdr, 4);
+                if (!rss && (!isMagic || (ver != 1 && ver != 2)))
+                    throw new InvalidDataException("Kerbin requires ASVR replay data");
                 if (isMagic && ver == 2)
                 {
                     if (Native.SetupEarthFile == null)
@@ -473,7 +486,8 @@ namespace asvc
                     File.Replace(temp,configPath,null);
                 }
                 LoadPanel();
-                notice=profile.earthWeather && !earthReady ? "Restart with Earth preview to enable weather." : "Profile reloaded.";
+                notice=profile.earthWeather && !earthReady ?
+                    "Procedural weather. Add earth.bin and restart for replay." : "Profile reloaded.";
                 Debug.Log(Prefix+notice);
             }
             catch (Exception e) { notice="Reload failed. "+e.Message; }
@@ -512,7 +526,7 @@ namespace asvc
         {
             GUILayout.Label("Alt+C   Toggle clouds");
             active=GUILayout.Toggle(active,"Clouds enabled");
-            bool replay = earthReady && earthReplay && profile.earthWeather && rss;
+            bool replay = earthReady && earthReplay && profile.earthWeather;
             if (replay)
                 semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
             if (replay && semanticMap) {
@@ -521,7 +535,7 @@ namespace asvc
             } else GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
             float reserved = replay ? (semanticMap ? 354 : 327) : 300;
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
-            for (int i=0;i<keys.Length-(rss?0:2);i++) {
+            for (int i=0;i<keys.Length;i++) {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
                 values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));
@@ -554,6 +568,27 @@ namespace asvc
             axes[i] = (float)(Math.Cos(lat)*Math.Cos(lon));
             axes[i+4] = (float)Math.Sin(lat);
             axes[i+8] = (float)(Math.Cos(lat)*Math.Sin(lon));
+        }
+
+        // Rotate geographic coordinates, never the camera or the light.
+        void SubmitWeather(double time,int bodyId)
+        {
+            if (earthReplay)
+            {
+                double angle=profile.weatherLongitude*(Math.PI/180);
+                double c=Math.Cos(angle), s=Math.Sin(angle);
+                for (int i=0;i<3;i++) {
+                    double x=axes[i], z=axes[i+8];
+                    axes[i]=(float)(x*c-z*s);
+                    axes[i+8]=(float)(x*s+z*c);
+                }
+                // The fourth column is padding in the 3x3 geographic transform.
+                axes[3]=profile.replayLow;
+                axes[7]=profile.replayMid;
+                axes[11]=profile.replayHigh;
+                time*=profile.replaySpeed;
+            }
+            Native.SubmitEarth(sequence,frame,time,profile.seed,bodyId,axes);
         }
 
         // The title scene has a rotating display mesh, no flight frame.
@@ -612,8 +647,11 @@ namespace asvc
                 Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius
                     +" stage "+CameraEvent.BeforeForwardAlpha);
             ++sequence;
-            if (earthReady && profile.earthWeather && rss)
-                Native.SubmitEarth(sequence,frame,earthReplay ? 0.0 : Time.time,profile.seed,globe.GetInstanceID(),menuAxes);
+            if (earthReady && profile.earthWeather)
+            {
+                Array.Copy(menuAxes,axes,12);
+                SubmitWeather(earthReplay ? 0.0 : Time.time,globe.GetInstanceID());
+            }
             else
                 Native.Submit(sequence,frame);
             // The submenu labels are transparent meshes on this camera.
@@ -913,18 +951,49 @@ namespace asvc
             float units = scaled ? (float)(ScaledSpace.ScaledToLocalSpace(Vector3.right)
                 - ScaledSpace.ScaledToLocalSpace(Vector3.zero)).magnitude : 1f;
             double time = Planetarium.GetUniversalTime();
-            bool staticReplay = earthReady && earthReplay && profile.earthWeather &&
-                body.Radius > 6300000 && body.Radius < 6450000 &&
-                (body.bodyName == "Earth" || body.bodyName == "Kerbin");
+            // Only the selected home world can use the provider. Keep the
+            // existing RSS body guard for the legacy synoptic preview.
+            bool useWeather = earthReady && profile.earthWeather &&
+                (rss ? body.Radius > 6300000 && body.Radius < 6450000 &&
+                    (body.bodyName == "Earth" || body.bodyName == "Kerbin")
+                 : earthReplay && body.bodyName == "Kerbin");
+            bool staticReplay = useWeather && earthReplay;
             double phase = staticReplay ? 0.0 : time * profile.wind / body.Radius;
             Quaternion basis = Quaternion.AngleAxis((float)(-phase * Mathf.Rad2Deg % 360), Vector3.up)
                              * Quaternion.Inverse(body.bodyTransform.rotation);
             float tan = Mathf.Tan(cam.fieldOfView * Mathf.Deg2Rad * .5f);
             Put(0, basis * (Vector3)offset, (float)body.Radius);
-            Put(4, (basis * t.right) * (tan * cam.aspect), cam.nearClipPlane * units);
+            float near = cam.nearClipPlane, far = cam.farClipPlane;
+            if (!rss && !scaled)
+            {
+                // Reconstruct the clip pair encoded in the actual reversed-Z
+                // projection. Rounding m22 at a high far/near ratio can move
+                // terrain kilometres in front of an orbital cloud deck.
+                Matrix4x4 gpu = GL.GetGPUProjectionMatrix(cam.projectionMatrix, false);
+                if (gpu.m22 >= 0 && gpu.m23 > 0 && gpu.m32 == -1 && gpu.m33 == 0)
+                {
+                    near = gpu.m23 / (1 + gpu.m22);
+                    far = gpu.m22 > 0 ? gpu.m23 / gpu.m22 : float.MaxValue;
+                }
+            }
+            Put(4, (basis * t.right) * (tan * cam.aspect), near * units);
+            // KSP keeps Camera 00's original image orientation when a mod
+            // disables MSAA in flight. Remember it per camera, including
+            // when flipY is temporarily overridden in the settings panel.
+            bool stockFlight = !rss && !scaled && scene == GameScenes.FLIGHT;
+            if (stockFlight && stockCamera != cam)
+            {
+                stockCamera = cam;
+                stockInverted = cam.allowMSAA && QualitySettings.antiAliasing > 1;
+            }
             float flip = profile.flip;
-            if (flip == 0) flip = cam.actualRenderingPath == RenderingPath.DeferredShading ? -1 : 1;
-            Put(8, (basis * t.up) * (tan * flip), cam.farClipPlane * units);
+            if (flip == 0)
+            {
+                bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
+                    (stockFlight && stockInverted && cam.actualRenderingPath == RenderingPath.Forward);
+                flip = inverted ? -1 : 1;
+            }
+            Put(8, (basis * t.up) * (tan * flip), far * units);
             Put(12, basis * t.forward, scaled ? 1 : 0);
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
@@ -941,8 +1010,7 @@ namespace asvc
             if (show) { cameraAltitude=offset.magnitude-body.Radius; cameraFov=cam.fieldOfView; }
             lastFrame = Time.frameCount;
             ++sequence;
-            if (earthReady && profile.earthWeather && body.Radius > 6300000 && body.Radius < 6450000 &&
-                (body.bodyName == "Earth" || body.bodyName == "Kerbin"))
+            if (useWeather)
             {
                 Quaternion world = Quaternion.Inverse(basis);
                 GeographicColumn(0,body,world * Vector3.right);
@@ -954,14 +1022,14 @@ namespace asvc
                     double x = n.x*axes[0]+n.y*axes[1]+n.z*axes[2];
                     double y = n.x*axes[4]+n.y*axes[5]+n.z*axes[6];
                     double z = n.x*axes[8]+n.y*axes[9]+n.z*axes[10];
-                    Debug.Log(Prefix + "Earth weather latitude " + Math.Atan2(y,Math.Sqrt(x*x+z*z))*180/Math.PI
+                    Debug.Log(Prefix + "Body latitude " + Math.Atan2(y,Math.Sqrt(x*x+z*z))*180/Math.PI
                         + " longitude " + Math.Atan2(z,x)*180/Math.PI
-                        + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
+                        + " weather offset " + profile.weatherLongitude + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
                 }
                 // Session-only diagnostic. SetWeather restores the configured
                 // view each frame, including after switching to another body.
-                if (semanticMap && rss && earthReplay) frame[27]=6;
-                Native.SubmitEarth(sequence,frame,time,profile.seed,body.GetInstanceID(),axes);
+                if (semanticMap && earthReplay) frame[27]=6;
+                SubmitWeather(time,body.GetInstanceID());
             }
             else Native.Submit(sequence,frame);
             Attach(cam,scene==GameScenes.FLIGHT && !scaled,Stages[profile.stage]);
@@ -972,7 +1040,7 @@ namespace asvc
             frame[20] = profile.bottom; frame[21] = profile.top;
             frame[22] = profile.cover; frame[23] = profile.extinction;
             frame[24] = profile.scale; frame[25] = profile.steps;
-            bool staticReplay = earthReady && earthReplay && !earthReplayV2 && profile.earthWeather && rss;
+            bool staticReplay = earthReady && earthReplay && !earthReplayV2 && profile.earthWeather;
             frame[26] = (profile.wind == 0 || staticReplay) ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
             frame[27] = profile.diagnostics;
             // A negative divisor requests paused image reuse.

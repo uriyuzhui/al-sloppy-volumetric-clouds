@@ -10,7 +10,7 @@ An open-source project that adds volumetric clouds and other visual-only feature
 - Procedural cloud generation calibrated on [ERA5 climate dataset](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview).
 - A separate orbital rendering mode for distant views and the main menu.
 - Independent flight and map resolution settings. Flight defaults to half width and height (divisor `2`, 32 steps). Map view stays at full resolution.
-- With RSS Earth replay active, open **SLOP** and enable **Show regional cloud cover**. The temporary map estimates visible sky cover. Dark = clear, blue = few, green = scattered, orange = broken and white = overcast. Switch it off to resume normal rendering. These are model categories, not observed airport reports.
+- With ERA5 replay active on Kerbin or RSS Earth, open **SLOP** and enable **Show regional cloud cover**. The temporary map estimates visible sky cover. Dark = clear, blue = few, green = scattered, orange = broken and white = overcast. Switch it off to resume normal rendering. These are model categories, not observed airport reports.
 - In-game settings via the **SLOP** toolbar button. **Reload config** saves and applies edits. **Alt+C** toggles clouds. To restore defaults with KSP closed, copy `PluginData/home_default.cfg` over `home.cfg` or `PluginData/rss_default.cfg` over `rss.cfg` in the same folder.
 
 ## Installation
@@ -29,6 +29,12 @@ Merge `GameData` into your KSP folder. Check that `GameData/AlSloppyVolumetricCl
 - [ ] Sol (planned)
 
 The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS installs, the bundled ModuleManager patch selects the Earth profile.
+
+## Optional ERA5 replay
+
+Stock Kerbin and RSS Earth can share one ASVR v2 stream. Copy it to `GameData/AlSloppyVolumetricClouds/PluginData/earth.bin`, set `earthWeather = 1` in the active profile and restart KSP. The standard ZIP omits the stream. Kerbin automatically uses it when present and falls back to procedural clouds when absent. RSS uses `rss.cfg`, stock uses `home.cfg`.
+
+The replay projects Earth weather onto Kerbin. It does not simulate Kerbin’s coastlines. `weatherLongitude` adds degrees east to the sampled longitude (Kerbin +174, Earth 0). `replaySpeed` sets replay seconds per game second (1 by default, 0 freezes the weather clock). `replayLow`, `replayMid` and `replayHigh` specify increasing orbital deck heights in metres. Flight retains the local profile’s layer settings. These five settings can be edited in the profile and applied with **Reload config**.
 
 ## Further reading
 

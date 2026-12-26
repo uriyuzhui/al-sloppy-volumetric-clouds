@@ -289,3 +289,17 @@ measures the 99th percentile change in residual after reprojection to the previo
 camera, excluding newly visible pixels. Frame zero has no predecessor.
 These are diagnostic proxies. Inspect matched crops for edge displacement,
 blur and noise before interpreting a lower score as an improvement.
+
+## Shared Kerbin and RSS replay
+
+Run `python build.py --ksp "<KSP_DIR>" --replay .build/replay/earth_1962_1963.asvr` to stage a local `dist/replay/GameData` with both profiles enabled. Add `--install` only for the intended KSP copy. The standard ZIPs contain no weather data. The two profiles share the existing replay shader variant and cache.
+
+After building the replay harness, run `.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr kerbin --kerbin --shader-cache .build/shader_cache`. It checks a fixed-weather return to nadir, 40 held frames, deck-height sensitivity and a scaled globe capture. Review the raw 1280×720 RGBA captures in `.build/runs/kerbin/replay`. Also check the camera reversal in a real stock flight at 160 km, since offscreen depth lacks KSP terrain.
+
+The source grid, wind advection and synthetic texture frequencies use Earth coordinates. The actual planet radius determines shell intersections, relief, optical horizon and local motion in metres. SubmitEarth carries the three deck heights in the padding column of the geographic basis. Zero padding retains the RSS defaults. The Kerbin longitude fit used one-degree cell centres, cosine latitude weighting, stock PQS elevation above sea level and the RSS biome ocean mask. Scanning integer longitudes gave 59.4% agreement at +174° versus 51.7% at zero. This is a global fit, not a local coastline match.
+
+### Stock orbital depth and orientation
+
+Camera 00 submits the equivalent clip distances from Unity's reversed-Z GPU projection. For perspective projection, depth is `m23 / viewDistance - m22`. Using the nominal far plane can shift the apparent ground by kilometres because the matrix coefficients have already been rounded. Recover `near = m23 / (1 + m22)` and `far = m23 / m22` for the existing shader. A zero m22 denotes an infinite far plane.
+
+Check with a Kerbin orbiter at 160 km, 56.74° vertical FOV, looking 64.17° down and 33° east of north over KSC. Compare divisor 2 and 1 across the coast, then reverse the pan and hold for 40 frames. At a shallower 39.53° depression, verify that the cloud limb follows the terrain. Test both a single-sample start and an 8× MSAA start followed by disabling MSAA during flight. Automatic orientation follows the stock flight camera's initial MSAA state. A nonzero `flipY` overrides it. RSS, scaled map and menu cameras retain their existing selection.

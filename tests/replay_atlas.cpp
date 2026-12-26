@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
     const char* snapPath = argc>1 ? argv[1] : ".build/replay/snapshot_720x360.bin";
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
-    bool leoOnly = false;
+    bool leoOnly = false, kerbin = false;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
@@ -236,6 +236,7 @@ int main(int argc, char** argv) {
     const char* tag2Arg = nullptr;
     for (int ai = 3; ai < argc; ++ai) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
+        else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
@@ -332,6 +333,52 @@ int main(int argc, char** argv) {
             }
         }
         CreateDirectoryA(tmp, nullptr);
+    }
+
+    if (kerbin) {
+        // Fixed weather isolates orbital visibility from cloud motion. Cover
+        // flight at divisor two and the single-pass scaled map separately.
+        float axes[12], eyeDir[3];
+        geoBasis(-74.55762f+174.f,-.09724f,axes,eyeDir);
+        axes[3]=2700; axes[7]=5550; axes[11]=9150;
+        Params p={{760000,0,0,600000},{0,0,.96f,1},{0,.54f,0,1e9f},
+                  {-1,0,0,0},{.8f,.6f,0,.5f},{1550,5550,.45f,.0026f},
+                  {1,32,0,0},{2,0,.85f,8950},{.8f,.65f}};
+        snprintf(out,sizeof out,"%s/kerbin_warm.rgba",outDir);
+        EXPECT(H.renderToFile(64,64,p,axes,66,out,&ms));
+        const int w=1280,h=720;
+        auto capture=[&](const char* name,int warmup) {
+            snprintf(out,sizeof out,"%s/kerbin_%s.rgba",outDir,name);
+            return H.renderToFile(w,h,p,axes,warmup,out,&ms);
+        };
+        EXPECT(capture("nadir",1));
+        char* initial=loadFile(out);
+        p.forward[0]=-.8f; p.forward[1]=.6f;
+        p.up[0]=.324f; p.up[1]=.432f;
+        EXPECT(capture("tilt",1));
+        p.forward[0]=-1; p.forward[1]=0;
+        p.up[0]=0; p.up[1]=.54f;
+        EXPECT(capture("return",0));
+        char* back=loadFile(out);
+        EXPECT(capture("held",40));
+        char* held=loadFile(out);
+        EXPECT(!memcmp(initial,back,w*h*4) && !memcmp(initial,held,w*h*4));
+        free(back); free(held);
+        // Changing only altitude must move textured pixels. This also
+        // rejects a stable blank render or ignored row padding.
+        axes[3]=3000; axes[7]=11500; axes[11]=22000;
+        EXPECT(capture("tall",1));
+        char* tall=loadFile(out);
+        int changed=0;
+        for (int i=0;i<w*h;i++) if (memcmp(initial+4*i,tall+4*i,3)) ++changed;
+        printf("Kerbin shell response: %d pixels\n",changed);
+        EXPECT(changed>w*h/100);
+        free(initial); free(tall);
+        axes[3]=2700; axes[7]=5550; axes[11]=9150;
+        p.camera[0]=1500000; p.forward[3]=1; p.options[0]=1;
+        EXPECT(capture("map",1));
+        free(src); free(snap); free(shader); free(noise);
+        return 0;
     }
 
     // --temporal: verify ASVR v2 streaming, hourly advection across 6h keyframe, seek determinism, and SampleAtmosphere

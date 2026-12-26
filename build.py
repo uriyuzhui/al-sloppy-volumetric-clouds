@@ -1,12 +1,14 @@
 """Build, validate and optionally install Al Sloppy Volumetric Clouds on Windows."""
 import argparse
 import ctypes
+import filecmp
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -93,6 +95,34 @@ def earth_preview(files):
     profile.write_text(source.replace('earthWeather = 0', 'earthWeather = 1'), encoding='utf8')
     print('Local RSS Earth preview built in dist/earth-preview/GameData')
     return preview
+
+
+def replay_preview(files, stream):
+    """Stage one shared stream outside both redistribution ZIPs."""
+    with stream.open('rb') as src:
+        header = src.read(64)
+        if len(header) != 64 or header[:8] != b'ASVR\x02\x00\x00\x00':
+            raise SystemExit('Expected an ASVR v2 stream')
+        frames, interval, maps = struct.unpack_from('<3I', header, 16)
+        index, = struct.unpack_from('<Q', header, 48)
+        if not frames or not interval or not 4 <= maps <= 8 or index < 64 + 16*maps or index + 288*frames > stream.stat().st_size:
+            raise SystemExit('Invalid or truncated ASVR v2 index')
+    folder = ROOT/'dist'/'replay'
+    for item in files:
+        target = folder/item.relative_to(ROOT/'dist')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target)
+    data = folder/DATA.relative_to(ROOT/'dist')
+    for name in ('rss.cfg', 'rss_default.cfg'):
+        profile = data/name
+        profile.write_bytes(profile.read_bytes().replace(b'earthWeather = 0', b'earthWeather = 1'))
+    target = data/'earth.bin'
+    if stream.resolve() != target.resolve():
+        shutil.copy2(stream, target)
+    if not filecmp.cmp(stream, target, shallow=False):
+        raise SystemExit('Replay verification failed')
+    print(f'Local Kerbin and RSS replay in {folder} ({frames} frames)')
+    return folder
 
 
 def build(args):
@@ -190,6 +220,9 @@ def build(args):
             subprocess.run([*compiler(),'tests/earth.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
             subprocess.run([test],check=True)
             subprocess.run([sys.executable,'tests/check_earth.py'],check=True)
+    if args.replay:
+        folder = replay_preview(files, args.replay)
+        paths.append(DATA.relative_to(ROOT/'dist')/'earth.bin')
     if args.install:
         if not (args.ksp/'KSP_x64.exe').exists():
             raise SystemExit('Invalid KSP path')
@@ -209,7 +242,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--ksp',type=Path,default=Path(r'C:\Kerbal Space Program'))
     parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
-    parser.add_argument('--earth-preview',action='store_true',help='build and optionally install a local RSS climate preview')
+    weather = parser.add_mutually_exclusive_group()
+    weather.add_argument('--replay', type=Path, metavar='ASVR', help='stage shared ASVR v2 weather in dist/replay')
+    weather.add_argument('--earth-preview',action='store_true',help='build and optionally install a local RSS climate preview')
     parser.add_argument('--sync-gamedata',action='store_true',help='refresh the repository GameData from the standard release')
     parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
     parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')
