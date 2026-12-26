@@ -46,6 +46,7 @@ struct Harness {
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
     Ref<ID3D11Query> disjoint, tBegin, tEnd;
+    Ref<ID3D11Buffer> thermalParams;
     int frameId=0;
     bool sky=false;
 
@@ -177,6 +178,8 @@ struct Harness {
             ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++frameId;
             SubmitEarth(frameId,(float*)&p,simTime,73129,17,axes);
+            // The deferred context resets after each command list.
+            if (thermalParams.p) renderer.ctx->PSSetConstantBuffers(3,1,&thermalParams.p);
             drawEvent(frameId);
         }
 
@@ -216,6 +219,87 @@ struct Harness {
     }
 };
 
+// Mirrors Thermal in single_cumulus.hlsl. Seed zero reproduces the
+// original study. All views of a thermal share this buffer.
+struct Thermal {
+    struct Vec { float x,y,z,w; };
+    Vec phase={.24f,.87f,.61f,1}, basis={1,0,0,1};
+    Vec skirt={1.77f,1.05f,.37f,1}, tail={1.45f,.21f,.49f,.09f};
+    Vec centre[7]={
+        {-.46f,.04f,.92f,.83f},{.585f,-.30f,.94f,.08f},{-.70f,-.39f,1.06f,-.96f},
+        {.78f,-.18f,.50f,.89f},{-1.09f,-.21f,.37f,.96f},
+        {-.01f,-.54f,.47f,.45f},{-.34f,.64f,.51f,.48f}};
+    Vec radius[7]={
+        {.71f,.74f,.86f,-.56f},{.437f,.56f,.78f,-.997f},{.42f,.38f,.63f,.28f},
+        {.54f,.54f,.52f,.46f},{.47f,.52f,.39f,-.28f},
+        {.55f,.42f,.45f,-.89f},{.54f,.54f,.54f,.88f}};
+
+    explicit Thermal(uint32_t seed) {
+        if (!seed) return;
+        auto pick=[&](float lo,float hi) {
+            uint32_t x=(seed+=0x9e3779b9u);
+            x=(x^(x>>16))*0x7feb352du;
+            x=(x^(x>>15))*0x846ca68bu;
+            x^=x>>16;
+            return lo+(hi-lo)*float(x>>8)/16777216.f;
+        };
+        phase={pick(0,1),pick(0,1),pick(0,1),pick(.72f,1.04f)};
+        float yaw=pick(0,6.2831853f), c=cosf(yaw), s=sinf(yaw);
+        float width=pick(.78f,1.04f), depth=pick(.83f,1.10f);
+        basis={c/width,s/width,-s/depth,c/depth};
+        skirt={pick(1.52f,1.84f),pick(.94f,1.19f),pick(.29f,.41f),pick(.35f,1)};
+        tail={pick(1.13f,1.48f),pick(-.31f,.31f),pick(.25f,.52f),pick(.07f,.18f)};
+
+        // A main updraft and up to two competing heads. Dormant heads
+        // stay in the shoulders so all branches grow out of one base.
+        float lead=pick(-.57f,.57f);
+        float side=lead<0 ? 1.f : -1.f;
+        centre[0]={lead,pick(-.24f,.24f),pick(.76f,.96f),0};
+        radius[0]={pick(.54f,.82f),pick(.55f,.79f),centre[0].z-.04f,0};
+        for (int j=1;j<=2;j++) {
+            float h=pick(0,1)<(j==1?.64f:.38f) ? pick(.71f,.99f) : pick(.35f,.57f);
+            float x=j==1 ? side*pick(.49f,.84f) : lead+pick(-.33f,.33f);
+            centre[j]={x,j==1?pick(-.35f,.35f):pick(-.54f,-.30f),h,0};
+            radius[j]={pick(.35f,.56f),pick(.34f,.54f),h*pick(.70f,.96f),0};
+        }
+        for (int j=0;j<7;j++) {
+            if (j>=3) {
+                centre[j].x+=pick(-.23f,.23f);
+                centre[j].y+=pick(-.17f,.17f);
+                centre[j].z=pick(.26f,.55f);
+                radius[j].x=pick(.37f,.61f);
+                radius[j].y=pick(.34f,.56f);
+                radius[j].z=centre[j].z*pick(.82f,1.18f);
+            }
+            float angle=pick(0,6.2831853f);
+            centre[j].w=cosf(angle);
+            radius[j].w=sinf(angle);
+        }
+        // Some thermals spread along two diverging arms. Keep their
+        // inner ends embedded in the skirt, leaving a bay between tips.
+        float spread=pick(0,1);
+        if (spread>.28f) {
+            float bend=pick(0,1)<.5f ? -1.f : 1.f;
+            skirt.y*=.79f;
+            tail.y=.38f*bend;
+            centre[5].x=.46f;
+            centre[5].y=.53f*bend;
+            centre[3].x=1.03f;
+            centre[3].y=pick(.70f,.93f)*bend;
+            centre[4].x=-1.02f;
+            centre[4].y=pick(.53f,.90f)*bend*(spread>.73f ? -1.f : 1.f);
+            centre[6].x=-.55f;
+            centre[6].y=centre[4].y*.72f;
+            for (int j=3;j<=4;j++) {
+                radius[j].x=.53f;
+                radius[j].y=.46f;
+                centre[j].z*=.81f;
+                radius[j].z=centre[j].z*1.08f;
+            }
+        }
+    }
+};
+
 int main(int argc, char** argv) {
     const char* snapPath = argc>1 ? argv[1] : ".build/replay/snapshot_720x360.bin";
     const char* tag = argc>2 ? argv[2] : "720";
@@ -224,6 +308,7 @@ int main(int argc, char** argv) {
     bool stormView = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false;
+    uint32_t cuSeed=0;
     float edgeStrength = -1;
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
@@ -244,6 +329,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
+        else if (!strcmp(argv[ai], "--cu-seed")) {
+            char* end=nullptr;
+            EXPECT(ai+1<argc);
+            double n=strtod(argv[++ai],&end);
+            EXPECT(end!=argv[ai] && !*end && n>=0 && n<=4294967295. && n==floor(n));
+            cuSeed=(uint32_t)n;
+        }
         else if (!strcmp(argv[ai], "--edge-strength")) {
             char* end=nullptr;
             EXPECT(ai+1<argc);
@@ -294,6 +386,7 @@ int main(int argc, char** argv) {
 
     Harness H;
     EXPECT(edgeStrength<0 || singleCu);
+    EXPECT(!cuSeed || singleCu);
     H.sky=isolated;
     EXPECT(H.init());
 
@@ -413,18 +506,33 @@ int main(int argc, char** argv) {
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };
         if (singleCu) {
+            Thermal thermal(cuSeed);
+            static_assert(sizeof(Thermal)==18*16,"Thermal layout");
+            D3D11_BUFFER_DESC desc={sizeof(Thermal),D3D11_USAGE_IMMUTABLE,D3D11_BIND_CONSTANT_BUFFER};
+            D3D11_SUBRESOURCE_DATA init={&thermal};
+            EXPECT(SUCCEEDED(H.device->CreateBuffer(&desc,&init,&H.thermalParams.p)));
             // All poses orbit the same thermal. Keep the light fixed in body space.
             View views[]={{"front",300,22,0,24},{"quarter",550,20,40,24},
                           {"profile",1370,5,90,24},{"back",480,18,170,24},
-                          {"reverse",1370,5,-90,24},{"top",4300,-38,15,24}};
+                          {"reverse",1370,5,-90,24},{"top",4300,-38,15,24},
+                          {"down",7400,-90,0,24},{"up",50,90,0,24}};
             for (auto v:views) {
                 Params cam=pose(v.height,v.pitch,v.yaw);
                 float a=v.yaw*.017453293f;
                 cam.camera[1]=3550*(1-cosf(a));
                 cam.camera[2]=-3550*sinf(a);
+                float halfHeight=.435f;
+                if (fabsf(v.pitch)==90) {
+                    // Aim through the thermal axis. Compare the same 5 km
+                    // span at the base, with north up in both projections.
+                    cam.camera[1]=3550;
+                    cam.camera[0]=sqrtf((radius+v.height)*(radius+v.height)-3550.f*3550.f);
+                    halfHeight=2500.f/fabsf(v.height-900);
+                    cam.up[1]=y;
+                }
                 for (int j=0;j<3;j++) {
-                    cam.right[j]*=.435f/y;
-                    cam.up[j]*=.435f/y;
+                    cam.right[j]*=halfHeight/y;
+                    cam.up[j]*=halfHeight/y;
                 }
                 cam.sun[0]=.80f; cam.sun[1]=-.20f; cam.sun[2]=.5656854f;
                 snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);

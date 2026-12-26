@@ -1,5 +1,14 @@
 
 // Single cumulus study. Test-only coordinates in km from the shared base.
+// One immutable set per cloud, shared by camera, light and shadow rays.
+cbuffer Thermal : register(b3) {
+    float4 cuPhase;       // noise offset, vertical scale
+    float4 cuBasis;       // inverse horizontal rotation and scale
+    float4 cuSkirt;       // length, width, thickness, taper
+    float4 cuTail;        // position xy, length, thickness
+    float4 cuCentres[7];  // xyz and branch axis x
+    float4 cuRadii[7];    // xyz and branch axis y
+};
 // The parent defines an updraft, the two smaller lobes grow on its upper
 // surface. Rotating the shoulder axis changes the silhouette in depth.
 float cuLobe(float3 a, float3 radius) {
@@ -35,10 +44,10 @@ float singleCumulus(float3 p, float depthKm, float fine, float cone) {
     // Small thermals spread out before they build a second crown.
     float growth=smoothstep(.83,1.45,depthKm);
     float widthKm=.49+.51*growth;
-    a.xy/=widthKm;
-    a.z/=clamp(depthKm/1.63,.20,.96);
+    a.xy=float2(dot(a.xy,cuBasis.xy),dot(a.xy,cuBasis.zw))/widthKm;
+    a.z/=clamp(depthKm/1.63,.20,.96)*cuPhase.w;
     if (abs(a.x)>2.5 || abs(a.y)>2.2 || a.z<-.22 || a.z>2.35) return 0;
-    float3 q=a*.16+float3(.24,.87,.61);
+    float3 q=a*.16+cuPhase.xyz;
     float4 c=noise3(q);
     float4 m=noise3(q*2.61+.043*c.bra);
     float3 b=a+.155*(c.bra-.5)+.055*(m.rga-.5);
@@ -50,22 +59,23 @@ float singleCumulus(float3 p, float depthKm, float fine, float cone) {
     // Keep a shoulder beyond the crown even when viewed end-on.
     b.xy*=1+float2(.19,.29)*lerp(.55,1,growth)*smoothstep(.38,1.53,a.z);
 
-    // Taper the shared base toward the downwind side. The deeper
+    // Taper the shared base toward the thin flank. The deeper
     // roots under each crown leave a shallow saddle between them.
     float3 root=b-float3(0,0,.17);
     float flank=smoothstep(-.82,1.62,b.x);
-    float mass=cuLobe(root,float3(1.77,1.05-.36*flank,.37-.22*flank));
+    float mass=cuLobe(root,cuSkirt.xyz-float3(0,.36,.22)*cuSkirt.w*flank);
     mass=max(mass,cuLobe(b-float3(.57,-.23,.21),float3(.58,.63,.38)));
     mass=max(mass,cuLobe(b-float3(-.62,-.11,.22),float3(.53,.71,.39)));
-    mass=max(mass,cuLobe(b-float3(1.45,.21,.20),float3(.49,.34,.09)));
-    float3 centre=lerp(float3(-.09,.02,.85),float3(-.46,.04,.92),growth);
-    mass=max(mass,cuCrown(b-centre,float3(.71,.74,.86),float2(.83,-.56)));
-    mass=max(mass,cuCrown(b-float3(.585,-.30,.54+.40*growth),float3(.437,.56,.45+.33*growth),float2(.08,-.997)));
-    mass=max(mass,cuCrown(b-float3(-.70,-.39,.56+.50*growth),float3(.42,.38,.42+.21*growth),float2(-.96,.28)));
-    mass=max(mass,cuCrown(b-float3(.78,-.18,.50),float3(.54,.54,.52),float2(.89,.46)));
-    mass=max(mass,cuCrown(b-float3(-1.09,-.21,.37),float3(.47,.52,.39),float2(.96,-.28)));
-    mass=max(mass,cuCrown(b-float3(-.01,-.54,.47),float3(.55,.42,.45),float2(.45,-.89)));
-    mass=max(mass,cuCrown(b-float3(-.34,.64,.51),float3(.54,.54,.54),float2(.48,.88)));
+    mass=max(mass,cuLobe(b-float3(cuTail.xy,.20),float3(cuTail.z,.34,cuTail.w)));
+    [unroll] for (int i=0;i<7;i++) {
+        float3 centre=cuCentres[i].xyz, radius=cuRadii[i].xyz;
+        if (i==0) centre=lerp(float3(-.09,.02,.85),centre,growth);
+        if (i==1 || i==2) {
+            centre.z=lerp(i==1?.54:.56,centre.z,growth);
+            radius.z=lerp(i==1?.45:.42,radius.z,growth);
+        }
+        mass=max(mass,cuCrown(b-centre,radius,float2(cuCentres[i].w,cuRadii[i].w)));
+    }
     mass=max(mass,cuLobe(b-float3(.16,.91,.22),float3(.58,.43,.22)));
     if (mass<-.24) return 0;
 

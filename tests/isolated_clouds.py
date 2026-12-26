@@ -73,11 +73,14 @@ def write_scene(name, values):
     return path
 
 
-def render(exe, path, body, closure, edge_strength=None):
+def render(exe, path, body, closure, edge_strength=None, seed=None):
     name = path.stem
     folder = OUT / body / (name if closure is None else f"{name}-{closure:g}")
     folder.mkdir(exist_ok=True, parents=True)
     single = name.startswith("single-cu")
+    if seed is not None:
+        folder = folder / f"seed-{seed}"
+        folder.mkdir(exist_ok=True)
     if single and edge_strength is not None:
         folder = folder / f"edge-{edge_strength:g}"
         folder.mkdir(exist_ok=True)
@@ -88,6 +91,8 @@ def render(exe, path, body, closure, edge_strength=None):
            "--res", "%dx%d" % size]
     if single:
         cmd.extend(["--steps", "140", "--divisor", "1"])
+        if seed is not None:
+            cmd.extend(["--cu-seed", str(seed)])
         if edge_strength is not None:
             cmd.extend(["--edge-strength", str(edge_strength)])
     if body == "kerbin":
@@ -99,7 +104,7 @@ def render(exe, path, body, closure, edge_strength=None):
     from PIL import Image
     poses = ["base", "side", "bank", "summit", "overhead", "ice"]
     if single:
-        poses = ["front", "quarter", "profile", "back", "reverse", "top"]
+        poses = ["front", "quarter", "profile", "back", "reverse", "top", "down", "up"]
     if name == "towers":
         poses.extend(f"cell{i:02d}" for i in range(12))
     for pose in poses:
@@ -114,13 +119,17 @@ if __name__ == "__main__":
     parser.add_argument("--body", choices=["kerbin", "rss", "both"], default="both")
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("--cu-seed", type=int, action="append",
+                        help="single-cu shape seed, repeat for more shapes (0 reproduces original)")
     parser.add_argument("--edge-strength", type=float, action="append",
                         help="single-cu rim strength from 0 (soft) to 1 (sharp), repeat to compare")
     args = parser.parse_args()
-    if args.edge_strength:
+    if args.cu_seed or args.edge_strength:
         if not args.render or not args.case or not all(x.startswith("single-cu") for x in args.case):
-            parser.error("--edge-strength requires --render and single-cu cases")
-        if any(not 0 <= x <= 1 for x in args.edge_strength):
+            parser.error("--edge-strength and --cu-seed require --render and single-cu cases")
+        if any(not 0 <= x <= 4294967295 for x in args.cu_seed or []):
+            parser.error("--cu-seed must be an unsigned 32-bit integer")
+        if any(not 0 <= x <= 1 for x in args.edge_strength or []):
             parser.error("--edge-strength must be between 0 and 1")
     OUT = args.output.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -131,4 +140,5 @@ if __name__ == "__main__":
             for body in (["kerbin", "rss"] if args.body == "both" else [args.body]):
                 for strength in ([0, .6, 1] if name == "closed" else [None]):
                     for edge in args.edge_strength or [None]:
-                        render(args.exe, path, body, strength, edge)
+                        for seed in args.cu_seed or [None]:
+                            render(args.exe, path, body, strength, edge, seed)

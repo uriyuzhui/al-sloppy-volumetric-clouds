@@ -165,6 +165,16 @@ layer depths of 1550, 420 and 810 m and liquid paths of 32, 10 and
 18 g/m² respectively. The depth drives growth and the width of the
 crown relative to the base. These fixtures do not model occurrence.
 
+Add `--cu-seed 0 --cu-seed 9 --cu-seed 10` to render the original
+arrangement and two seeded variants in separate `seed-*` folders.
+Omitting the option keeps the original arrangement and output paths.
+Each nonzero unsigned 32-bit seed selects a horizontal orientation,
+footprint, skirt, height scale, competing updrafts, branch directions
+and noise offset. The harness uploads these parameters once per cloud.
+The same data drives all eight views and all lighting passes. Hold the
+weather file fixed to compare shapes, or reuse a seed across weather
+files to check growth. The seed affects the isolated fixture only.
+
 Compare `single-cu` (calm) with `single-cu-east` (14 m/s throughout),
 `single-cu-east-shear` (14 to 19 m/s east) and `single-cu-north-shear`
 (14 to 19 m/s north). The low wind stretches the footprint by up to
@@ -180,8 +190,12 @@ edges. Strength changes the density ramp, relative rim opacity and fine
 erosion. Each value compiles separately and writes an `edge-*` subfolder.
 The adjustable rim and diffuse skylight approximation are fixture-only.
 
-The six 1536 × 960 views include both profiles and use a fixed sun,
-140 steps and full resolution.
+The eight 1536 × 960 views include both profiles and use a fixed sun,
+140 steps and full resolution. The original `top` view looks down at
+38°. The `down` and `up` views look vertically from 7400 and 50 m,
+respectively. Both place north at the top of the image and show 5 km
+vertically at the 900 m base. They are perspective views, so features
+above the base look smaller from underneath.
 For the flight budget, run the harness on the resulting `single-cu.asvr`
 with `--kerbin --single-cu --res 1536x960 --steps 32 --divisor 2` and a
 separate `--out-dir`. Check for horizontal streaks near the base and
