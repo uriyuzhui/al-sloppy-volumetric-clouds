@@ -446,6 +446,16 @@ float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx) {
     return a;
 }
 
+// A regional layer is clear through the first code of the UNORM8
+// atlas. Fade in over four more codes so edges move continuously.
+float layerPresence(float opacity) {
+    return smoothstep(1.0/255, 5.0/255, opacity);
+}
+float regionMask(float3 gn, int level) {
+    float4 m = replayAtlasRaw(gn, 12000, level);
+    return level==0 ? m.r : level==1 ? m.g : m.b;
+}
+
 float4 replayAtlasRaw(float3 gn, float footprint) {
     return replayAtlasRaw(gn, footprint, 0);
 }
@@ -1369,10 +1379,12 @@ float4 earthWeather(float3 n) {
     float midR = saturate((layers.g+(1-layers.g)*sWall)*(1-sEye*.96));
     // Filter regional optical support in the same moving layer frames as
     // orbit. Retain live local humidity, stability and convective detail.
+    float midSupport = 1;
     [branch] if (orbit.w>0) {
-        float lowMask = replayAtlasRaw(gn, 12000, 0).r;
-        float midMask = replayAtlasRaw(gn, 12000, 1).g;
-        lowR = sqrt(lowMask)*(.65+.35*lowR);
+        float lowMask = regionMask(gn, 0);
+        float midMask = regionMask(gn, 1);
+        midSupport = layerPresence(midMask);
+        lowR = sqrt(lowMask)*(.65+.35*lowR)*layerPresence(lowMask);
         midR = sqrt(midMask)*(.65+.35*midR);
     }
     float supplyR = lowR + lowR*(1-lowR)*1.65*mod;
@@ -1383,7 +1395,7 @@ float4 earthWeather(float3 n) {
     float coverR = smoothstep(.038,.17,lowR)*saturate(.12+.64*supplyR+.18*stableR);
     float baseR = lerp(-.14,.16,saturate(vert.r*1.15)) - .06*saturate(vert.b+sWall) + .04*bank;
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
-    return float4(coverR,stableR,baseR,upperR);
+    return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);
     float3 q = n*(eye.w/83000);
@@ -1577,7 +1589,14 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 
 float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, float cone) {
     if (h>=shellHeight()) return 0;
+#ifdef ASVC_REPLAY
+    // An anvil from a neighbouring cell cannot seed a clear column.
+    if (w.x<=0 && w.w<=.54) return 0;
+#endif
     float tower = convection(p,h,fine,cell,cone);
+#ifdef ASVC_REPLAY
+    tower *= smoothstep(0,.035,w.x);
+#endif
     bool hasMid = w.w>.54 && h>.65;
     float hLow = h - w.z;
     bool hasLow = hLow>.005 && hLow<1.16 && w.x>=.035;
@@ -2099,7 +2118,14 @@ float3 display(float3 c) {
 
 float iceMask(float3 n, float3 curled) {
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0) return earthColumn(geographic(n),orbit.y).a;
+    [branch] if (temporal.w>0) {
+        float3 gn = geographic(n);
+        float ice = earthColumn(gn,orbit.y).a;
+#ifdef ASVC_REPLAY
+        if (orbit.w>0) ice *= layerPresence(regionMask(gn,2));
+#endif
+        return ice;
+    }
 #endif
     float3 q = curled*(eye.w/(380000*weatherScale()));
     float4 curl = noise3(q+.12);
@@ -2135,7 +2161,14 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     [branch] if (temporal.w>0 && isReplay()) {
         // Sample the exact replay atlas so distant horizon flight clouds match Orbit() seamlessly
         // without pulling replaySampleLEO's micro-detail loop into March().
-        float4 atl = replayAtlasRaw(geographic(n), max(footprint, 900.0), 0);
+        float3 gn = geographic(n);
+        float foot = max(footprint, 900.0);
+        float4 atl = replayAtlasRaw(gn, foot, 0);
+        atl.g = replayAtlasRaw(gn, foot, 1).g;
+        atl.b = replayAtlasRaw(gn, foot, 2).b;
+        atl.r *= layerPresence(regionMask(gn,0));
+        atl.g *= layerPresence(regionMask(gn,1));
+        atl.b *= layerPresence(regionMask(gn,2));
         float opacity = saturate(1.0 - (1.0 - atl.r) * (1.0 - atl.g) * (1.0 - atl.b * .72));
         float3 tint = lerp(float3(1,.36,.15),float3(1,.985,.975),smoothstep(-.06,.24,e));
         float3 c = tint*(.18+.86*pow(saturate(e),.72))*(.84+.18*atl.a);
@@ -2470,6 +2503,7 @@ Result Orbit(Raster r) {
                 float4 sS = replayPOM(geographic(nS), nS, d, footS, dispKm, chW, sh, gnS);
                 float limbFade = smoothstep(.02, .12, abs(dot(nS, d)));
                 float rawA = sh == 0 ? sS.r : (sh == 1 ? sS.g : sS.b);
+                rawA *= layerPresence(regionMask(gnS,sh));
                 float aS;
                 if (sh < 2) {
                     float boostK = sh == 0 ? 1.25 : 1.24;
@@ -3557,6 +3591,23 @@ float4 DirectOrbit(Raster r) : SV_Target {
 #ifdef ASVC_EARTH
 // Diagnostic global equirectangular cloud atlas view (style.w == 7) — samples the baked 8192x4096 atlas!
 float4 GlobalAtlas(Raster r) : SV_Target {
+#ifdef ASVC_REPLAY
+    // Project the semantic column onto the body under the cursor. In
+    // flight use visible terrain when it is above the reference sphere.
+    [branch] if (style.w==6) {
+        float3 d = rayAt(r.uv);
+        float t = crossings(eye.xyz,d,eye.w).x;
+        float z = sceneZ(int2(r.pos.xy));
+        if (z<128 && look.w==0) return 0;
+        if (look.w==0 && z<1e8) t = min(t,z/max(.001,dot(d,look.xyz)));
+        if (t<=0 || t>=1e9 || orbit.w<=0) return 0;
+        float3 gn = geographic(normalize(eye.xyz+t*d));
+        float3 mask = float3(regionMask(gn,0),regionMask(gn,1),regionMask(gn,2));
+        // Additive RGB layers, with terrain visible beneath the overlay.
+        float3 layers = smoothstep(1.0/255,5.0/255,mask)*(.5+.5*sqrt(mask));
+        return float4(display(.045+.92*layers)*.82,.82);
+    }
+#endif
     float lon = (r.uv.x - .5) * 6.28318530718;
     float lat = (.5 - r.uv.y) * 3.14159265359;
     float cl = cos(lat);

@@ -83,6 +83,30 @@ multiple poses were saved. Prioritize scenes above 16 ms in mean or p95. A
 scene below 10 ms in both can trade some performance for a larger improvement
 in a slow view. Timing is advisory. A 60 FPS game has 16.67 ms for all work.
 
+## Replay diagnostics
+
+Use the annual stream and the same shader cache as the Cape tests. Both
+diagnostics are opt-in. The in-game semantics toggle uses internal view 6
+without changing the profile or the existing diagnostic numbers.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr layers --semantics --shader-cache .build/shader_cache
+python tests/check_semantics.py .build/runs/layers/replay
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr warp --warp --shader-cache .build/shader_cache
+```
+
+The warp harness preloads both maps, crosses an epoch and prints per-frame
+GPU timings. Compare maxima and p95 separately. A short spike may disappear
+from p95. Clock steps of 50/60 and 50/30 seconds model 50x at 60 and 30 FPS.
+The 10 second step is a stress case. The harness does not model KSP CPU time.
+
+The overlay projects the advected 12 km masks onto the reference globe or
+visible terrain. An opacity at or below one UNORM8 code is clear. The next
+four codes fade in. The renderer gates cloud layers before adding local detail.
+This is a column diagnostic. Slanted rays can see neighbouring clouds, and
+their shadows can fall in clear areas. Filtered samples do not bound the
+density between ray samples, so do not skip a long segment on that basis.
+
 ## High-altitude replay motion
 
 Run the offscreen flight harness with an annual ASVR v2 stream and a warm shader cache.

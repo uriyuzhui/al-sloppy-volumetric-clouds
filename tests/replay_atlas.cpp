@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false;
-    bool runBench = false, capeMotion = false;
+    bool runBench = false, capeMotion = false, warpBench = false, semantics = false;
     bool runAtlas = true;
     bool runTemporal = false;
     bool skipRef = false;
@@ -237,6 +237,8 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
@@ -685,6 +687,60 @@ int main(int argc, char** argv) {
             p99=0;
             for (int i=0;i<256;i++) { acc+=hist[i]; if (acc>=thresh) { p99=(double)i; break; } }
         };
+
+        if (warpBench || semantics) {
+            EXPECT(isV2);
+            float axes[12],eyeDir[3];
+            geoBasis(-80.657f,28.549f,axes,eyeDir);
+            Params view={{6371000+7500000.f,0,0,6371000},{0,0,.57735f*RW/RH,1},{0,.57735f,0,6e12f},
+                         {-1,0,0,1},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
+                         {1.65f,fbSteps,0,0},{1,0,0,12500},{.45f,.5f}};
+            if (warpBench) {
+                // Same 50x clock on either side of one simulated second
+                // per frame, plus a stress run with a 1.5 s epoch at 60 Hz.
+                const double steps[]={50./60,50./30,10.};
+                puts("dt tick total_ms setup_ms atlas_ms resolve_ms strips");
+                for (int run=0;run<3;run++) {
+                    int epoch=1+run*4;
+                    benchUT=epoch*900.-.1;
+                    for (int i=0;i<42;i++) renderFrame(view,axes,nullptr);
+                    EXPECT(renderer.nxtMix==1);
+                    int completed=0;
+                    for (int i=0;i<(run==2 ? 88 : 260);i++) {
+                        benchUT+=steps[run];
+                        double ms=0;
+                        renderFrame(view,axes,&ms);
+                        EXPECT(ms>=0 && renderer.epoch[epoch&1]==epoch);
+                        int next=renderer.readyStrips[1-(epoch&1)];
+                        EXPECT(next>=completed && next-completed<=(run==2 ? 12 : 4));
+                        completed=next;
+                        printf("%.5f %d %.4f %.4f %.4f %.4f %d\n",steps[run],i,ms,parts[0],parts[1],parts[5],renderer.readyStrips[1-(epoch&1)]);
+                    }
+                    EXPECT(renderer.nxtMix==1);
+                    fflush(stdout);
+                }
+            } else {
+                for (int i=0;i<42;i++) renderFrame(view,axes,nullptr);
+                const char* files[]={"globe","globe_normal","map","map_normal","local","normal"};
+                for (int i=0;i<6;i++) {
+                    if (i==2) view.camera[0]=6371000+149810.f;
+                    view.forward[3]=i<4 ? 1.f : 0.f;
+                    view.options[0]=i<4 ? 1.f : fbDiv;
+                    view.style[3]=(i%2==0) ? 6.f : 0.f;
+                    renderFrame(view,axes,nullptr);
+                    EXPECT(strstr(message,i%2==0 ? "mode semantics" : i<4 ? "mode orbit" : "history reset"));
+                    if (i==5) for (int j=1;j<32;j++) renderFrame(view,axes,nullptr);
+                    uint8_t* pixels=nullptr;
+                    EXPECT(readFrame(&pixels));
+                    char file[64];
+                    snprintf(file,sizeof file,"%s.rgba",files[i]);
+                    saveBuf(file,pixels);
+                    free(pixels);
+                }
+            }
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
 
         // --all reuses the warm atlas at UT 0. Only --cape-motion runs the
         // full advancing-clock profile, including cold atlas frames.

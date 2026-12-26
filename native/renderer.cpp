@@ -648,13 +648,23 @@ struct Renderer {
             // Spread cold preparation across 16 frames per map. Near a
             // normal epoch boundary the future map has almost zero weight,
             // so budget just 16 rows/frame. Catch up during time warp.
-            bool warp=earth->schedule.initialized && fabs(time-earth->schedule.previous)>=1.;
+            double delta=earth->schedule.initialized ? time-earth->schedule.previous : 0.;
+            bool warp=fabs(delta)>=1.;
             if (!curReady) {
                 bakeEpochInto(cur, tick0, warp && epoch[cur]==tick0 ? 64 : 16);
                 curReady = (epoch[cur] == tick0 && readyStrips[cur] >= strips);
             } else if (!nxtReady) {
-                bool early=alpha<.02f && time>earth->schedule.previous;
-                bakeEpochInto(nxt, tick1, warp ? 32 : early ? 1 : 16);
+                // Budget the next map by simulated time, not a 1 s/frame
+                // cliff. At 50x and 30-60 FPS, spread the work across
+                // roughly two simulated minutes. Keep headroom for late
+                // arrival, reverse seeks and large warp steps.
+                int budget=warp ? 32 : 16;
+                if (delta>0 && alpha<.35f) {
+                    double window=120.+12.*delta;
+                    budget=(int)ceil(strips*delta/window);
+                    if (budget<1) budget=1;
+                }
+                bakeEpochInto(nxt, tick1, budget);
                 nxtReady = (epoch[nxt] == tick1 && readyStrips[nxt] >= strips);
             }
 
@@ -932,7 +942,8 @@ struct Renderer {
         bool restore=p.forward[3]==0 && p.style[3]==0 && plume.matches(id,w,h) &&
             (!paired[id&31] || backdrop.matches(id,w,h));
         p.foreground[0]=restore ? (paired[id&31] ? 2.f : 1.f) : 0.f;
-        bool single=orbital && div==1;
+        const bool semantic=p.style[3]==6 && request && earth && earth->replayMode && globalAtlas.p;
+        bool single=semantic || (orbital && div==1);
         const bool filter=!orbital && p.forward[3]==0 && p.style[3]==0;
         if (!filter) age=0;
         if (!single && (rw!=width || rh!=height || filter!=temporal)) {
@@ -1390,7 +1401,7 @@ struct Renderer {
             ctx->PSSetShaderResources(11,1,&plume.view.p);
             if (paired[id&31]) ctx->PSSetShaderResources(16,1,&backdrop.view.p);
         }
-        ctx->PSSetShader(single ? ((p.style[3]>6.5f && globalAtlas.p) ? globalAtlas.p : direct.p) : resolve.p,nullptr,0);
+        ctx->PSSetShader(single ? ((semantic || (p.style[3]>6.5f && globalAtlas.p)) ? globalAtlas.p : direct.p) : resolve.p,nullptr,0);
         ctx->Draw(3,0);
         Ref<ID3D11CommandList> commands;
         ASVC_STAMP(4);
@@ -1419,7 +1430,7 @@ struct Renderer {
         snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s%s%s%s",
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
-                 orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
+                 semantic ? "semantics" : orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
                  request ? (earth->replayMode ? "era5-replay" : previewEarth ? "earth-preview" : "earth") : "procedural",stride,
                  zoomColumns ? "x1" : "", restore ? (paired[id&31] ? " particles" : " plume") : "",
                  flareFrame==id ? " flare" : "", next.bound ? " light" : "");

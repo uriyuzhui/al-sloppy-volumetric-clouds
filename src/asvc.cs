@@ -417,7 +417,7 @@ namespace asvc
 
         ApplicationLauncherButton button;
         Texture2D icon;
-        bool show;
+        bool show, semanticMap;
         Rect panel = new Rect(120,95,390,490);
         Vector2 scroll;
         string notice = "";
@@ -512,8 +512,15 @@ namespace asvc
         {
             GUILayout.Label("Alt+C   Toggle clouds");
             active=GUILayout.Toggle(active,"Clouds enabled");
-            GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-300)));
+            bool replay = earthReady && earthReplay && profile.earthWeather && rss;
+            if (replay)
+                semanticMap=GUILayout.Toggle(semanticMap,"Show cloud semantics on globe / terrain");
+            if (replay && semanticMap) {
+                GUILayout.Label("Red = low    Green = middle    Blue = ice");
+                GUILayout.Label("Mixed colours = layers    Dark = clear");
+            } else GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
+            float reserved = replay ? (semanticMap ? 354 : 327) : 300;
+            scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length-(rss?0:2);i++) {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
@@ -951,6 +958,9 @@ namespace asvc
                         + " longitude " + Math.Atan2(z,x)*180/Math.PI
                         + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
                 }
+                // Session-only diagnostic. SetWeather restores the configured
+                // view each frame, including after switching to another body.
+                if (semanticMap && rss && earthReplay) frame[27]=6;
                 Native.SubmitEarth(sequence,frame,time,profile.seed,body.GetInstanceID(),axes);
             }
             else Native.Submit(sequence,frame);
