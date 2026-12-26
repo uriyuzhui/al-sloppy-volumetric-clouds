@@ -1641,7 +1641,11 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // before advection and 3D noise. Convection has independent support.
     // Mid noise is UNORM and the thickness never exceeds .195.
     float midCentre = 1.09-.12*w.y;
+#ifdef ASVC_REPLAY
+    hasMid = hasMid && h<1.431;
+#else
     hasMid = hasMid && abs(h-midCentre) < .341;
+#endif
 #ifdef ASVC_REPLAY
     hasLow = hasLow && hLow < 1.55*(1+.42*parcel[1].w)*parcel[1].x;
 #else
@@ -1670,10 +1674,27 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         float4 mid = noise3(qM*.64 + float3(.17,.36,.04)+ .06*sin(style.z));
         float level = 1.09+.29*(mid.b-.5)-.12*w.y;
         float thickness = .055+.14*smoothstep(.54,.81,w.w);
+#ifdef ASVC_REPLAY
+        // Separate broad stratiform openings from surface relief. Displace
+        // the crown more than the underside, within the existing mid bounds.
+        float sheetMid = smoothstep(.64,.85,w.w);
+        float bankMid = noise3(qM*.23+.12*mid.abr).g;
+        float ridge = .57*(mid.b-.5)+.26*(mid.r-.5)+.39*(bankMid-.5);
+        // Keep relief inside the mid-layer bounds without clipping peaks.
+        float midCap = .99+ridge*rsqrt(1+19*ridge*ridge);
+        level = lerp(level,midCap,sheetMid);
+        thickness = lerp(thickness,.095+.09*bankMid,sheetMid);
+#endif
         float depth = abs(h-level)/thickness;
         float wet = mid.r+.34*(mid.g-.48)+1.6*(w.w-.65)-.48;
+#ifdef ASVC_REPLAY
+        wet = lerp(wet,.48+1.45*(bankMid-.5)+.25*(mid.g-.5),sheetMid);
+#endif
         if (fine>0 && depth<1) {
             float4 ripples = noise3(qM.zxy*3.2+mid.bra*.13);
+#ifdef ASVC_REPLAY
+            depth *= 1+sheetMid*(.35*(ripples.g-.5)+.22*(ripples.r-.5))*(1-depth);
+#endif
             wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
         tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
@@ -1758,6 +1779,16 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     }
 #endif
     if (h<=bottom || h>=crown || crown<=bottom+.025) return tower;
+#ifdef ASVC_REPLAY
+    // Broad humid interiors can use a single vertical density profile.
+    // Keep full erosion on broken banks, towers and the edges of openings.
+    float stratus = smoothstep(.67,.87,w.x)*smoothstep(.48,.86,w.y);
+    float continuity = smoothstep(.25,.51,group.b+.13*(n.b-.5));
+    float solid = stratus*continuity;
+    float u = (h-bottom)/(crown-bottom);
+    float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
+    [branch] if (solid>=1) return max(tower,slab);
+#endif
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
 #ifdef ASVC_REPLAY
     taper = smoothstep(bottom,bottom+min(.083,.28*(crown-bottom)),h)*(1-smoothstep(lerp(bottom,crown,lerp(.33,.68,w.y)),crown,h));
@@ -1784,7 +1815,13 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float lobe = mass-(1-taper)*.68-.012*(1-deck);
     float overlap = saturate(1-abs(lobe-foundation)/.09);
     mass = max(lobe,foundation)+.0225*overlap*overlap;
-    if (mass < -.14) return tower;
+    if (mass < -.14) {
+#ifdef ASVC_REPLAY
+        return max(tower,solid*slab);
+#else
+        return tower;
+#endif
+    }
     // Moist updrafts have a narrow condensation boundary. Vary it across
     // the same bank with a slower field than the individual billows.
     float lift = smoothstep(.14,.51,w.x)*lerp(1,.35,w.y);
@@ -1830,7 +1867,11 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float bank = smoothstep(lerp(lerp(.018,.038,dryAir),.063,edgeSharpness),
                             lerp(lerp(.145,.112,dryAir),.082,edgeSharpness),mass);
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
-    return max(tower,bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3));
+    float cloudMass = bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3);
+#ifdef ASVC_REPLAY
+    cloudMass = lerp(cloudMass,slab,solid);
+#endif
+    return max(tower,cloudMass);
 }
 
 float density(float3 p, float h, FlightWeather w, float fine, inout Cell cell) {
