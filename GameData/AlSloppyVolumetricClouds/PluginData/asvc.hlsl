@@ -1610,6 +1610,15 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     bool hasMid = w.w>.54 && h>.65;
     float hLow = h - w.z;
     bool hasLow = hLow>.005 && hLow<1.16 && w.x>=.035;
+    // Reject samples outside the full range of possible layer heights
+    // before advection and 3D noise. Convection has independent support.
+    // Mid noise is UNORM and the thickness never exceeds .195.
+    float midCentre = 1.09-.12*w.y;
+    hasMid = hasMid && abs(h-midCentre) < .341;
+    // moistRate >= 4.6, so moistRate-capRate >= 2+1.3*w.y.
+    // The parcel noise is <= 1 and crown amplification is capped at 1.35.
+    float maxExcess = lerp(3.62+4.58*smoothstep(.22,.81,w.x),6.49,w.y);
+    hasLow = hasLow && hLow*(2+1.3*w.y) < .338*maxExcess;
     if (!hasMid && !hasLow) return tower;
     float3 up = normalize(p);
     float3 pL = p;
@@ -3482,7 +3491,11 @@ Result Accumulate(Raster r) {
     float2 ndc = float2(dot(v,oldDx.xyz)/dot(oldDx.xyz,oldDx.xyz),
                         dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward;
     float2 uv = ndc*float2(.5,-.5)+.5;
-    if (any(abs(ndc)>=1-1/size)) return o;
+    // A stationary outer texel reprojects onto the half-texel cutoff.
+    // Allow .001 texel of roundoff, then clamp so wrapLinear cannot
+    // pick up history from the opposite side of the screen.
+    if (any(abs(ndc)>=1-.998/size)) return o;
+    uv = clamp(uv,.5/size,1-.5/size);
     float4 old = ranges.Load(int3(int2(uv*size),0));
     // Never reuse sky through a spacecraft or a newly uncovered surface.
     if (old.z<=0) return o;
