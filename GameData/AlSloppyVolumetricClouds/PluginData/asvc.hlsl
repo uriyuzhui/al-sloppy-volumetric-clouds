@@ -1381,7 +1381,17 @@ float4 earthWeather(float3 n, out float4 profile) {
     float4 vert = replayVert.SampleLevel(wrapLinear, ruv, 0);
     // Typed ERA5 replay flight path (compiled cleanly without legacy ALU)
     float w0 = sem.r, w1 = sem.g, w3 = sem.b, w2 = saturate(1-w0-w1-w3);
-    float mod = w0*(.65*bank+.35*pockets) + w1*(1.35*pockets+.75*bank) + (w2+w3)*(1.15*bank+.85*pockets);
+    // Mirror the atlas regime mix. Sample along the local flow to organize
+    // streets without rotating the entire planet's noise as winds change.
+    float streets = bank;
+    [branch] if (w3>.02) {
+        float3 east = normalize(float3(-gn.z,0,gn.x)+float3(0,0,1e-5));
+        float2 uvWind = (state.ba*255-128)*.25;
+        float3 along = (east*uvWind.x+cross(east,gn)*uvWind.y)/max(4,length(uvWind));
+        streets = lerp(bank,.5*(noise3(q+.16*along).a+noise3(q-.16*along).a)-.5,smoothstep(.02,.12,w3));
+    }
+    float mod = w0*(.65*bank+.35*pockets) + w1*(1.35*pockets+.75*bank)
+              + w2*(1.15*bank+.85*pockets) + w3*(2.3*streets+.35*pockets);
     float hasStorm = step(.5, northPole.w);
     float rho0 = length(gn-stormCore[0].xyz)*6371.0/max(10.0, stormAxis[0].w);
     float sEye = hasStorm*saturate((1.24-rho0)*1.7)*smoothstep(22.0,34.0,stormCore[0].w);
@@ -1408,6 +1418,9 @@ float4 earthWeather(float3 n, out float4 profile) {
     // coordinate only after decoding. Keep relief small on shallow decks.
     float baseM = max(50,3000*vert.r + bank*min(160,.18*max(0,4500*vert.g-3000*vert.r)));
     profile.x = max(220,4500*vert.g-baseM)/(layer.y-layer.x);
+    profile.y = saturate(w0+.38*w3);
+    profile.z = deepConv;
+    profile.w = saturate(w2+.6*w1);
     float baseR = (baseM-layer.x)/(layer.y-layer.x);
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
     return float4(coverR,stableR,baseR,upperR*midSupport);
@@ -1432,7 +1445,7 @@ float4 earthWeather(float3 n, out float4 profile) {
 
 // Interpolate vertical state at the same weather anchors as coverage.
 // Row 0 holds coverage, stability, base and mid coverage. Row 1 carries
-// normalized low thickness. Unused components compile out.
+// normalized low thickness, sheet affinity, convection and cellular relief.
 typedef float2x4 FlightWeather;
 FlightWeather weather(float3 p) {
     float4 profile = 0;
@@ -1630,7 +1643,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float midCentre = 1.09-.12*w.y;
     hasMid = hasMid && abs(h-midCentre) < .341;
 #ifdef ASVC_REPLAY
-    hasLow = hasLow && hLow < 1.35*parcel[1].x;
+    hasLow = hasLow && hLow < 1.55*(1+.42*parcel[1].w)*parcel[1].x;
 #else
     // moistRate >= 4.6, so moistRate-capRate >= 2+1.3*w.y.
     // The parcel noise is <= 1 and crown amplification is capped at 1.35.
@@ -1686,7 +1699,10 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // Use the same live, advected vertical field as the weather anchors.
     // Scale the local relief to the diagnosed thickness, not the profile.
     float thickness = parcel[1].x;
-    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*(1-.55*w.y),.62,1.35);
+    float cells = parcel[1].w;
+    float reliefScale = 1-.55*parcel[1].y+.55*cells;
+    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*reliefScale,.62,1.55);
+    crown *= 1+.42*cells*smoothstep(.12,.55,parcel[1].z);
 #else
     // Approximate neutral buoyancy in the capping layer. A colder
     // saturated parcel cools faster. Stability lowers the environmental
