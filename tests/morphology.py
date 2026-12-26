@@ -20,10 +20,16 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     w = min(width, 480)
     h = round(height*w/width)
-    size = (w*len(args.runs), (h+24)*len(VIEWS))
+    summits = [(folder/"summit.rgba").exists() for folder in args.runs]
+    if any(summits) and not all(summits):
+        parser.error("Keep the storm and standard runs separate")
+    views = VIEWS + (("summit",) if all(summits) else ())
+    if args.identical and len(args.runs)<2:
+        parser.error("Identity checks need at least two capture directories")
+    size = (w*len(args.runs), (h+24)*len(views))
     overview, crops = Image.new("RGB", size), Image.new("RGB", size)
     errors = []
-    for row, view in enumerate(VIEWS):
+    for row, view in enumerate(views):
         for column, folder in enumerate(args.runs):
             raw = (folder/(view+".rgba")).read_bytes()
             if len(raw) != width*height*4:

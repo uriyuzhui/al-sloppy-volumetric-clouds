@@ -1467,7 +1467,15 @@ struct Cell {
     float pulse;
     float base;
     float4 seed;
+#ifdef ASVC_REPLAY
+    float3 shear;
+    float2 growth;
+#endif
 };
+
+float cellPitch() {
+    return 19500*style.x;
+}
 
 Cell emptyCell() {
     Cell cell = (Cell)0;
@@ -1486,7 +1494,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     pL = flightAdvectLow(p);
 #endif
     float3 up = normalize(pL);
-    float tiles = eye.w/(19500*style.x);
+    float tiles = eye.w/cellPitch();
     float3 pos = up*tiles;
     float3 origin = float3(.39,.62,.12);
     float3 tile = floor(pos+origin);
@@ -1511,12 +1519,34 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_REPLAY
             trueCentre = flightUnadvectLow(centre);
 #endif
-            float4 localWeather = weather(trueCentre)[0];
+            FlightWeather columnWeather = weather(trueCentre);
+            float4 localWeather = columnWeather[0];
             cell.base = localWeather.z;
             float potential = smoothstep(.36,.69,localWeather.x)*(1-.96*localWeather.y)*
                 (1-smoothstep(.68,.96,abs(normalize(trueCentre).y)))*(1-smoothstep(.115,.205,offset));
             cell.pulse = .5+.5*sin(6*style.z + 18*seed.a);
             cell.energy = saturate(potential*(.42+.8*cell.pulse)+.45*(seed.b-.5)*smoothstep(.05,.30,potential));
+#ifdef ASVC_REPLAY
+            // A minority of vigorous cores sustain anvils. Keep smaller
+            // growing cells around them, even within a saturated system.
+            // Independent cell traits. Filtered billow texture channels
+            // concentrate around their mean and correlate with placement.
+            uint hash = asuint((int)tile.x)*1597334677u ^ asuint((int)tile.y)*3812015801u ^ asuint((int)tile.z)*2246822519u;
+            hash = (hash^(hash>>16))*2246822519u;
+            cell.growth = float2(hash&65535u,hash>>16)/65535.;
+            float vigor = smoothstep(.15,.68,cell.growth.x);
+            cell.energy *= lerp(.80,1.08,vigor)*smoothstep(.10,.45,columnWeather[1].z);
+            cell.energy = saturate(cell.energy);
+            [branch] if (cell.energy>=.10) {
+                float3 gn = geographic(normalize(trueCentre));
+                float3 ge = normalize(float3(-gn.z,0,gn.x)+float3(0,0,1e-5));
+                float4 velocity = replayFlow0.SampleLevel(wrapLinear,geoUV(gn),0)-.5;
+                float2 shear = velocity.ba*120-velocity.rg*64;
+                float3 direction = ge*shear.x + cross(ge,gn)*shear.y;
+                float3 body = direction.x*longitudeZero.xyz + direction.y*northPole.xyz + direction.z*longitudeEast.xyz;
+                cell.shear = flightAdvectLow(body)/max(14,length(shear));
+            }
+#endif
         }
     }
     float energy = cell.energy;
@@ -1526,12 +1556,21 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float mature = smoothstep(.56,.823,energy);
     h -= cell.base;
     float height = min(storm-cell.base,lerp(.38,storm-cell.base,smoothstep(.10,.92,energy)));
+#ifdef ASVC_REPLAY
+    height *= .87+.13*max(cell.growth.y,1-cell.growth.x);
+    // Some deep cells are still congestus. Let their domes rise before
+    // they glaciate, instead of flattening all strong updrafts at once.
+    mature *= smoothstep(.24,.80,cell.growth.x+.18*pulse);
+#endif
     if (height<=0) return 0;
     float z = h/height;
     if (z<=0 || z>=1) return 0;
     // Updrafts gather into turrets around a rising core. Above the
     // inversion, outflow spreads in a shallower downwind sheet.
     float3 wind = cross(float3(0,1,0),up);
+#ifdef ASVC_REPLAY
+    wind = cell.shear;
+#endif
     float3 uv = pL/(16900*style.x)-up*.032*sin(6*style.z);
     float4 shape = noise3(uv);
     float4 detail = noise3(uv*3.61+.038*shape.abr);
@@ -1551,9 +1590,15 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     edge = lerp(edge, (shape.a-.5)*.046+(shape.r-.5)*.05+folds*.32,column);
     float rise = smoothstep(.08,.9,z);
     float3 axis = delta-wind*.022*rise;
+#ifdef ASVC_REPLAY
+    axis -= wind*.055*rise*rise;
+#endif
     float r = length(axis);
     float width = .071+.040*energy+.081*(1-smoothstep(.14,.60,z));
     width += column*(.091*smoothstep(.47,.82,z)-.027);
+#ifdef ASVC_REPLAY
+    width *= .62+.56*cell.growth.y;
+#endif
     float dome = .145*smoothstep(.69+.14*mature,1,z);
     float core = width-r+edge-dome;
     float4 buds = noise3((up*tiles+.14*axis)*.93+shape.bra*.037);
@@ -1562,7 +1607,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float turrets = min(budsWidth-r+edge,(capHeight-z)*.37+folds);
     // Multiple updrafts can break through the flanks. Their tops are
     // rounded independently, well below the more diffuse ice outflow.
-    float3 east = normalize(wind);
+    float3 east = normalize(cross(float3(0,1,0),up));
     float3 north = cross(up,east);
     float sa,ca;
     sincos(13*seed.g,sa,ca);
@@ -1571,6 +1616,9 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     [unroll] for (int k=0;k<3;k++) {
         float vigor = seed[k];
         float summit = (.385+.32*vigor+.084*pulse)*(1-.32*mature);
+#ifdef ASVC_REPLAY
+        summit = min(.96,summit*(.8+.48*seed[k+1])+.19*mature);
+#endif
         float girth = (.056+.041*seed[k+1])*(1-.09*mature);
         float2 lateral = local-side*(.107+.090*vigor+.016*rise)*(1-.34*mature);
         float3 cap = float3(lateral,max(z-summit+.17,0)*girth/.17);
@@ -1589,6 +1637,9 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     // Keep incipient storms rounded. The cap broadens and shears as
     // the cell matures, and different cells reach different widths.
     float spread = mature*lerp(.71,1,smoothstep(.18,.81,seed.r));
+#ifdef ASVC_REPLAY
+    spread *= .40+.82*cell.growth.x;
+#endif
     float3 fan = delta-wind*(.054+.071*spread);
     fan += north*(shape.b-.5)*.064;
     float outflow = length(fan-.37*wind*dot(fan,wind));
@@ -1611,12 +1662,19 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     // Disturb the outer margin much more than the altitude of the lid.
     float domeLift = (1-smoothstep(.01,.105,r))*.025*pulse;
     float lid = .892+.021*(shape.b-.5)+.028*feather+.020*fiber-.006*rim*rim+domeLift;
+#ifdef ASVC_REPLAY
+    lid += (.016+.052*pulse)*exp(-100*r*r)-.052*(1-cell.growth.y)*rim;
+#endif
     float base = .723+.136*smoothstep(.06,.85,rim)+.075*(shape.a-.5)+.052*feather+.051*fiber;
     float fringeWidth = .044+.106*downwind;
     float edgeIce = 1-smoothstep(.76-fringeWidth,1+fringeWidth,fringe);
     float fade = .011+.013*downwind+.012*smoothstep(.44,1,fringe);
     float slab = smoothstep(base-2*fade,base+fade,z)*(1-smoothstep(lid-fade,lid+.66*fade,z));
     float anvil = edgeIce*slab*lerp(1.15,.265,downwind)*saturate(.74+.81*feather+.56*fiber);
+#ifdef ASVC_REPLAY
+    // Hold the ice fan back until the rising core actually reaches it.
+    anvil *= smoothstep(.32,.83,mature);
+#endif
     tower *= (1-mature*smoothstep(.81,.86,z))*(1-.25*column);
     float taper = smoothstep(.015,.12,h)*(1-smoothstep(.96,1,z));
     return max(tower*(1+4.65*crisp*crisp),anvil*mature)*taper*
@@ -3217,9 +3275,9 @@ Result Volume(Raster r) {
             // Match convection's tile frame. The rotation preserves arc length.
             midpoint = flightAdvectLow(midpoint);
 #endif
-            float3 tilePos = normalize(midpoint)*(eye.w/(19500*style.x));
+            float3 tilePos = normalize(midpoint)*(eye.w/cellPitch());
             float3 delta = abs(tilePos+float3(.39,.62,.12)-.5-cell.tile);
-            mayStorm = max(delta.x,max(delta.y,delta.z)) + .5*stride/(19500*style.x) >= .499;
+            mayStorm = max(delta.x,max(delta.y,delta.z)) + .5*stride/cellPitch() >= .499;
         }
         if (!mayLow && !mayMid && !mayStorm) {
             prevT = next;

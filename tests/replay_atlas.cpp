@@ -222,6 +222,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
+    bool stormView = false;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
@@ -238,6 +239,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--storm-view")) { morphology = stormView = true; }
         else if (!strcmp(argv[ai], "--perturb-profile")) { perturbProfile = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
@@ -347,6 +349,11 @@ int main(int argc, char** argv) {
         axes[7]=kerbin ? 5550 : 11500;
         axes[11]=kerbin ? 9150 : 22000;
         double ut=kerbin ? 0 : 6*86400+14*3600+37*60+10;
+        if (stormView) {
+            // Hainan, annual frame 887 (source index 200 before rotation).
+            geoBasis(109.5f,18.5f,axes,eyeDir);
+            ut=887*21600.0;
+        }
         float radius=kerbin ? 600000 : 6371000;
         float y=.54f, x=y*fbW/fbH;
         auto pose=[&](float alt,float pitch,float yaw) {
@@ -372,8 +379,13 @@ int main(int argc, char** argv) {
             {"held",7400,-25,0,16},{"transition",kerbin?52000.f:181000.f,-35,0,16},
             {"orbit",kerbin?160000.f:320000.f,-45,0,16}};
         for (auto v:views) {
+            if (stormView && v.height==7400) { v.height=5400; v.pitch=4; }
             snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
             EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true));
+        }
+        if (stormView) {
+            snprintf(out,sizeof out,"%s/summit.rgba",outDir);
+            EXPECT(H.renderToFileAt(fbW,fbH,pose(kerbin?7000.f:9000.f,-6,0),axes,ut,16,out,&ms,nullptr,true));
         }
         return 0;
     }

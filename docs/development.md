@@ -141,6 +141,11 @@ between the return from the pan and the settled view. The 1,800 m view can
 be clear when the weather moves the deck elsewhere. The planet background
 is synthetic. Use the flight benchmarks for timing and real atmosphere checks.
 
+For a convective case add `--storm-view`. This selects 109.5° E, 18.5° N
+at annual frame 887. It moves the pan sequence to 5.4 km and adds
+`summit.rgba` at 9 km on Earth or 7 km on Kerbin. Compare the growing
+turrets, anvil spacing and attachment against the high-sample view.
+
 ### Regional coverage and warp
 
 Use the annual stream and the same shader cache as the Cape tests. Both
