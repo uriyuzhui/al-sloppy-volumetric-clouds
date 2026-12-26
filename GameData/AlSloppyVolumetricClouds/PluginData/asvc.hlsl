@@ -1737,6 +1737,12 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         // the crown more than the underside, within the existing mid bounds.
         float sheetMid = smoothstep(.64,.85,w.w);
         float bankMid = noise3(qM*.23+.12*mid.abr).g;
+        // Broken altocumulus and stratiform cloud can coexist across
+        // one mid-level bank. Vary the height of individual rolls.
+        float altocumulus = (1-sheetMid)*smoothstep(.54,.65,w.w)*(.38+.62*parcel[1].w);
+        float tufts = noise3(qM*2.7+.19*mid.gba).g-.5;
+        level += altocumulus*.078*tufts;
+        thickness *= 1-.30*altocumulus;
         float ridge = .57*(mid.b-.5)+.26*(mid.r-.5)+.39*(bankMid-.5);
         // Keep relief inside the mid-layer bounds without clipping peaks.
         float midCap = .99+ridge*rsqrt(1+19*ridge*ridge);
@@ -1746,7 +1752,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         float depth = abs(h-level)/thickness;
         float wet = mid.r+.34*(mid.g-.48)+1.6*(w.w-.65)-.48;
 #ifdef ASVC_REPLAY
-        wet = lerp(wet,.48+1.45*(bankMid-.5)+.25*(mid.g-.5),sheetMid);
+        wet = lerp(wet+.72*tufts*altocumulus,.48+1.45*(bankMid-.5)+.25*(mid.g-.5),sheetMid);
 #endif
         if (fine>0 && depth<1) {
             float4 ripples = noise3(qM.zxy*3.2+mid.bra*.13);
@@ -2297,7 +2303,16 @@ float iceMask(float3 n, float3 curled) {
         float3 gn = geographic(n);
         float ice = earthColumn(gn,orbit.y).a;
 #ifdef ASVC_REPLAY
-        if (orbit.w>0) ice *= layerPresence(regionMask(gn,2));
+        [branch] if (orbit.w>0 && ice>0) {
+            // Sample the same advected filaments as orbit. Dense ice
+            // retains a continuous veil, thin cirrus breaks into ribbons.
+            float regional = regionMask(gn,2);
+            float wisps = replayVert.SampleLevel(wrapLinear,geoUV(gn),0).a;
+            float detail = replayAtlasRaw(gn,900,2).b;
+            float contrast = (.38+.62*wisps)*(1-.75*smoothstep(.50,.85,regional));
+            float opacity = saturate(ice*(1+contrast*1.4*(detail-regional)));
+            ice = opacity*layerPresence(regional);
+        }
 #endif
         return ice;
     }
