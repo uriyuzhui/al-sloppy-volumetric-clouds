@@ -79,7 +79,7 @@ namespace asvc
         public readonly int stage;
         public readonly float haze, mapDivisor, stormTop, shafts, shine;
         public readonly bool earthWeather;
-        public readonly float replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed;
+        public readonly float replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed, overcastClosure;
         public readonly bool reducePausedRendering;
         public readonly bool menuClouds, restoreExhaust;
         public readonly ulong seed;
@@ -124,6 +124,7 @@ namespace asvc
                 throw new FormatException("Expected replayLow < replayMid < replayHigh");
             weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;
             replaySpeed = data.HasValue("replaySpeed") ? Read(data,"replaySpeed",0,100) : 1;
+            overcastClosure = data.HasValue("overcastClosure") ? Read(data,"overcastClosure",0,1) : .6f;
             reducePausedRendering = !data.HasValue("reducePausedRendering") ||
                 Read(data,"reducePausedRendering",0,1) == 1;
             seed = data.HasValue("weatherSeed") ?
@@ -448,7 +449,7 @@ namespace asvc
             "divisor","mapDivisor","steps",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
-            "earthWeather"
+            "earthWeather","overcastClosure"
         };
         string[] values, original;
 
@@ -460,7 +461,7 @@ namespace asvc
             for (int i=0;i<keys.Length;i++)
             {
                 string k=keys[i];
-                fields[i]=node.GetValue(k) ?? (k=="earthWeather" ? "0" :
+                fields[i]=node.GetValue(k) ?? (k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
                     k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
             }
             original=fields;
@@ -545,6 +546,7 @@ namespace asvc
             float reserved = replay ? (semanticMap ? 354 : 327) : 300;
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
+                if (!replay && keys[i]=="overcastClosure") continue;
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
                 values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));
@@ -595,6 +597,9 @@ namespace asvc
                 axes[3]=profile.replayLow;
                 axes[7]=profile.replayMid;
                 axes[11]=profile.replayHigh;
+                // Negative values distinguish replay closure from old clients'
+                // nonnegative procedural coverage without changing the frame ABI.
+                frame[22]=-1f-profile.overcastClosure;
                 time*=profile.replaySpeed;
             }
             Native.SubmitEarth(sequence,frame,time,profile.seed,bodyId,axes);

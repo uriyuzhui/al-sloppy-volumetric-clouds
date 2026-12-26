@@ -36,6 +36,10 @@ Stock Kerbin and RSS Earth can share one ASVR v2 stream. Copy it to `GameData/Al
 
 The replay projects Earth weather onto Kerbin. It does not simulate Kerbin’s coastlines. `weatherLongitude` adds degrees east to the sampled longitude (Kerbin +174, Earth 0). `replaySpeed` sets replay seconds per game second (1 by default, 0 freezes the weather clock). `replayLow`, `replayMid` and `replayHigh` specify increasing orbital deck heights in metres. Flight uses the packed low cloud base and top estimates. Legacy procedural overrides are optional and omitted from the shipped profiles. Without a replay file, the fallback uses built-in defaults for each planet. The renderer still uses planet-specific integration bounds and a storm ceiling. Replay settings can be edited in the profile and applied with **Reload config**.
 
+`overcastClosure` sets how strongly stable low decks fill gaps in replay flight. The default is `0.6` on both planets. Try `0` for more openings or `1` for a denser sheet. Use **Reload config** after editing. The setting leaves the orbital coverage maps unchanged.
+
+Replay storm candidates use a nominal 50 km grid on Kerbin and 100 km on Earth. Weather, cell development and position within the grid determine which towers appear and their individual sizes. These distances are approximate spacings, with no fixed minimum between visible towers.
+
 ## Further reading
 
 The [technical note](docs/technical-note.md) covers building from source, procedural cloud rendering, and the experimental ERA5-based weather model for RSS Earth. For local `.build/` setup and running the offscreen test suite, see [docs/development.md](docs/development.md).

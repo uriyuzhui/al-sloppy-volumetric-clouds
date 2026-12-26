@@ -1423,6 +1423,11 @@ float4 earthWeather(float3 n, out float4 profile) {
     // coordinate only after decoding. Keep relief small on shallow decks.
     float baseM = max(50,3000*vert.r + bank*min(160,.18*max(0,4500*vert.g-3000*vert.r)));
     profile.x = max(220,4500*vert.g-baseM)/(layer.y-layer.x);
+    // Favor connected, low-CAPE stratiform interiors. Preserve openings
+    // along dry margins and in the open-cell and street regimes.
+    float closedDeck = smoothstep(.35,.75,w0)*smoothstep(.29,.74,layers.r)
+                     *(1-smoothstep(.12,.43,state.y));
+    coverR = saturate(coverR+.105*layer.z*closedDeck);
     profile.y = saturate(w0+.38*w3);
     profile.z = deepConv;
     profile.w = saturate(w2+.6*w1);
@@ -1491,7 +1496,21 @@ struct Cell {
 };
 
 float cellPitch() {
+#ifdef ASVC_REPLAY
+    return eye.w < 1000000 ? 50000 : 100000;
+#else
     return 19500*style.x;
+#endif
+}
+
+float3 cellOrigin() {
+#ifdef ASVC_REPLAY
+    // Put the nearest radial slice through the surface at the reference
+    // meridian even when the radius is not an integral number of pitches.
+    return float3(.5-frac(eye.w/cellPitch()),.20,.13);
+#else
+    return float3(.39,.62,.12);
+#endif
 }
 
 Cell emptyCell() {
@@ -1513,7 +1532,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float3 up = normalize(pL);
     float tiles = eye.w/cellPitch();
     float3 pos = up*tiles;
-    float3 origin = float3(.39,.62,.12);
+    float3 origin = cellOrigin();
     float3 tile = floor(pos+origin);
     [branch] if (any(tile!=cell.tile)) {
         cell.tile = tile;
@@ -1522,7 +1541,11 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     }
     if (cell.energy>=0 && cell.energy<.10) return 0;
     float4 seed = cell.seed;
+#ifdef ASVC_REPLAY
+    float3 centre = tile+.5-origin+(seed.rga-.5)*.16;
+#else
     float3 centre = tile+.5-origin+(seed.rga-.5)*.24;
+#endif
     float3 delta = pos-centre;
     float d2 = dot(delta,delta);
     if (d2>=.14) return 0;
@@ -1569,12 +1592,20 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float energy = cell.energy;
     if (energy<.10) return 0;
     delta -= up*dot(delta,up);
+#ifdef ASVC_REPLAY
+    // Scale only tangential distances. Enlarging the separation must not
+    // stretch the core, turrets and ice fan to the full tile width.
+    float footprint = (eye.w < 1000000 ? 23500 : 39000)*lerp(.72,1.34,cell.growth.y);
+    delta *= cellPitch()/footprint;
+    d2 = dot(delta,delta);
+    if (d2>=.14) return 0;
+#endif
     float pulse = cell.pulse;
     float mature = smoothstep(.56,.823,energy);
     h -= cell.base;
     float height = min(storm-cell.base,lerp(.38,storm-cell.base,smoothstep(.10,.92,energy)));
 #ifdef ASVC_REPLAY
-    height *= .87+.13*max(cell.growth.y,1-cell.growth.x);
+    height *= .76+.24*max(cell.growth.y,1-cell.growth.x);
     // Some deep cells are still congestus. Let their domes rise before
     // they glaciate, instead of flattening all strong updrafts at once.
     mature *= smoothstep(.24,.80,cell.growth.x+.18*pulse);
@@ -1608,13 +1639,18 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float rise = smoothstep(.08,.9,z);
     float3 axis = delta-wind*.022*rise;
 #ifdef ASVC_REPLAY
-    axis -= wind*.055*rise*rise;
+    axis -= wind*(.024+.067*cell.growth.x)*rise*rise;
+    // A tilted, elliptical updraft can broaden in a different direction
+    // from its downwind ice fan.
+    float3 flank = normalize(cross(up,float3(0,1,0)));
+    float3 major = normalize(flank+cross(up,flank)*(cell.growth.x*4-2));
+    axis += major*dot(axis,major)*lerp(-.21,.39,cell.growth.y);
 #endif
     float r = length(axis);
     float width = .071+.040*energy+.081*(1-smoothstep(.14,.60,z));
     width += column*(.091*smoothstep(.47,.82,z)-.027);
 #ifdef ASVC_REPLAY
-    width *= .62+.56*cell.growth.y;
+    width *= .72+.50*cell.growth.y;
 #endif
     float dome = .145*smoothstep(.69+.14*mature,1,z);
     float core = width-r+edge-dome;
@@ -1637,6 +1673,12 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         summit = min(.96,summit*(.8+.48*seed[k+1])+.19*mature);
 #endif
         float girth = (.056+.041*seed[k+1])*(1-.09*mature);
+#ifdef ASVC_REPLAY
+        // Different feeder strengths break up the threefold symmetry.
+        float feeder = frac(cell.growth.x*7.13+cell.growth.y*(k+1)*3.71);
+        girth *= lerp(.58,1.18,feeder);
+        summit *= lerp(.68,1.04,feeder);
+#endif
         float2 lateral = local-side*(.107+.090*vigor+.016*rise)*(1-.34*mature);
         float3 cap = float3(lateral,max(z-summit+.17,0)*girth/.17);
         // Keep strong billows attached to the feeder column. The
@@ -1655,7 +1697,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     // the cell matures, and different cells reach different widths.
     float spread = mature*lerp(.71,1,smoothstep(.18,.81,seed.r));
 #ifdef ASVC_REPLAY
-    spread *= .40+.82*cell.growth.x;
+    spread *= .31+.90*cell.growth.x;
 #endif
     float3 fan = delta-wind*(.054+.071*spread);
     fan += north*(shape.b-.5)*.064;
@@ -1708,6 +1750,11 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float tower = convection(p,h,fine,cell,cone);
 #ifdef ASVC_REPLAY
     tower *= smoothstep(0,.035,w.x);
+#ifdef ASVC_TOWER_FIXTURE
+    // Test harness only. Condensate still feeds the updraft but the
+    // supporting sheet is invisible to view and lighting rays alike.
+    return tower;
+#endif
 #endif
     bool hasMid = w.w>.54 && h>.65;
     float hLow = h - w.z;
@@ -1803,7 +1850,11 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float thickness = parcel[1].x;
     float cells = parcel[1].w;
     float reliefScale = 1-.55*parcel[1].y+.55*cells;
-    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*reliefScale,.62,1.55);
+    // Move the crown independently of the condensation surface. Use the
+    // existing coarse and billow fields so light and view samples agree.
+    float undulation = smoothstep(.42,.89,parcel[1].y)*smoothstep(.50,.86,w.x)
+                     *(.71*(group.g-.5)+.32*(n.b-.5));
+    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*reliefScale+undulation,.62,1.55);
     crown *= 1+.42*cells*smoothstep(.12,.55,parcel[1].z);
 #else
     // Approximate neutral buoyancy in the capping layer. A colder
@@ -1865,7 +1916,9 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // Keep full erosion on broken banks, towers and the edges of openings.
     float stratus = smoothstep(.67,.87,w.x)*smoothstep(.48,.86,w.y);
     float continuity = smoothstep(.25,.51,group.b+.13*(n.b-.5));
-    float solid = stratus*continuity;
+    float interiorSheet = smoothstep(.48,.86,parcel[1].y)*smoothstep(.58,.83,w.x)
+                        *smoothstep(.48,.80,w.y);
+    float solid = max(stratus*continuity,layer.z*interiorSheet);
     float u = (h-bottom)/(crown-bottom);
     float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
     [branch] if (solid>=1) return max(tower,slab);
@@ -3151,7 +3204,9 @@ Result Volume(Raster r) {
         // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
         // cloud models mid-zoom.
         float refFootprint = start * .00075;
+#ifndef ASVC_TOWER_FIXTURE
         farBlend = smoothstep(320000,1200000,start/style.x);
+#endif
         float4 distant = 0;
         if (farBlend>0) {
             // A tangent ray can traverse both sides of the shell. Keep
@@ -3308,7 +3363,7 @@ Result Volume(Raster r) {
             midpoint = flightAdvectLow(midpoint);
 #endif
             float3 tilePos = normalize(midpoint)*(eye.w/cellPitch());
-            float3 delta = abs(tilePos+float3(.39,.62,.12)-.5-cell.tile);
+            float3 delta = abs(tilePos+cellOrigin()-.5-cell.tile);
             mayStorm = max(delta.x,max(delta.y,delta.z)) + .5*stride/cellPitch() >= .499;
         }
         if (!mayLow && !mayMid && !mayStorm) {

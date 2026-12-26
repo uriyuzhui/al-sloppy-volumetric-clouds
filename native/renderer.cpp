@@ -978,7 +978,9 @@ struct Renderer {
             p.layer[0]=small ? 1550.f : 1350.f;
             p.layer[1]=small ? 5550.f : 6900.f;
             p.options[3]=small ? 8950.f : 12500.f;
-            p.layer[2]=0.f;
+            // In replay only, layer.z carries closed-deck strength. Old
+            // clients still submit procedural coverage in [0,1]. Ignore it.
+            p.layer[2]=p.layer[2]<=-1.f && p.layer[2]>=-2.f ? -1.f-p.layer[2] : .6f;
             // SubmitWeather has already scaled UT by replaySpeed. All detail
             // motion must stop with that clock, including the cell pulses.
             p.style[2]=earth->replayV2 ? float(fmod(request->time,21600.)*(6.283185307179586/21600.)) : 0.f;
