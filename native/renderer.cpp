@@ -367,15 +367,18 @@ struct Renderer {
     Ref<ID3D11VertexShader> vertex;
     Ref<ID3D11PixelShader> transmission, march, accumulate, resolve, flare, lightFill;
     Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
-    Target atlas[2], preview;
-    int readyStrips[2]={};
-    int64_t epoch[2]={INT64_MIN,INT64_MIN};
+    // The third slot is allocated only for reduced-resolution warp lookahead.
+    Target atlas[3], preview;
+    int readyStrips[3]={};
+    int64_t epoch[3]={INT64_MIN,INT64_MIN,INT64_MIN};
     int64_t readyBucket=INT64_MIN;
     int64_t previewEpoch=INT64_MIN;
     int64_t nxtMixTick=INT64_MIN;
     float nxtMix=0.f;
     UINT mapRefresh=0;
     int dynAtlasSize=4096;
+    int warpSize=0, slowFrames=0;
+    bool fastStep=false;
     float atlasKey[3]={};
     double windQuatLow[4]={0,0,0,1}, windQuatMid[4]={0,0,0,1};
     double lastWindUT=NAN, flightWindAccum=0.0;
@@ -390,9 +393,11 @@ struct Renderer {
     D3D11_TEXTURE2D_DESC last = {};
     void resetHistory() {
         age=0;
-        epoch[0]=epoch[1]=INT64_MIN;
+        epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
         readyBucket=INT64_MIN;
         previewEpoch=INT64_MIN;
+        warpSize=slowFrames=0;
+        fastStep=false;
         nxtMixTick=INT64_MIN;
         nxtMix=0.f;
         mapRefresh=0;
@@ -463,9 +468,11 @@ struct Renderer {
             provider->schedule={};
             provider->detailReady=false;
         }
-        epoch[0]=epoch[1]=INT64_MIN;
+        epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
         readyBucket=INT64_MIN;
         previewEpoch=INT64_MIN;
+        warpSize=slowFrames=0;
+        fastStep=false;
         nxtMixTick=INT64_MIN;
         nxtMix=0.f;
         mapRefresh=0;
@@ -602,14 +609,26 @@ struct Renderer {
     }
 
     // Bake and cache either a single 16384x8192 atlas (static ASVR v1) or a
-    // double-buffered 8192x4096 flow-warped atlas pair (dynamic ASVR v2).
+    // flow-warped pair up to 8192x4096 each (dynamic ASVR v2).
     // Never writes into a slot currently bound for display, and pins BlendReplay
     // to each epoch's exact UT so strips 0..N-1 never skew across time.
     int replayAtlasSize = 8192;
     bool prepareReplayAtlas(Params& p, double time, const float axes[3][4], GeographyBuffer& liveGb) {
         if (earth->replayV2) {
             const double epochSec = 900.0;
-            int dynSize = dynAtlasSize;
+            // Use simulation seconds per render, not the UI warp factor.
+            // Hysteresis keeps ordinary frame jitter from resizing a bake.
+            double delta=earth->schedule.initialized ? time-earth->schedule.previous : 0.;
+            // An isolated time seek must not discard full-detail maps.
+            if (fastStep || warpSize) {
+                if (delta>=80.) warpSize=512;
+                else if (delta>=8. && (warpSize!=512 || delta<48.)) warpSize=1024;
+            }
+            fastStep=delta>=8.;
+            if (delta>=5. || delta<0) slowFrames=0;
+            else if (warpSize && ++slowFrames>=3) warpSize=0;
+            if (delta<0) warpSize=0;
+            int dynSize = warpSize ? warpSize : dynAtlasSize;
             // Count fixed fractions of an epoch so the budget can change
             // mid-bake. Each batch is one viewport with integer row bounds.
             constexpr int strips=256;
@@ -622,6 +641,35 @@ struct Renderer {
             bool curReady = (epoch[cur] == tick0 && readyStrips[cur] >= strips);
             bool nxtReady = (epoch[nxt] == tick1 && readyStrips[nxt] >= strips);
 
+            // Promote the lookahead by swapping ownership. Even an
+            // unfinished bake can resume if the clock accelerated.
+            if (!warpSize || !curReady || atlas[2].height!=UINT(dynSize))
+                epoch[2]=INT64_MIN;
+            if (!nxtReady && epoch[2]==tick1) {
+                Target& a=atlas[nxt];
+                Target& b=atlas[2];
+                if (a.height!=b.height) a.clear();
+                auto swap=[](auto& x, auto& y) { auto tmp=x; x=y; y=tmp; };
+                swap(a.write.p,b.write.p);
+                swap(a.read.p,b.read.p);
+                swap(a.width,b.width);
+                swap(a.height,b.height);
+                epoch[nxt]=tick1;
+                readyStrips[nxt]=readyStrips[2];
+                epoch[2]=INT64_MIN;
+                nxtReady=readyStrips[nxt]==strips;
+            }
+            // Keep a complete current atlas on entry. On return to normal
+            // time use the existing preview path until full detail is ready.
+            if (!warpSize && atlas[cur].height && atlas[cur].height!=UINT(dynSize)) {
+                epoch[cur]=INT64_MIN;
+                curReady=false;
+            }
+            if (atlas[nxt].height!=UINT(dynSize) && (!nxtReady || !warpSize)) {
+                epoch[nxt]=INT64_MIN;
+                nxtReady=false;
+            }
+            if (!curReady && atlas[cur].height!=UINT(dynSize)) epoch[cur]=INT64_MIN;
             auto bakeEpochInto = [&](int slot, int64_t tick, int maxStrips) -> bool {
                 if (epoch[slot] != tick) {
                     epoch[slot] = tick;
@@ -648,10 +696,9 @@ struct Renderer {
             // Spread cold preparation across 16 frames per map. Near a
             // normal epoch boundary the future map has almost zero weight,
             // so budget just 16 rows/frame. Catch up during time warp.
-            double delta=earth->schedule.initialized ? time-earth->schedule.previous : 0.;
             bool warp=fabs(delta)>=1.;
             if (!curReady) {
-                bakeEpochInto(cur, tick0, warp && epoch[cur]==tick0 ? 64 : 16);
+                bakeEpochInto(cur, tick0, warpSize ? strips : warp && epoch[cur]==tick0 ? 64 : 16);
                 curReady = (epoch[cur] == tick0 && readyStrips[cur] >= strips);
             } else if (!nxtReady) {
                 // Budget the next map by simulated time, not a 1 s/frame
@@ -664,8 +711,20 @@ struct Renderer {
                     budget=(int)ceil(strips*delta/window);
                     if (budget<1) budget=1;
                 }
+                // Entry or a missed deadline. Keep advection live while
+                // preparing the first future epoch.
+                if (warpSize) budget=warpSize==512 ? strips : 32;
+                else if (fastStep) budget=1; // Wait one draw to distinguish a seek.
                 bakeEpochInto(nxt, tick1, budget);
                 nxtReady = (epoch[nxt] == tick1 && readyStrips[nxt] >= strips);
+            } else if (warpSize && (epoch[2]!=tick1+1 || readyStrips[2]<strips)) {
+                // Time remaining until the currently displayed pair rolls.
+                // Pace t+2 over available draws, reserving one for jitter.
+                double frames=floor((1.-alpha)*epochSec/fmax(1.,delta));
+                int left=epoch[2]==tick1+1 ? strips-readyStrips[2] : strips;
+                int budget=(int)ceil(left/fmax(1.,frames-1.));
+                int floorBudget=warpSize==512 ? 64 : 16;
+                bakeEpochInto(2,tick1+1,budget<floorBudget ? floorBudget : budget);
             }
 
             double liveMod = fmod(time, 86400.0);
@@ -674,7 +733,7 @@ struct Renderer {
             if (curReady && nxtReady) {
                 if (nxtMixTick != tick1) {
                     nxtMixTick = tick1;
-                    nxtMix = (alpha < 0.02f) ? 1.f : 0.125f;
+                    nxtMix = (warpSize || alpha < 0.02f) ? 1.f : 0.125f;
                 } else if (nxtMix < 1.f) {
                     nxtMix = fminf(1.f, nxtMix + 0.125f);
                 }
@@ -685,7 +744,7 @@ struct Renderer {
                 liveGb.replayAdvect[2] = (float)epochSec;
                 liveGb.replayAdvect[3] = alpha;
                 p.orbit[1] = alpha * nxtMix;
-                p.orbit[3] = (float)dynSize / 1536.f;
+                p.orbit[3] = (float)atlas[cur].height / 1536.f;
             } else if (curReady) {
                 nxtMix = 0.f;
                 nxtMixTick = INT64_MIN;
@@ -695,7 +754,7 @@ struct Renderer {
                 liveGb.replayAdvect[2] = -(float)epochSec;
                 liveGb.replayAdvect[3] = alpha;
                 p.orbit[1] = 0.f;
-                p.orbit[3] = (float)dynSize / 1536.f;
+                p.orbit[3] = (float)atlas[cur].height / 1536.f;
             } else {
                 nxtMix = 0.f;
                 nxtMixTick = INT64_MIN;
@@ -782,7 +841,7 @@ struct Renderer {
         const float key[]={p.camera[3],p.style[0],p.layer[2]};
         if (memcmp(key,atlasKey,sizeof key)) {
             memcpy(atlasKey,key,sizeof key);
-            epoch[0]=epoch[1]=INT64_MIN;
+            epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
             readyBucket=INT64_MIN;
         }
         if (request && step.first==asvc_weather::Schedule::preview) {
@@ -994,7 +1053,7 @@ struct Renderer {
             age=0;
             // In static replay mode keep the baked 8192x4096 global atlas cached across scene switches!
             if (!(request && earth && earth->replayMode)) {
-                epoch[0]=epoch[1]=INT64_MIN;
+                epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
                 readyBucket=INT64_MIN;
                 previewEpoch=INT64_MIN;
             }
@@ -1464,7 +1523,7 @@ static void __stdcall drawEvent(int id) {
             renderer.earth->blendedK0=renderer.earth->blendedK1=UINT32_MAX;
             renderer.earth->blendedT=-1.f;
         }
-        renderer.epoch[0]=renderer.epoch[1]=INT64_MIN;
+        renderer.epoch[0]=renderer.epoch[1]=renderer.epoch[2]=INT64_MIN;
         renderer.age=0;
     }
     if (ids[slot]==id) renderer.plume.ids[slot]=renderer.backdrop.ids[slot]=0;

@@ -514,10 +514,10 @@ namespace asvc
             active=GUILayout.Toggle(active,"Clouds enabled");
             bool replay = earthReady && earthReplay && profile.earthWeather && rss;
             if (replay)
-                semanticMap=GUILayout.Toggle(semanticMap,"Show cloud semantics on globe / terrain");
+                semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
             if (replay && semanticMap) {
-                GUILayout.Label("Red = low    Green = middle    Blue = ice");
-                GUILayout.Label("Mixed colours = layers    Dark = clear");
+                GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
+                GUILayout.Label("Orange = broken    White = overcast");
             } else GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
             float reserved = replay ? (semanticMap ? 354 : 327) : 300;
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));

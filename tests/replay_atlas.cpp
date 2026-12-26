@@ -696,27 +696,51 @@ int main(int argc, char** argv) {
                          {-1,0,0,1},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
                          {1.65f,fbSteps,0,0},{1,0,0,12500},{.45f,.5f}};
             if (warpBench) {
-                // Same 50x clock on either side of one simulated second
-                // per frame, plus a stress run with a 1.5 s epoch at 60 Hz.
-                const double steps[]={50./60,50./30,10.};
+                // Exercise repeated 15-minute boundaries and recovery.
+                const double steps[]={50./60,50./30,1000./60,1000./30,10000./60,10000./30};
                 puts("dt tick total_ms setup_ms atlas_ms resolve_ms strips");
-                for (int run=0;run<3;run++) {
-                    int epoch=1+run*4;
-                    benchUT=epoch*900.-.1;
-                    for (int i=0;i<42;i++) renderFrame(view,axes,nullptr);
-                    EXPECT(renderer.nxtMix==1);
+                for (double dt:steps) {
+                    benchUT=ceil((benchUT+1800.)/900.)*900.-.1;
+                    for (int i=0;i<48;i++) renderFrame(view,axes,nullptr);
+                    EXPECT(renderer.nxtMix==1 && !renderer.warpSize);
                     int completed=0;
-                    for (int i=0;i<(run==2 ? 88 : 260);i++) {
-                        benchUT+=steps[run];
+                    int count=dt<5 ? 260 : (int)ceil(3600./dt)+4;
+                    for (int i=0;i<count;i++) {
+                        benchUT+=dt;
                         double ms=0;
                         renderFrame(view,axes,&ms);
-                        EXPECT(ms>=0 && renderer.epoch[epoch&1]==epoch);
-                        int next=renderer.readyStrips[1-(epoch&1)];
-                        EXPECT(next>=completed && next-completed<=(run==2 ? 12 : 4));
+                        int epoch=(int)floor(benchUT/900.), cur=epoch&1;
+                        EXPECT(ms>=0 && renderer.epoch[cur]==epoch && renderer.readyStrips[cur]==256);
+                        int next=renderer.readyStrips[1-cur];
+                        if (dt<5) EXPECT(next>=completed && next-completed<=4);
+                        else {
+                            EXPECT(renderer.epoch[1-cur]==epoch+1);
+                            // First boundary can arrive before prefetch starts.
+                            EXPECT(next==256 || i<(dt<50 ? 8 : 1));
+                            if (next==256) EXPECT(renderer.nxtMix==1);
+                        }
+                        if (dt>5 && i==count-1) {
+                            uint8_t* pixels=nullptr;
+                            EXPECT(readFrame(&pixels));
+                            char name[64];
+                            snprintf(name,sizeof name,"warp_%d.rgba",(int)dt);
+                            saveBuf(name,pixels);
+                            free(pixels);
+                        }
                         completed=next;
-                        printf("%.5f %d %.4f %.4f %.4f %.4f %d\n",steps[run],i,ms,parts[0],parts[1],parts[5],renderer.readyStrips[1-(epoch&1)]);
+                        printf("%.5f %d %.4f %.4f %.4f %.4f %d\n",dt,i,ms,parts[0],parts[1],parts[5],next);
                     }
-                    EXPECT(renderer.nxtMix==1);
+                    for (int i=0;i<48;i++) renderFrame(view,axes,nullptr);
+                    EXPECT(renderer.nxtMix==1 && !renderer.warpSize);
+                    EXPECT(renderer.atlas[0].height==4096 && renderer.atlas[1].height==4096);
+                    if (dt>5) {
+                        uint8_t* pixels=nullptr;
+                        EXPECT(readFrame(&pixels));
+                        char name[64];
+                        snprintf(name,sizeof name,"full_%d.rgba",(int)dt);
+                        saveBuf(name,pixels);
+                        free(pixels);
+                    }
                     fflush(stdout);
                 }
             } else {

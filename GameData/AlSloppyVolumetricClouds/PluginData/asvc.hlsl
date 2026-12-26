@@ -446,10 +446,14 @@ float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx) {
     return a;
 }
 
-// A regional layer is clear through the first code of the UNORM8
-// atlas. Fade in over four more codes so edges move continuously.
+// Regional visible cover proxy. Suppress the faint optical tails of
+// adjacent banks before a local square root can amplify them. A regional
+// average is not a measured sky fraction, especially for translucent ice.
 float layerPresence(float opacity) {
-    return smoothstep(1.0/255, 5.0/255, opacity);
+    return smoothstep(.055, .11, opacity);
+}
+float visibleCover(float opacity) {
+    return saturate(opacity * layerPresence(opacity) * 1.35);
 }
 float regionMask(float3 gn, int level) {
     float4 m = replayAtlasRaw(gn, 12000, level);
@@ -1184,6 +1188,12 @@ float4 bakeReplayAtlas(float3 gn) {
     }
 
     // =================== HONEST PHYSICAL ALPHA + CRISP CUMULUS CORES & SILKY STRATUS ===================
+    // Establish occupied area before optical depth, using the downscaled
+    // ERA5 layer fractions after storm, cell and deck shaping. Do not let
+    // water path alone turn a trace of cloud into a local cloud bank.
+    lowCov *= smoothstep(.025,.10,lowCov);
+    midCov *= smoothstep(.025,.10,midCov);
+    highCov *= smoothstep(.025,.10,highCov);
     float lwpModL = exp(.85 * clamp((crownLow - .48) * 1.6 + .28 * fMeso, -1.2, 1.2));
     float puffFactor = saturate(w1 + w2 + w3 * .80 + polarW * .45);
     float covOptL = lerp(pow(lowCov, 1.05), smoothstep(.04, .64, lowCov), puffFactor * .74);
@@ -3603,9 +3613,15 @@ float4 GlobalAtlas(Raster r) : SV_Target {
         if (t<=0 || t>=1e9 || orbit.w<=0) return 0;
         float3 gn = geographic(normalize(eye.xyz+t*d));
         float3 mask = float3(regionMask(gn,0),regionMask(gn,1),regionMask(gn,2));
-        // Additive RGB layers, with terrain visible beneath the overlay.
-        float3 layers = smoothstep(1.0/255,5.0/255,mask)*(.5+.5*sqrt(mask));
-        return float4(display(.045+.92*layers)*.82,.82);
+        // Combine independently advected layers by their uncovered area.
+        // Only the diagnostic quantizes. Density and orbit use soft gates.
+        float3 f = float3(visibleCover(mask.r),visibleCover(mask.g),visibleCover(mask.b));
+        float cover = 1-(1-f.r)*(1-f.g)*(1-f.b);
+        float3 tint = max(mask.r,max(mask.g,mask.b)) <= .055 ? float3(.025,.045,.085) :
+                      cover < .3125 ? float3(.08,.43,.95) :
+                      cover < .5625 ? float3(.04,.87,.46) :
+                      cover < .9375 ? float3(1,.52,.04) : float3(.97,.97,1);
+        return float4(display(tint)*.88,.88);
     }
 #endif
     float lon = (r.uv.x - .5) * 6.28318530718;

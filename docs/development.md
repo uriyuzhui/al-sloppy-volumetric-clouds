@@ -95,14 +95,26 @@ python tests/check_semantics.py .build/runs/layers/replay
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr warp --warp --shader-cache .build/shader_cache
 ```
 
-The warp harness preloads both maps, crosses an epoch and prints per-frame
-GPU timings. Compare maxima and p95 separately. A short spike may disappear
-from p95. Clock steps of 50/60 and 50/30 seconds model 50x at 60 and 30 FPS.
-The 10 second step is a stress case. The harness does not model KSP CPU time.
+The warp harness preloads both maps, prints GPU timings at 50x, 1,000x
+and 10,000x assuming 60 and 30 FPS, then pauses to verify full resolution.
+The faster cases cross multiple boundaries. Inspect both maxima and p95.
+This harness excludes KSP CPU time. The scheduler uses actual simulation
+seconds per render. After two fast steps, the scheduler reduces future
+atlases to 2048x1024 at 8 seconds per render and 1024x512 at 80 seconds
+per render. Both retain the same 900 s epochs.
+A third slot prepares the following epoch while the current pair is visible.
+Only completed maps are displayed. After three frames below 5 simulation
+seconds per render the full-resolution rebuild begins.
+A missing future map uses the current epoch advected to the live time.
 
-The overlay projects the advected 12 km masks onto the reference globe or
-visible terrain. An opacity at or below one UNORM8 code is clear. The next
-four codes fade in. The renderer gates cloud layers before adding local detail.
+The overlay projects 12 km filtered layer masks onto the reference globe
+or visible terrain. Each layer uses a smooth opacity gate from .055 to
+.11. Its estimated visible fraction is the gated opacity times 1.35,
+clamped to one. The diagnostic combines independently advected fractions
+as one minus the product of their clear fractions. Clear requires all
+three gates to be zero. The remaining classes split at 2.5/8, 4.5/8
+and 7.5/8. These approximate visible cover and can
+underestimate translucent cloud. Only the map quantizes.
 This is a column diagnostic. Slanted rays can see neighbouring clouds, and
 their shadows can fall in clear areas. Filtered samples do not bound the
 density between ray samples, so do not skip a long segment on that basis.
