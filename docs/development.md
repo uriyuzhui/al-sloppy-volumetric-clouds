@@ -102,12 +102,20 @@ in a slow view. Timing is advisory. A 60 FPS game has 16.67 ms for all work.
 
 ## Scaled-space solar glare
 
-With `stage = 0`, map view and the tracking station composite clouds at
-`BeforeForwardAlpha`. Opaque depth is available and Scatterer's transparent
-sunflare (queue 3100) draws afterward. Local flight stays at
-`AfterForwardAlpha`. Use stage 4 to reproduce the old map ordering.
+Map view, tracking station and local flight use `AfterForwardAlpha` by default.
+RSSVE can overwrite earlier map draws, including the regional cover overlay.
+At `stage = 0` the scaled camera defers Scatterer's Sun mesh until just after
+the cloud composite. Stage 4 leaves the original transparent flare draw in
+place. Missing or incompatible hooks fall back to that ordering.
 
-Check the selected camera and stage in KSP.log. With RSSVE and Scatterer,
+Check daylight clouds and regional cover first, including a map-to-flight
+round trip. Use an off-center globe to make vertical inversion obvious. Check
+the selected camera and stage in KSP.log. With the Scatterer Sun hook active,
+forward map rendering uses the same vertical sign as deferred rendering.
+Compare automatic orientation with both explicit signs at 1× and 8× startup.
+Leave `flipY = 0` for the normal flight/map transition.
+
+With RSSVE and Scatterer,
 compare stages 0 and 4 at a fixed partial eclipse near 8,500 km and 60° FOV.
 Watch the lower limb as the Sun emerges. The halo should remain smooth over
 cloud detail. Check a sunlit globe for haze, orbit lines and labels, then
@@ -333,4 +341,4 @@ The source grid, wind advection and synthetic texture frequencies use Earth coor
 
 Camera 00 submits the equivalent clip distances from Unity's reversed-Z GPU projection. For perspective projection, depth is `m23 / viewDistance - m22`. Using the nominal far plane can shift the apparent ground by kilometres because the matrix coefficients have already been rounded. Recover `near = m23 / (1 + m22)` and `far = m23 / m22` for the existing shader. A zero m22 denotes an infinite far plane.
 
-Check with a Kerbin orbiter at 160 km, 56.74° vertical FOV, looking 64.17° down and 33° east of north over KSC. Compare divisor 2 and 1 across the coast, then reverse the pan and hold for 40 frames. At a shallower 39.53° depression, verify that the cloud limb follows the terrain. Test both a single-sample start and an 8× MSAA start followed by disabling MSAA during flight. Automatic orientation follows the stock flight camera's initial MSAA state. A nonzero `flipY` overrides it. RSS, scaled map and menu cameras retain their existing selection.
+Check with a Kerbin orbiter at 160 km, 56.74° vertical FOV, looking 64.17° down and 33° east of north over KSC. Compare divisor 2 and 1 across the coast, then reverse the pan and hold for 40 frames. At a shallower 39.53° depression, verify that the cloud limb follows the terrain. Test both a single-sample start and an 8× MSAA start followed by disabling MSAA during flight. Automatic orientation follows the stock flight camera's initial MSAA state. A nonzero `flipY` overrides it. Test the scaled camera separately using the procedure above.
