@@ -204,13 +204,6 @@ namespace asvc
         static readonly CameraEvent[] Stages = { CameraEvent.AfterForwardAlpha,
             CameraEvent.BeforeImageEffects, CameraEvent.AfterEverything, CameraEvent.AfterSkybox,
             CameraEvent.AfterForwardAlpha };
-        // Scatterer's scaled-space sunflare is a transparent mesh (queue 3100).
-        // Keep opaque planet depth, then let Unity draw the flare over the clouds.
-        static CameraEvent CloudStage(bool scaled, int configured)
-        {
-            return scaled && configured == 0 ? CameraEvent.BeforeForwardAlpha : Stages[configured];
-        }
-
         CameraEvent stage;
         readonly float[] frame = new float[36];
         readonly float[] axes = new float[12];
@@ -290,6 +283,8 @@ namespace asvc
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
+                Camera.onPreRender += DrawMapFlare;
+                Camera.onPostRender += RestoreMapFlare;
                 Debug.Log(Prefix + "Ready. Alt+C toggles clouds. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
@@ -1000,11 +995,13 @@ namespace asvc
                 stockCamera = cam;
                 stockInverted = cam.allowMSAA && QualitySettings.antiAliasing > 1;
             }
+            if (scaled) FindMapFlare(cam);
             float flip = profile.flip;
             if (flip == 0)
             {
                 bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
-                    (stockFlight && stockInverted && cam.actualRenderingPath == RenderingPath.Forward);
+                    (cam.actualRenderingPath == RenderingPath.Forward &&
+                     ((stockFlight && stockInverted) || (scaled && mapHook!=null)));
                 flip = inverted ? -1 : 1;
             }
             Put(8, (basis * t.up) * (tan * flip), far * units);
@@ -1012,7 +1009,7 @@ namespace asvc
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
             SetWeather(time,scaled,hold);
-            CameraEvent drawStage = CloudStage(scaled, profile.stage);
+            CameraEvent drawStage = Stages[profile.stage];
             if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));
@@ -1047,7 +1044,7 @@ namespace asvc
                 SubmitWeather(time,body.GetInstanceID());
             }
             else Native.Submit(sequence,frame);
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage);
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,scaled && profile.stage==0);
         }
 
         void SetWeather(double time,bool scaled,bool hold)
@@ -1073,6 +1070,88 @@ namespace asvc
         float nextFlareSearch;
         bool flareAttached;
 
+        static MonoBehaviour SunHook(Camera cam, out MonoBehaviour flare)
+        {
+            foreach (MonoBehaviour hook in cam.GetComponents<MonoBehaviour>())
+            {
+                if (hook==null || !hook.isActiveAndEnabled ||
+                    hook.GetType().FullName!="Scatterer.SunflareCameraHook") continue;
+                var field=hook.GetType().GetField("flare");
+                flare=field==null ? null : field.GetValue(hook) as MonoBehaviour;
+                if (flare==null) continue;
+                var source=flare.GetType().GetField("source");
+                if (source!=null && (source.GetValue(flare) as CelestialBody)==Planetarium.fetch.Sun)
+                    return hook;
+            }
+            flare=null;
+            return null;
+        }
+
+        MonoBehaviour mapHook;
+        MeshRenderer mapRenderer;
+        MeshFilter mapFilter;
+        Camera mapCamera, suppressedCamera;
+        CommandBuffer mapPass;
+        bool mapFlareLogged;
+        float nextMapSearch;
+
+        // RSSVE can cover the entire globe during transparency. Leave clouds
+        // after that pass and defer only Scatterer's scaled Sun mesh. Its hook
+        // still updates the material before rendering and clears it afterwards.
+        void FindMapFlare(Camera cam)
+        {
+            if (mapCamera!=cam || Time.realtimeSinceStartup>=nextMapSearch)
+            {
+                mapCamera=cam;
+                nextMapSearch=Time.realtimeSinceStartup+2;
+                MonoBehaviour flare;
+                mapHook=SunHook(cam,out flare);
+                var field=flare==null ? null : flare.GetType().GetField("sunflareGameObject",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic);
+                var obj=field==null ? null : field.GetValue(flare) as GameObject;
+                mapRenderer=obj==null ? null : obj.GetComponent<MeshRenderer>();
+                mapFilter=obj==null ? null : obj.GetComponent<MeshFilter>();
+            }
+        }
+
+        void QueueMapFlare(Camera cam)
+        {
+            if (mapHook==null || !mapHook.isActiveAndEnabled || mapRenderer==null ||
+                !mapRenderer.enabled || !mapRenderer.gameObject.activeInHierarchy ||
+                (cam.cullingMask & (1<<mapRenderer.gameObject.layer))==0 || mapFilter==null) return;
+            Mesh mesh=mapFilter.sharedMesh;
+            Material material=mapRenderer.sharedMaterial;
+            if (mesh==null || material==null || mesh.subMeshCount!=1) return;
+            suppressedCamera=cam;
+            mapRenderer.enabled=false;
+        }
+
+        // Recording at pre-cull captures Scatterer's cleared material. Record
+        // after its camera hook updates the current Sun position and visibility.
+        void DrawMapFlare(Camera cam)
+        {
+            if (suppressedCamera!=cam || mapRenderer==null || mapFilter==null) return;
+            if (mapPass==null) mapPass=new CommandBuffer { name="ASVC / scaled Sun flare" };
+            mapPass.Clear();
+            mapPass.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            mapPass.DrawMesh(mapFilter.sharedMesh,mapRenderer.localToWorldMatrix,mapRenderer.sharedMaterial);
+            cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            if (!mapFlareLogged)
+            {
+                Debug.Log(Prefix+"Scaled Sun flare queued after clouds");
+                mapFlareLogged=true;
+            }
+        }
+
+        void RestoreMapFlare(Camera cam)
+        {
+            if (ReferenceEquals(suppressedCamera,null) || suppressedCamera!=cam) return;
+            if (mapRenderer!=null) mapRenderer.enabled=true;
+            if (cam!=null && mapPass!=null) cam.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            suppressedCamera=null;
+        }
+
         // Scatterer clears this per-camera target after rendering. Its
         // public hook is optional, so stock games need no Scatterer DLL.
         void PrepareFlare(Camera cam)
@@ -1081,21 +1160,10 @@ namespace asvc
             {
                 flareCamera=cam;
                 nextFlareSearch=Time.realtimeSinceStartup+2;
-                RenderTexture found=null;
-                foreach (MonoBehaviour hook in cam.GetComponents<MonoBehaviour>())
-                {
-                    if (hook==null || !hook.isActiveAndEnabled ||
-                        hook.GetType().FullName!="Scatterer.SunflareCameraHook") continue;
-                    var field=hook.GetType().GetField("flare");
-                    var flare=field==null ? null : field.GetValue(hook) as MonoBehaviour;
-                    if (flare==null) continue;
-                    var source=flare.GetType().GetField("source");
-                    var map=flare.GetType().GetField("extinctionTexture");
-                    if (source==null || map==null ||
-                        (source.GetValue(flare) as CelestialBody)!=Planetarium.fetch.Sun) continue;
-                    found=map.GetValue(flare) as RenderTexture;
-                    break;
-                }
+                MonoBehaviour flare;
+                SunHook(cam,out flare);
+                var map=flare==null ? null : flare.GetType().GetField("extinctionTexture");
+                RenderTexture found=map==null ? null : map.GetValue(flare) as RenderTexture;
                 if (!ReferenceEquals(found,extinction))
                 {
                     ReleaseFlare();
@@ -1117,7 +1185,7 @@ namespace asvc
             extinction=null;
         }
 
-        void Attach(Camera cam,bool flight,CameraEvent drawStage)
+        void Attach(Camera cam,bool flight,CameraEvent drawStage,bool mapFlare=false)
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
@@ -1127,6 +1195,7 @@ namespace asvc
             if (flight && drawStage!=CameraEvent.AfterSkybox) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
+            if (mapFlare) QueueMapFlare(cam);
             stage = drawStage;
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
@@ -1135,6 +1204,7 @@ namespace asvc
         void Detach(Camera cam)
         {
             if (attached != cam) return;
+            RestoreMapFlare(cam);
             if (cam != null) cam.RemoveCommandBuffer(stage, buffer);
             if (flareAttached && cam!=null) cam.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha,flarePass);
             flareAttached=false;
@@ -1147,9 +1217,12 @@ namespace asvc
                 ApplicationLauncher.Instance.RemoveModApplication(button);
             if (icon!=null) Destroy(icon);
             Camera.onPreCull -= Prepare;
+            Camera.onPreRender -= DrawMapFlare;
+            Camera.onPostRender -= RestoreMapFlare;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
             if (flarePass!=null) flarePass.Release();
+            if (mapPass!=null) mapPass.Release();
             ReleaseFlare();
             ReleaseExhaust();
         }
