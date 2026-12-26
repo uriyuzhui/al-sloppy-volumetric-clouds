@@ -239,3 +239,17 @@ measures the 99th percentile change in residual after reprojection to the previo
 camera, excluding newly visible pixels. Frame zero has no predecessor.
 These are diagnostic proxies. Inspect matched crops for edge displacement,
 blur and noise before interpreting a lower score as an improvement.
+
+## Scaled-space solar glare
+
+With `stage = 0`, map view and the tracking station composite clouds at
+`BeforeForwardAlpha`. Opaque depth is available and Scatterer's transparent
+sunflare (queue 3100) draws afterward. Local flight stays at
+`AfterForwardAlpha`. Use stage 4 to reproduce the old map ordering.
+
+Check the selected camera and stage in KSP.log. With RSSVE and Scatterer,
+compare stages 0 and 4 at a fixed partial eclipse near 8,500 km and 60° FOV.
+Watch the lower limb as the Sun emerges. The halo should remain smooth over
+cloud detail. Check a sunlit globe for haze, orbit lines and labels, then
+return to flight. A flat bright background in the native renderer cannot
+test Unity's transparent pass ordering.
