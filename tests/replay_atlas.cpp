@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
     const char* snapPath = argc>1 ? argv[1] : ".build/replay/snapshot_720x360.bin";
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
-    bool leoOnly = false, kerbin = false;
+    bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
@@ -237,6 +237,8 @@ int main(int argc, char** argv) {
     for (int ai = 3; ai < argc; ++ai) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
+        else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--perturb-profile")) { perturbProfile = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
@@ -335,6 +337,46 @@ int main(int argc, char** argv) {
         CreateDirectoryA(tmp, nullptr);
     }
 
+    if (morphology) {
+        // Same weather and sun for each altitude. Use separate processes for
+        // the two planets so atlas, wind and history start in the same state.
+        EXPECT(isV2);
+        float axes[12], eyeDir[3];
+        geoBasis(kerbin ? 99.44238f : -80.657f, kerbin ? -.09724f : 28.549f, axes,eyeDir);
+        axes[3]=kerbin ? 2700 : 3000;
+        axes[7]=kerbin ? 5550 : 11500;
+        axes[11]=kerbin ? 9150 : 22000;
+        double ut=kerbin ? 0 : 6*86400+14*3600+37*60+10;
+        float radius=kerbin ? 600000 : 6371000;
+        float y=.54f, x=y*fbW/fbH;
+        auto pose=[&](float alt,float pitch,float yaw) {
+            float sp=sinf(pitch*.017453293f), cp=cosf(pitch*.017453293f);
+            float sy=sinf(yaw*.017453293f), cy=cosf(yaw*.017453293f);
+            Params p={{radius+alt,0,0,radius},{0,-sy*x,cy*x,.1f},
+                {cp*y,-sp*cy*y,-sp*sy*y,3000000},{sp,cp*cy,cp*sy,0},
+                {.58f,.48f,.66f,.5f},{kerbin?1550.f:1350.f,kerbin?5550.f:6900.f,
+                 kerbin?.45f:.36f,kerbin?.0026f:.0017f},
+                {kerbin?1.f:1.65f,fbSteps,float(fmod(ut,21600.)*(6.283185307/21600.)),0},
+                {fbDiv,0,kerbin?.85f:0.f,kerbin?8950.f:12500.f},{kerbin?.8f:.45f,.65f}};
+            if (perturbProfile) {
+                p.layer[0]=450; p.layer[1]=3600; p.layer[2]=.92f;
+                p.options[3]=7200; p.style[2]=2.7f;
+            }
+            return p;
+        };
+        snprintf(out,sizeof out,"%s/warm.rgba",outDir);
+        EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
+        struct View { const char* name; float height,pitch,yaw; int settle; };
+        View views[]={{"below",300,12,0,16},{"inside",1800,0,0,16},
+            {"above",7400,-25,0,16},{"turn",7400,-25,8,0},{"return",7400,-25,0,0},
+            {"held",7400,-25,0,16},{"transition",kerbin?52000.f:181000.f,-35,0,16},
+            {"orbit",kerbin?160000.f:320000.f,-45,0,16}};
+        for (auto v:views) {
+            snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
+            EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true));
+        }
+        return 0;
+    }
     if (kerbin) {
         // Fixed weather isolates orbital visibility from cloud motion. Cover
         // flight at divisor two and the single-pass scaled map separately.

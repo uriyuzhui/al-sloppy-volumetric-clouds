@@ -116,6 +116,33 @@ test Unity's transparent pass ordering.
 
 ## Replay diagnostics
 
+### Comparing flight morphology
+
+Run the offscreen fixture once per body and variant. Keep the resolution,
+camera sequence, replay stream and time fixed. The example uses Cape weather
+on RSS. Add `--kerbin` to both captures for the stock home world. Use a fresh
+output directory for each run.
+
+```powershell
+$snap = '.build/replay/earth_1962_1963.asvr'
+$path = '.build/runs/morphology'
+$common = @('--morphology','--res','960x540','--shader-cache','.build/shader_cache')
+.build/replay_atlas.exe $snap standard @common --out-dir "$path/standard"
+.build/replay_atlas.exe $snap reference @common --steps 128 --divisor 1 --out-dir "$path/reference"
+.build/replay_atlas.exe $snap changed @common --perturb-profile --out-dir "$path/changed"
+python tests/morphology.py "$path/controls" "$path/standard" "$path/changed" --identical
+python tests/morphology.py "$path/quality" "$path/standard" "$path/reference"
+```
+
+Compare baseline and candidate directories with the same Python command.
+Inspect overview.png and crops.png at native size. Look for gaps, repeated
+shapes, abrupt changes through the volume-to-orbit transition and differences
+between the return from the pan and the settled view. The 1,800 m view can
+be clear when the weather moves the deck elsewhere. The planet background
+is synthetic. Use the flight benchmarks for timing and real atmosphere checks.
+
+### Regional coverage and warp
+
 Use the annual stream and the same shader cache as the Cape tests. Both
 diagnostics are opt-in. The in-game semantics toggle uses internal view 6
 without changing the profile or the existing diagnostic numbers.
