@@ -153,6 +153,31 @@ the replay decoder and shader without sampling a real weather event.
   `--measure-holds` measures 48 frames after warmup on the standard settled
   poses. Keep GPU timing runs separate from visual captures.
 
+### Fair-weather cumulus fields
+
+The near-field replay shader uses the residual cumulus weight, low
+cloud supply and available depth. It suppresses these thermals in
+deep convection, rain shields and dense decks. A slowly varying field
+in the advected geographic frame controls local spacing. A world-space
+lookup in the existing blue-noise tile ranks candidate centres within
+that field. Bind the tile before lighting and transmission so the sun
+and camera see the same clouds. The flight view deliberately leaves
+more openings than the regional cover fraction alone would suggest.
+This adjustment leaves the replay data and orbital atlas unchanged.
+
+Each centre supports two broad lobes with continuously varying rise,
+spread and offset. Indirect daylight softens shaded sides, with less
+fill at the base, in cast shadows and on bright surfaces. This is an
+approximation using the existing optical depth and sky probes.
+
+Run `python tests/isolated_clouds.py --render --body kerbin --case cu-sparse --case cumulus --case cu-developing`.
+Alongside the usual views, these cases produce three vertical views
+from 12.4 km (`over`, `north`, `south`), a low view (`road`) and an oblique
+view (`elevated`). Compare several locations because a single frame
+can fall in a large opening. For GPU timings, pass `--cu-field` and
+`--measure-holds` directly to the replay harness with a synthetic ASVR
+file. Each pose settles for 24 frames before the 48 timed frames.
+
 ### One fair-weather cumulus
 
 Run `python tests/isolated_clouds.py --case single-cu --render --body kerbin`

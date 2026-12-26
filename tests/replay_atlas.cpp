@@ -328,7 +328,7 @@ int main(int argc, char** argv) {
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
-    bool singleCu = false;
+    bool singleCu = false, cuField = false;
     uint32_t cuSeed=0;
     float cuLobes=0, cuDensity=0;
     float edgeStrength = -1;
@@ -351,6 +351,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
+        else if (!strcmp(argv[ai], "--cu-field")) { morphology = isolated = cuField = true; }
         else if (!strcmp(argv[ai], "--cu-seed")) {
             char* end=nullptr;
             EXPECT(ai+1<argc);
@@ -422,6 +423,7 @@ int main(int argc, char** argv) {
 
     Harness H;
     EXPECT(edgeStrength<0 || singleCu);
+    EXPECT(!cuField || (!singleCu && !towersOnly));
     EXPECT(singleCu || (!cuSeed && !cuLobes && !cuDensity));
     H.sky=isolated;
     EXPECT(H.init());
@@ -541,6 +543,29 @@ int main(int argc, char** argv) {
         snprintf(out,sizeof out,"%s/warm.rgba",outDir);
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };
+        if (cuField) {
+            // A single window can fall entirely inside an opening. Keep the
+            // same synthetic weather and vary only the geographic frame.
+            struct FieldView { const char* name; float lon,lat,height,pitch,yaw; };
+            const FieldView fieldViews[]={
+                {"over",0,0,12400,-90,0},{"north",42,38,12400,-90,0},
+                {"south",73,-41,12400,-90,0},{"road",0,0,110,15,65},
+                {"elevated",0,0,3100,-13,25}};
+            for (const auto& v:fieldViews) {
+                // A geographic teleport can leave the camera pose identical.
+                // Signal a cut so no history or light volume crosses sites.
+                H.frameId += 10;
+                geoBasis(v.lon,v.lat,axes,eyeDir);
+                axes[3]=kerbin?2700:3000;
+                axes[7]=kerbin?5550:11500;
+                axes[11]=kerbin?9150:22000;
+                snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
+                EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,
+                                        24,out,&ms,nullptr,true,measureHolds?48:1));
+                if (measureHolds) printf("HOLD %s 48 %.4f\n",v.name,ms);
+            }
+            return 0;
+        }
         if (singleCu) {
             Thermal thermal(cuSeed);
             if (cuLobes) thermal.state.x=cuLobes;

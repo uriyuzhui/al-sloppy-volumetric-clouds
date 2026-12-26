@@ -101,6 +101,11 @@ def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, 
         subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
     from PIL import Image
     poses = ["base", "side", "bank", "summit", "overhead", "ice"]
+    if name == "cumulus" or name.startswith("cu-"):
+        cmd[cmd.index("--isolated")] = "--cu-field"
+        with (folder / "field.log").open("w") as log:
+            subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+        poses.extend(["over", "north", "south", "road", "elevated"])
     if single:
         poses = ["front", "quarter", "profile", "back", "reverse", "top", "down", "up"]
     if name == "towers":

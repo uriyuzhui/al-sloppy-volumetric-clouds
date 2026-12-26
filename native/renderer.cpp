@@ -1056,6 +1056,9 @@ struct Renderer {
         ctx->PSSetConstantBuffers(0,1,&constants.p);
         ctx->PSSetSamplers(0,1,&sampler.p);
         ctx->PSSetShaderResources(0,1,&noise.p);
+        // Replay cumulus uses a world-space lookup during LightSlice and
+        // Transmission as well as March. Bind it before any of those passes.
+        ctx->PSSetShaderResources(20,1,&blueNoise.p);
         ctx->PSSetShaderResources(last.SampleDesc.Count>1 ? 2 : 1,1,&depthView.p);
         asvc_weather::Schedule pending;
         asvc_weather::Schedule::Step step;
@@ -1470,7 +1473,6 @@ struct Renderer {
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
             ID3D11ShaderResourceView* lightView=useLight ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
-            ctx->PSSetShaderResources(20,1,&blueNoise.p);
             if (stride>1) {
                 UINT rows=zoomColumns ? rh : (rh+stride-1)/stride;
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float(rows),0,1};

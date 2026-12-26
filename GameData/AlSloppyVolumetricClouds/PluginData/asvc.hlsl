@@ -1457,6 +1457,10 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics) {
     // The atlas has already applied its own optical response to coverage.
     float3 water = float3(liquid,liquid+.28*frozen,liquid+.28*state.x);
     optics.xyz = .43+1.14*water/(water+.055);
+    // The residual low regime shares the column with the other layers.
+    float thermal = w2*(1-smoothstep(.12,.53,deepConv))*(1-shield)
+                  *(1-smoothstep(.72,.95,layers.r));
+    optics.w = smoothstep(.38,.62,thermal+.34*bank+.22*pockets);
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);
@@ -1480,7 +1484,8 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics) {
 // Interpolate vertical state at the same weather anchors as coverage.
 // Row 0 holds coverage, stability, base and mid coverage. Row 1 carries
 // normalized low thickness, sheet affinity, convection and cellular relief.
-// Row 2 carries low, middle and convective extinction multipliers.
+// Row 2 carries low, middle and convective extinction multipliers
+// and the replay fair-weather cumulus weight.
 typedef float3x4 FlightWeather;
 FlightWeather weather(float3 p) {
     float4 profile = 0;
@@ -1758,6 +1763,84 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 float singleCumulus(float3 p, float depthKm, float fine, float cone);
 float3 singleCumulusLight(float3 c, float height, float sky, float tau, float day);
 #endif
+#ifdef ASVC_REPLAY
+// Sample a warped shell of thermal centres in the advected low-level
+// frame. Height never changes which root owns the updraft.
+float replayCumulus(float3 low, float3 offset, float z, float supply, float fine, float cone) {
+    if (z>1.53) return 0;
+    float3 normal=normalize(low);
+    float3 root=normal*(eye.w/(4560*style.x));
+    float4 bank=noise3(root*.035);
+    float3 site=root+1.60*(bank.abr-.5)+float3(.42,.14,.65);
+    // Nearest of two staggered lattices gives each root a compact
+    // neighbourhood without aligning whole rows at the equator.
+    float3 d=frac(site)-.5;
+    float3 corner=(step(0,d)*2-1)*.5;
+    float3 delta=d-step(.75,dot(abs(d),float3(1,1,1)))*corner;
+    float3 tile=round(2*(site-delta));
+    // Use the world tile for the blue-noise lookup, never the pixel or
+    // frame. This sample must agree for view, lighting and shadow rays.
+    int3 id=int3(tile);
+    float2 rank=blueNoise.Load(int3((id.xy+id.z*int2(3,5))&63,0));
+    // Sample a continuous envelope in the advected cumulus frame.
+    // Shape and spacing stay fixed as the amount of cloud changes.
+    float4 patch=noise3(tile*.012+float3(.36,.19,.71));
+    float contour=smoothstep(.27,.69,.60*patch.a+.40*patch.b);
+    float fill=smoothstep(.31,.68,supply);
+    // Thin whole roots to leave larger openings. Ramp the last few
+    // percent so a replay transition never switches an entire puff on.
+    float keep=.30*(.57+.43*fill)*(.45+.92*contour)-rank.x;
+    if (keep<=0) return 0;
+    float4 pick=noise3((tile+.5)/128);
+    float3 rnd=frac(float3(pick.br,rank.y)*33.17)-.5;
+    float3 cell=delta;
+    delta+=rnd*.175;
+    float plane=dot(normal,delta);
+    float vigor=saturate(.44+.97*(pick.a-.5)+.75*(bank.g-.48)+.61*rnd.y);
+    float width=frac(pick.g*17.6);
+    float radius=.098+.20*fill+.144*width+.071*vigor;
+    radius*=smoothstep(.22,.44,supply+.15*rnd.z)*smoothstep(0,.082,keep);
+    float extent=radius*radius-1.26*plane*plane;
+    if (extent<.005) return 0;
+    float height=(.40+1.04*vigor)*smoothstep(.002,.071,extent);
+    if (z>height*1.13) return 0;
+    float3 along=cross(normal,rnd);
+    along*=rsqrt(max(1e-9,dot(along,along)));
+    float2 xy=float2(dot(delta,along),dot(delta,cross(normal,along)))*rsqrt(extent);
+    float t=z/height;
+    float3 a=float3(xy,t);
+    a.y+=(.32+1.25*rnd.z)*a.x*a.x*(1-t);
+    // Broad folds shape both lobes. Only erode the outer edge at
+    // high frequency to avoid scattering detached tufts around it.
+    float3 uv=(low/(16900*style.x)+offset)*1.28;
+    float4 n=noise3(uv);
+    float4 m=noise3(uv*2.63+.067*n.bra);
+    a+=float3(.26,.28,.14)*(n.abr-.5)+.068*(m.gbr-.5);
+    float x=.81*rnd.x;
+    a.xy*=1+.23*smoothstep(.32,.94,t);
+    a.xy-=float2(x,.3*rnd.z)*.42*t;
+    // Two overlapping broad updrafts. The second can flatten into
+    // the base or rise almost level with the first.
+    float head=length((a-float3(x,.28*rnd.z,.42))*float3(1.31,1.48,1.72));
+    float arm=length((a-float3(x>0?-.36:.36,.11,.13+.32*width))*
+                     float3(1.45,1.58,lerp(4.11,1.83,width)));
+    float mass=1-min(head,arm);
+    if (mass<-.35) return 0;
+    float4 l=noise3(uv*5.1+.067*m.abr);
+    mass+=.42*(m.g-.47)+.25*(m.r-.49)+.24*(l.g-.47)+.11*(l.r-.49);
+    [branch] if (fine>0 && abs(mass)<.25) {
+        float4 skin=noise3(uv*14.5+.10*l.bra);
+        mass+=fine*(.19*(skin.g-.49)+.1*(skin.r-.50)-.015);
+    }
+    float edge=max(.065,cone*2);
+    // Fade before crossing any square or diagonal cell face.
+    float3 dist=abs(cell);
+    float border=max(max(dist.x,max(dist.y,dist.z)),dot(dist,float3(2,2,2))/3);
+    return smoothstep(-edge,edge,mass)*smoothstep(.015,.12,z+.065*(n.a-.5))*
+        (1-smoothstep(.94,1.13,t))*(1-smoothstep(.409,.50,border))*(1.3+1.6*vigor);
+}
+#endif
+
 float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_SINGLE_CUMULUS
     return singleCumulus(p,parcel[1].x*(layer.y-layer.x)*.001,fine,cone)*parcel[2].x;
@@ -1805,10 +1888,11 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     pL = flightAdvectLow(p);
     pM = flightAdvectMid(p);
 #endif
-    float3 q = pL / (16900*style.x);
+    float3 offset = 0;
 #ifdef ASVC_EARTH
-    if (temporal.w>0) q += earthOffset(up);
+    if (temporal.w>0) offset = earthOffset(up);
 #endif
+    float3 q = pL / (16900*style.x) + offset;
     if (hasMid) {
         float3 qM = pM / (16900*style.x);
 #ifdef ASVC_EARTH
@@ -1851,6 +1935,17 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     }
     if (!hasLow) return tower;
     h = hLow;
+#ifdef ASVC_REPLAY
+    // In mixed weather fade only the low layer. A peak in one mode
+    // must not add extinction to the other mode or dim upper clouds.
+    float weight=temporal.w>0 ? saturate(parcel[2].w) : 0;
+    [branch] if (weight>0) {
+        float cu=replayCumulus(geographic(pL),offset,
+                                h/parcel[1].x,w.x,fine,cone);
+        tower=max(tower,cu*weight*parcel[2].x);
+        if (weight>=1) return tower;
+    }
+#endif
     // Pull some of a cumulus crown down into its supporting stem.
     float stem = (1-w.y)*smoothstep(.23,.63,w.x);
     float3 main = q + normalize(pL)*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
@@ -1942,7 +2037,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float solid = max(stratus*continuity,layer.z*interiorSheet);
     float u = (h-bottom)/(crown-bottom);
     float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a)*parcel[2].x;
-    [branch] if (solid>=1) return max(tower,slab);
+    [branch] if (solid>=1) return max(tower,slab*(1-weight));
 #endif
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
 #ifdef ASVC_REPLAY
@@ -2024,7 +2119,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
     float cloudMass = bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3);
 #ifdef ASVC_REPLAY
-    cloudMass = lerp(cloudMass*parcel[2].x,slab,solid);
+    cloudMass = lerp(cloudMass*parcel[2].x,slab,solid)*(1-weight);
 #endif
     return max(tower,cloudMass);
 }
@@ -2356,6 +2451,15 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     c += float3(.087,.070,.048)*smoothstep(.14,.95,h)*exp(-.36*tau)*(1-warm);
 #ifdef ASVC_SINGLE_CUMULUS
     c = singleCumulusLight(c,length(p)-eye.w,sky,tau,day);
+#endif
+#if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS)
+    // Soft daylight scattered back out of shallow thermals. Keep the
+    // direct beam, cloud transmission and ground shadows intact.
+    float rise=(h-w[0].z)/max(.01,w[1].x);
+    float cu=(temporal.w>0 ? saturate(w[2].w) : 0)*smoothstep(-.03,.07,rise)*(1-smoothstep(1.08,1.51,rise));
+    float sideLight=lerp(.14,1,smoothstep(.04,.47,rise));
+    float indirect=cu*sideLight*(1-warm)*smoothstep(.21,2.3,tau);
+    c+=float3(.29,.30,.33)*indirect*(1-smoothstep(.40,.95,c.g))*saturate(.57+.43*sky-.61*cast);
 #endif
     // Diffuse return from a mixed land/ocean surface. Exposed bases
     // see the ground, while intervening cloud absorbs the return path.
