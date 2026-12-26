@@ -386,6 +386,173 @@ int main(int argc, char** argv) {
         printf("SampleAtmosphere Eq:   uL=%.1f vL=%.1f uH=%.1f vH=%.1f RH=%.2f rain=%.3f T2m=%.1fK RHu=%.2f\n",
                atmEq[0], atmEq[1], atmEq[2], atmEq[3], atmEq[4], atmEq[5], atmEq[6], atmEq[7]);
 
+        // --- Fixture 1: Steady 1x flight stride >= 2 & Paused flight GPU reuse ---
+        {
+            float axesCp[12], edCp[3];
+            geoBasis(-80.66f, 28.55f, axesCp, edCp);
+            double pr2 = -12.0 * (3.141592653589793 / 180.0);
+            float sp2 = (float)sin(pr2), cp2 = (float)cos(pr2);
+            Params pSteady={{6371000+2600.f,0,0,6371000},{0,0,.96f,.1f},{cp2*.54f,-sp2*.54f,0,3000000.f},
+                            {sp2,cp2,0,0.f},{.58f,.48f,.66f,.55f},{1350,6900,.36f,.0017f},
+                            {1.65f,32,0,0},{2.f,0,.75f,12500},{.45f,.65f}};
+            D3D11_TEXTURE2D_DESC tdS={};
+            tdS.Width=1280; tdS.Height=720; tdS.MipLevels=tdS.ArraySize=tdS.SampleDesc.Count=1;
+            tdS.Format=DXGI_FORMAT_R8G8B8A8_UNORM; tdS.BindFlags=D3D11_BIND_RENDER_TARGET;
+            Ref<ID3D11Texture2D> sS, dS; Ref<ID3D11RenderTargetView> rtvS; Ref<ID3D11DepthStencilView> dsvS;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&tdS,nullptr,&sS.p)));
+            EXPECT(SUCCEEDED(H.device->CreateRenderTargetView(sS.p,nullptr,&rtvS.p)));
+            tdS.Format=DXGI_FORMAT_D24_UNORM_S8_UINT; tdS.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&tdS,nullptr,&dS.p)));
+            EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(dS.p,nullptr,&dsvS.p)));
+            const float bgS[]={.06f,.16f,.30f,1.f};
+            auto stepFrame=[&](const Params& pp, double ut, double* outT) {
+                H.ctx->OMSetRenderTargets(1,&rtvS.p,dsvS.p);
+                if (outT) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
+                H.ctx->ClearRenderTargetView(rtvS.p,bgS);
+                H.ctx->ClearDepthStencilView(dsvS.p,D3D11_CLEAR_DEPTH,0.f,0);
+                ++H.frameId;
+                SubmitEarth(H.frameId,(float*)&pp,ut,73129,17,axesCp);
+                drawEvent(H.frameId);
+                if (outT) {
+                    H.ctx->End(H.tEnd.p); H.ctx->End(H.disjoint.p);
+                    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT freq={}; UINT64 a=0,b=0;
+                    while (H.ctx->GetData(H.disjoint.p,&freq,sizeof freq,0)==S_FALSE) Sleep(1);
+                    while (H.ctx->GetData(H.tBegin.p,&a,sizeof a,0)==S_FALSE) Sleep(1);
+                    while (H.ctx->GetData(H.tEnd.p,&b,sizeof b,0)==S_FALSE) Sleep(1);
+                    *outT=(!freq.Disjoint && freq.Frequency) ? 1000.0*double(b-a)/double(freq.Frequency) : -1.0;
+                }
+            };
+            H.frameId += 10;
+            double activeMs = 0.0;
+            for (int k=0; k<16; k++) {
+                pSteady.style[2] = (float)(fmod(3600.0 + k/30.0, 21600.0) * (2.0*3.141592653589793/21600.0));
+                stepFrame(pSteady, 3600.0 + k/30.0, k==15 ? &activeMs : nullptr);
+            }
+            float steadyStride = renderer.previous.orbit[2];
+            printf("Steady 1x flight stride = %.0f (active_ms = %.2f ms)\n", steadyStride, activeMs);
+            EXPECT(steadyStride >= 2.f);
+
+            // Pause at constant UT with negative divisor (-2) for 16 frames -> must converge stillFrames==12 & reuse!
+            Params pPause = pSteady;
+            pPause.options[0] = -2.f;
+            double pauseUT = 3600.6;
+            pPause.style[2] = (float)(fmod(pauseUT, 21600.0) * (2.0*3.141592653589793/21600.0));
+            double pausedMs = 0.0;
+            for (int k=0; k<16; k++) stepFrame(pPause, pauseUT, k==15 ? &pausedMs : nullptr);
+            printf("Paused flight stillFrames = %u (paused_ms = %.3f ms vs active %.2f ms)\n",
+                   renderer.stillFrames, pausedMs, activeMs);
+            EXPECT(renderer.stillFrames == 12);
+            EXPECT(pausedMs < activeMs * 0.45);
+            puts("PASS: Steady 1x stride >= 2 and paused GPU reuse active!");
+        }
+
+        // --- Fixture 2: Orbit continuous sub-epoch smoothness across 900s boundary + multi-hour advection ---
+        {
+            float axesLev[12], edLev[3], axesAtl[12], edAtl[3];
+            geoBasis(40.f, 28.f, axesLev, edLev);   // Levant / Arabia (user orbit video!)
+            geoBasis(-40.f, 44.f, axesAtl, edAtl);  // North Atlantic frontal zone
+            Params pOrb={{6371000+5200000.f,0,0,6371000},{0,0,.48f,1200.f},{0,.48f,0,6e12f},
+                         {-1,0,0,1.f},{.78f,.34f,-.52f,.85f},{1350,6900,.45f,.0017f},
+                         {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+            // Prime double-buffered 8192x4096 atlases starting at t=800s, then step continuously by 15s (zero reset!)
+            H.frameId += 10;
+            for (int k=0; k<20; k++) {
+                double t = 800.0;
+                snprintf(out, sizeof out, "%s/_orb_prime.rgba", outDir);
+                H.renderToFileAt(64, 64, pOrb, axesAtl, t, 0, out, nullptr, nullptr, true);
+            }
+            const int bndStart = 810, bndEnd = 1020, bndStep = 15;
+            for (int ts = bndStart; ts <= bndEnd; ts += bndStep) {
+                snprintf(out, sizeof out, "%s/adv_orb_bnd_%04d.rgba", outDir, ts);
+                EXPECT(H.renderToFileAt(512, 512, pOrb, axesAtl, (double)ts, 0, out, &ms, nullptr, true));
+            }
+            // Also step continuously over 2 sim-hours in 60s steps saving every 1800s (0, 1800, 3600, 5400, 7200)
+            // using a LEO/MEO camera (2000 km alt, ~3.75 km/px at 512x512) so 25-150 km drift spans 7-40 px!
+            Params pOrbAdv={{6371000+2000000.f,0,0,6371000},{0,0,.48f,1200.f},{0,.48f,0,6e12f},
+                            {-1,0,0,1.f},{.78f,.34f,-.52f,.85f},{1350,6900,.45f,.0017f},
+                            {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
+            for (int view = 0; view < 2; view++) {
+                const char* vname = view == 0 ? "natl" : "levant";
+                const float* vax = view == 0 ? axesAtl : axesLev;
+                double t0 = 0.0;
+                for (int k = 0; k < 24; k++) {
+                    snprintf(out, sizeof out, "%s/_orb_prime.rgba", outDir);
+                    H.renderToFileAt(64, 64, pOrbAdv, vax, t0, 0, out, nullptr, nullptr, true);
+                }
+                for (int ts = 0; ts <= 7200; ts += 60) {
+                    if (ts % 1800 == 0) {
+                        snprintf(out, sizeof out, "%s/adv_orb_%s_%04d.rgba", outDir, vname, ts);
+                        EXPECT(H.renderToFileAt(512, 512, pOrbAdv, vax, (double)ts, 0, out, &ms, nullptr, true));
+                    } else {
+                        snprintf(out, sizeof out, "%s/_orb_step.rgba", outDir);
+                        H.renderToFileAt(64, 64, pOrbAdv, vax, (double)ts, 0, out, nullptr, nullptr, true);
+                    }
+                }
+            }
+            // Verify zero-reset continuous 900s boundary + log local wind velocity for Python check
+            float atmAtl[8] = {}, atmLev[8] = {};
+            SampleAtmosphere(44.0, -40.0, 0.0, atmAtl);
+            SampleAtmosphere(28.0, 40.0, 0.0, atmLev);
+            printf("ORBIT_WIND natl   uL=%.2f vL=%.2f uH=%.2f vH=%.2f\n", atmAtl[0], atmAtl[1], atmAtl[2], atmAtl[3]);
+            printf("ORBIT_WIND levant uL=%.2f vL=%.2f uH=%.2f vH=%.2f\n", atmLev[0], atmLev[1], atmLev[2], atmLev[3]);
+        }
+
+        // --- Fixture 3: Continuous 50x flight advection (Cape Canaveral + North Atlantic) ---
+        {
+            struct FlAdv { const char* name; float lon, lat, alt, pitchDeg; double baseT; };
+            const FlAdv views[] = {
+                {"cape", -80.66f, 28.55f, 2400.f, -6.f, 1123200.0},
+                {"natl", -40.00f, 44.00f, 2600.f, -8.f,   36000.0},
+            };
+            for (const auto& fv : views) {
+                float axesF[12], edF[3];
+                geoBasis(fv.lon, fv.lat, axesF, edF);
+                double prF = fv.pitchDeg * (3.141592653589793 / 180.0);
+                float spF = (float)sin(prF), cpF = (float)cos(prF);
+                Params pF={{6371000+fv.alt,0,0,6371000},{0,0,.96f,.1f},{cpF*.54f,-spF*.54f,0,3000000.f},
+                           {spF,cpF,0,0.f},{.58f,.48f,.66f,.55f},{1350,6900,.36f,.0017f},
+                           {1.65f,32,0,0},{2.f,0,.75f,12500},{.45f,.65f}};
+                double baseT = fv.baseT;
+                H.frameId += 10;
+                // Warm up 10 frames at baseT
+                for (int k = 0; k < 10; k++) {
+                    pF.style[2] = (float)(fmod(baseT, 21600.0) * (2.0*3.141592653589793/21600.0));
+                    snprintf(out, sizeof out, "%s/_fl_warm.rgba", outDir);
+                    H.renderToFileAt(640, 360, pF, axesF, baseT, 0, out, nullptr);
+                }
+                float atmF[8] = {};
+                SampleAtmosphere(fv.lat, fv.lon, 0.0, atmF);
+                printf("FLIGHT_WIND %s uL=%.2f vL=%.2f uH=%.2f vH=%.2f\n", fv.name, atmF[0], atmF[1], atmF[2], atmF[3]);
+                // Step 120 frames at dtSim=2.5s (300 sim-s = 5 min; ~1.5-3.5 km travel!)
+                for (int fr = 0; fr <= 120; fr++) {
+                    double curT = baseT + fr * 2.5;
+                    pF.style[2] = (float)(fmod(curT, 21600.0) * (2.0*3.141592653589793/21600.0));
+                    if (fr % 30 == 0) {
+                        snprintf(out, sizeof out, "%s/adv_fl_%s_%03d.rgba", outDir, fv.name, fr * 5 / 2);
+                        EXPECT(H.renderToFileAt(640, 360, pF, axesF, curT, 0, out, &ms));
+                    } else {
+                        // Fast step without staging readback
+                        D3D11_TEXTURE2D_DESC tdF={};
+                        tdF.Width=640; tdF.Height=360; tdF.MipLevels=tdF.ArraySize=tdF.SampleDesc.Count=1;
+                        tdF.Format=DXGI_FORMAT_R8G8B8A8_UNORM; tdF.BindFlags=D3D11_BIND_RENDER_TARGET;
+                        Ref<ID3D11Texture2D> sF, dF; Ref<ID3D11RenderTargetView> rtvF; Ref<ID3D11DepthStencilView> dsvF;
+                        H.device->CreateTexture2D(&tdF,nullptr,&sF.p);
+                        H.device->CreateRenderTargetView(sF.p,nullptr,&rtvF.p);
+                        tdF.Format=DXGI_FORMAT_D24_UNORM_S8_UINT; tdF.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+                        H.device->CreateTexture2D(&tdF,nullptr,&dF.p);
+                        H.device->CreateDepthStencilView(dF.p,nullptr,&dsvF.p);
+                        H.ctx->OMSetRenderTargets(1,&rtvF.p,dsvF.p);
+                        const float bgF[]={.018f,.045f,.095f,1.f};
+                        H.ctx->ClearRenderTargetView(rtvF.p,bgF);
+                        H.ctx->ClearDepthStencilView(dsvF.p,D3D11_CLEAR_DEPTH,0.f,0);
+                        ++H.frameId;
+                        SubmitEarth(H.frameId,(float*)&pF,curT,73129,17,axesF);
+                        drawEvent(H.frameId);
+                    }
+                }
+            }
+        }
+
         free(src); if (snap) free(snap); free(shader); free(noise);
         puts("ASVR v2 temporal checks passed!");
         return 0;

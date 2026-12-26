@@ -126,9 +126,13 @@ float4 weatherAt(float3 n,float3 curled,float phase) {
 // coordinate frame as the ray. They apply only to global conditions.
 cbuffer Geography : register(b2) {
     float4 longitudeZero, northPole, longitudeEast; // .w: replayMode, stormCount, 1/replayH
-    float4 stormCore[8]; // xyz = geo unit center, w = peak wind (m/s)
-    float4 stormAxis[8]; // xyz = shear tangent axis, w = eye radius (km)
-    float4 replayTime;   // x = blend, y = dtSeconds, z = hasAux, w = animPhase
+    float4 stormCore[8];      // xyz = geo unit center, w = peak wind (m/s)
+    float4 stormAxis[8];      // xyz = shear tangent axis, w = eye radius (km)
+    float4 replayTime;        // x = blend, y = dtSeconds, z = hasAux+2*hasFlow, w = 1/blendLoH
+    float4 replayAdvect;      // x = bakeTimeMod, y = liveTimeMod, z = orbitDeltaT (+900/-900/0), w = orbitAlpha
+    float4 flightRotLow[3];   // body-space 3x3 inverse low-wind rotation ([0].w = active)
+    float4 flightRotMid[3];   // body-space 3x3 inverse mid-wind rotation
+    float4 flightDelta;       // xyz = per-frame body-space low-cloud shift (m), w = |xyz|
 };
 Texture2D<float4> orbitalDetail : register(t10);
 Texture2D<float4> layers0 : register(t12);
@@ -159,6 +163,26 @@ float2 geoUV(float3 n) {
     return float2(.5+lon/6.28318530718,clamp(.5-asin(clamp(n.y,-1,1))/3.14159265,edge,1-edge));
 }
 
+float3 advectSphere(float3 gn, float2 uvMs, float dtSec) {
+    float3 gE = cross(gn, float3(0, 1, 0));
+    float eLen = length(gE);
+    gE = eLen > 1e-4 ? gE / eLen : float3(0, 0, 1);
+    float3 gN = cross(gE, gn);
+    // Clamp max displacement so polar/extreme wind steps stay smooth on the sphere
+    float2 disp = clamp(uvMs * dtSec, -480000.0, 480000.0) / 6371000.0;
+    return normalize(gn + gE * disp.x + gN * disp.y);
+}
+
+float3 flightAdvectLow(float3 v) {
+    return float3(dot(v, flightRotLow[0].xyz), dot(v, flightRotLow[1].xyz), dot(v, flightRotLow[2].xyz));
+}
+float3 flightUnadvectLow(float3 v) {
+    return flightRotLow[0].xyz * v.x + flightRotLow[1].xyz * v.y + flightRotLow[2].xyz * v.z;
+}
+float3 flightAdvectMid(float3 v) {
+    return float3(dot(v, flightRotMid[0].xyz), dot(v, flightRotMid[1].xyz), dot(v, flightRotMid[2].xyz));
+}
+
 #ifdef ASVC_REPLAY
 float2 geoUVEdge(float3 n, float edge) {
     float lon = dot(n.xz, n.xz) < 1e-12 ? 0 : atan2(n.z, n.x);
@@ -170,16 +194,6 @@ float3 uvToGeo(float2 uv) {
     float lat = (.5 - uv.y) * 3.14159265359;
     float cl = cos(lat);
     return float3(cl * cos(lon), sin(lat), cl * sin(lon));
-}
-
-float3 advectSphere(float3 gn, float2 uvMs, float dtSec) {
-    float3 gE = cross(gn, float3(0, 1, 0));
-    float eLen = length(gE);
-    gE = eLen > 1e-4 ? gE / eLen : float3(0, 0, 1);
-    float3 gN = cross(gE, gn);
-    // Clamp max displacement so polar/extreme wind steps stay smooth on the sphere
-    float2 disp = clamp(uvMs * dtSec, -480000.0, 480000.0) / 6371000.0;
-    return normalize(gn + gE * disp.x + gN * disp.y);
 }
 
 // Smooth log-odds blend reduces double-exposure greying between sparse keyframes.
@@ -195,6 +209,12 @@ float3 blendOccupancy(float3 a, float3 b, float t) {
 struct BlendOut {
     float4 a : SV_Target0;
     float4 b : SV_Target1;
+};
+
+struct BlendLoOut {
+    float4 a : SV_Target0;
+    float4 b : SV_Target1;
+    float4 c : SV_Target2;
 };
 
 BlendOut BlendReplayHi(Raster r) {
@@ -249,14 +269,22 @@ BlendOut BlendReplayHi(Raster r) {
     return o;
 }
 
-BlendOut BlendReplayLo(Raster r) {
+BlendLoOut BlendReplayLo(Raster r) {
     float3 gn = uvToGeo(r.uv);
     float edgeLo = .5 * max(1e-4, replayTime.w);
     float2 uvLo = float2(r.uv.x, clamp(r.uv.y, edgeLo, 1.0 - edgeLo));
     float t = replayTime.x;
-    float dt = replayTime.y;
+    float dt = max(1.0, replayTime.y);
     bool hasAux = fmod(replayTime.z, 2.0) > .5;
     bool hasFlow = replayTime.z >= 1.5;
+    float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
+    float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
+    float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
+    float4 x0 = hasAux ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+    float4 x1 = hasAux ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
+    float2 wHigh = hasAux ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
+    float2 velL = wLow;
+    float2 velH = wHigh;
     float2 uv0L, uv1L, uv0H, uv1H;
     [branch] if (hasFlow) {
         float4 fl = replayFlow0.SampleLevel(wrapLinear, uvLo, 0);
@@ -266,13 +294,22 @@ BlendOut BlendReplayLo(Raster r) {
         uv1L = float2(r.uv.x + dL.x * (1.0 - t), clamp(r.uv.y + dL.y * (1.0 - t), edgeLo, 1.0 - edgeLo));
         uv0H = float2(r.uv.x - dH.x * t, clamp(r.uv.y - dH.y * t, edgeLo, 1.0 - edgeLo));
         uv1H = float2(r.uv.x + dH.x * (1.0 - t), clamp(r.uv.y + dH.y * (1.0 - t), edgeLo, 1.0 - edgeLo));
+        float cosLat = max(.12, sqrt(max(0.0, 1.0 - gn.y * gn.y)));
+        float2 flowL = float2(dL.x * 360.0 * 111195.0 * cosLat / dt, -dL.y * 180.0 * 111195.0 / dt);
+        float2 flowH = float2(dH.x * 360.0 * 111195.0 * cosLat / dt, -dH.y * 180.0 * 111195.0 / dt);
+        // Blend envelope optical flow with parcel wind so clouds stream physically inside slow decks
+        velL = lerp(flowL, wLow, .60);
+        velH = lerp(flowH, wHigh, .55);
+        // Near tracked cyclone cores, keep translational advection locked to storm track (rotation adds spin!)
+        int nS = min(3, (int)(northPole.w + .5));
+        float coreMask = 0.0;
+        [loop] for (int s = 0; s < nS; s++) {
+            float rKm = length(gn - stormCore[s].xyz) * 6371.0;
+            coreMask = max(coreMask, smoothstep(550.0, 220.0, rKm) * smoothstep(14.0, 30.0, stormCore[s].w));
+        }
+        velL = lerp(velL, flowL, coreMask);
+        velH = lerp(velH, flowH, coreMask * .75);
     } else {
-        float4 s0 = state0.SampleLevel(wrapLinear, uvLo, 0);
-        float4 s1 = state1.SampleLevel(wrapLinear, uvLo, 0);
-        float2 wLow = (lerp(s0.ba, s1.ba, t) - .5) * 64.0;
-        float4 x0 = hasAux ? replayAux0.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
-        float4 x1 = hasAux ? replayAux1.SampleLevel(wrapLinear, uvLo, 0) : float4(.5,.5,.6,0);
-        float2 wHigh = hasAux ? (lerp(x0.rg, x1.rg, t) - .5) * 100.0 : wLow * 1.45;
         uv0L = geoUVEdge(advectSphere(gn, -wLow,  dt * t), edgeLo);
         uv1L = geoUVEdge(advectSphere(gn,  wLow,  dt * (1.0 - t)), edgeLo);
         uv0H = geoUVEdge(advectSphere(gn, -wHigh, dt * t), edgeLo);
@@ -284,9 +321,10 @@ BlendOut BlendReplayLo(Raster r) {
     float4 v1L = replayVert1.SampleLevel(wrapLinear, uv1L, 0);
     float  v0H = replayVert.SampleLevel(wrapLinear, uv0H, 0).a;
     float  v1H = replayVert1.SampleLevel(wrapLinear, uv1H, 0).a;
-    BlendOut o;
+    BlendLoOut o;
     o.a = lerp(st0, st1, t);
     o.b = float4(lerp(v0L.rgb, v1L.rgb, t), lerp(v0H, v1H, t));
+    o.c = float4(saturate(velL / 64.0 + .5), saturate(velH / 120.0 + .5));
     return o;
 }
 #endif
@@ -370,36 +408,90 @@ float3 rotAxis(float3 v, float3 k, float a) {
     return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0 - c));
 }
 
-// Sample the hardware-mipmapped 8192x4096 dual Lambert equal-area 3-layer replay atlas.
-// R = lowAlpha (2.2 km), G = midAlpha (6.2 km), B = highAlpha (11.5 km), A = sculpted topRelief.
-float4 replayAtlasRaw(float3 gn, float footprint) {
-    float mip = clamp(log2(max(1.0, footprint * 500.0 * max(.25, orbit.w) / eye.w)), 0.0, 5.0 + log2(max(1.0, orbit.w)));
+float4 sampleDualLambert(Texture2D<float4> tex, float3 gn, float mip) {
     float pole = gn.y >= 0 ? 1.0 : -1.0;
     float2 uv0 = float2(.5 - .25 * pole, .5) + gn.xz * float2(.23, .46) * rsqrt(max(1e-5, 1.0 + pole * gn.y));
-    float4 w = weatherA.SampleLevel(wrapLinear, uv0, mip);
+    float4 w = tex.SampleLevel(wrapLinear, uv0, mip);
     [branch] if (abs(gn.y) < .05) {
         float2 uv1 = float2(.5 + .25 * pole, .5) + gn.xz * float2(.23, .46) * rsqrt(max(1e-5, 1.0 - pole * gn.y));
-        w = lerp(weatherA.SampleLevel(wrapLinear, uv1, mip), w, smoothstep(-.05, .05, abs(gn.y)));
+        w = lerp(tex.SampleLevel(wrapLinear, uv1, mip), w, smoothstep(-.05, .05, abs(gn.y)));
     }
     return w;
 }
 
-// Enhance the native 16384x8192 atlas (~1.75 km/texel) with crisp aperiodic sub-texel cumulus puffs & edges
-// below 4.0 km/px (520 km MODIS nadir & close LEO). Uses smooth Perlin-billow .r/.a channels at 84/30/13 km
-// (true physical ~18 km / ~6.5 km / ~2.8 km cumulus puffs -> razor-sharp clouds, ZERO charcoal sandpaper grit!).
-float4 replaySampleLEO(float3 gn, float footprint) {
-    float4 atl = replayAtlasRaw(gn, footprint);
+float2 replayLayerVel(float3 gn, int layerIdx) {
+    float4 vt = replayFlow0.SampleLevel(wrapLinear, geoUV(gn), 0);
+    float2 vL = (vt.rg - .5) * 64.0;
+    float2 vH = (vt.ba - .5) * 120.0;
+    return layerIdx == 0 ? vL : (layerIdx == 1 ? lerp(vL, vH, .55) : vH);
+}
+
+// Sample the hardware-mipmapped dual Lambert equal-area 3-layer replay atlas.
+// For dynamic ASVR v2 (replayAdvect.z != 0), warps atlas A (and B when ready) along per-layer
+// velocity so clouds glide continuously at 60 FPS across and between 15-min epochs!
+// Warp uses true epoch alpha (replayAdvect.w) while blend uses smoothed orbit.y (alpha * nxtMix).
+float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx) {
+    float mip = clamp(log2(max(1.0, footprint * 500.0 * max(.25, orbit.w) / eye.w)), 0.0, 5.0 + log2(max(1.0, orbit.w)));
+    float dt = abs(replayAdvect.z);
+    float alpha = replayAdvect.w;
+    float mixB = orbit.y;
+    bool isDyn = dt > .5;
+    float2 vLayer = isDyn ? replayLayerVel(gn, layerIdx) : 0;
+    float3 gnA = isDyn ? advectSphere(gn, -vLayer, dt * alpha) : gn;
+    float4 a = sampleDualLambert(weatherA, gnA, mip);
+    [branch] if (replayAdvect.z > .5 && mixB > 1e-4) {
+        float4 b = sampleDualLambert(weatherB, advectSphere(gn, vLayer, dt * (1.0 - alpha)), mip);
+        a = lerp(a, b, mixB);
+    }
+    return a;
+}
+
+float4 replayAtlasRaw(float3 gn, float footprint) {
+    return replayAtlasRaw(gn, footprint, 0);
+}
+
+// Bounded (<950 km) aperiodic 3D km offset per half-cycle so Phase 0 and Phase 1
+// never collide or snap back to t=0 every Tp/2.
+float3 replayCycleOffset(float id) {
+    return float3(frac(id * .38196601) * 913.0,
+                  frac(id * .61803399) * 877.0,
+                  frac(id * .75487767) * 941.0);
+}
+
+// Enhance the atlas with crisp aperiodic sub-texel cumulus puffs & edges below 4.0 km/px.
+// In dynamic ASVR v2, advects the micro-detail with a variance-preserving dual-phase wind cycle!
+float4 replaySampleLEO(float3 gn, float footprint, int layerIdx) {
+    float4 atl = replayAtlasRaw(gn, footprint, layerIdx);
     float microW = 1.0 - smoothstep(220.0, 4000.0, footprint);
     [branch] if (microW > .01 && max(atl.r, max(atl.g, atl.b)) > .005) {
         float3 pKm = gn * 6371.0;
-        float3 bend = (noise3(rotA(pKm) * (1.0 / 240.0)).abr - .5) * 18.0;
-        // Macro 260 km regime selector for true overcast diversity (calm satiny pools vs bubbling clusters + broad swells!)
-        float4 m0 = noise3(rotA(pKm) * (1.0 / 260.0));
-        // True physical sub-texel cumulus scales: ~18 km clusters, ~6.5 km billows, ~2.8 km popcorn rims!
-        float4 m1 = noise3(rotB(pKm + bend) * (1.0 / 84.0));
-        float4 m2 = noise3(rotC(pKm + bend * .50) * (1.0 / 30.0) + .14 * (m1.abr - .5));
         float subW = 1.0 - smoothstep(180.0, 2600.0, footprint);
-        float4 m3 = subW > .02 ? noise3(rotA(pKm + bend * .25) * (1.0 / 13.0) + .12 * (m2.bra - .5)) : float4(.5,.5,.5,.5);
+        bool isDyn = abs(replayAdvect.z) > .5;
+        float2 vLay = isDyn ? replayLayerVel(gn, layerIdx) : 0;
+        const float TpLEO = 7200.0;
+        float4 m0 = .5, m1 = .5, m2 = .5, m3 = .5;
+        [loop] for (int ph = 0; ph < 2; ph++) {
+            float tw = ph == 1 ? 1.0 : 0.0;
+            float3 pCurKm = pKm;
+            if (isDyn) {
+                float uCur = fmod(replayAdvect.y + (ph == 0 ? 0.0 : .5 * TpLEO), 86400.0) / TpLEO;
+                float idxCur = floor(uCur);
+                float pCur = frac(uCur);
+                tw = sin(3.14159265 * pCur);
+                pCurKm = advectSphere(gn, -vLay, (pCur - .5) * TpLEO) * 6371.0 + replayCycleOffset(idxCur * 2.0 + (float)ph);
+            }
+            if (tw > .005) {
+                float3 bend = (noise3(rotA(pCurKm) * (1.0 / 240.0)).abr - .5) * 18.0;
+                float4 a0 = noise3(rotA(pCurKm) * (1.0 / 260.0));
+                float4 a1 = noise3(rotB(pCurKm + bend) * (1.0 / 84.0));
+                float4 a2 = noise3(rotC(pCurKm + bend * .50) * (1.0 / 30.0) + .14 * (a1.abr - .5));
+                float4 a3 = subW > .02 ? noise3(rotA(pCurKm + bend * .25) * (1.0 / 13.0) + .12 * (a2.bra - .5)) : float4(.5,.5,.5,.5);
+                m0 += tw * (a0 - .5);
+                m1 += tw * (a1 - .5);
+                m2 += tw * (a2 - .5);
+                m3 += tw * (a3 - .5);
+            }
+        }
 
         float puff = .44 * (m1.r - .49) + .42 * (m2.r - .49) + .36 * (m3.r - .49) * subW;
         float wisp = .44 * (m1.a - .49) + .38 * (m2.a - .49) + .26 * (m3.a - .49) * subW;
@@ -435,23 +527,48 @@ float4 replaySampleLEO(float3 gn, float footprint) {
     return atl;
 }
 
+float4 replaySampleLEO(float3 gn, float footprint) {
+    return replaySampleLEO(gn, footprint, 0);
+}
+
 // Smooth heightfield evaluator strictly for normal maps & sunward shadows:
 // Matched 260/84/30/13 km multi-scale relief with strict High/CDO silkiness guard -> ZERO drywall stucco!
-float replaySmoothHeight(float3 gn, float foot, float4 chW) {
-    float4 s = replayAtlasRaw(gn, max(foot, 950.0));
+float replaySmoothHeight(float3 gn, float foot, float4 chW, int layerIdx) {
+    float4 s = replayAtlasRaw(gn, max(foot, 950.0), layerIdx);
     float h = dot(s, chW);
     float microW = 1.0 - smoothstep(220.0, 3200.0, foot);
     float cloudPresence = smoothstep(.05, .28, max(s.r, max(s.g, s.b)));
     if (microW > .02 && cloudPresence > .02) {
         float3 pKm = gn * 6371.0;
-        float4 m0 = noise3(rotA(pKm) * (1.0 / 260.0));
-        float4 m1 = noise3(rotB(pKm) * (1.0 / 84.0));
-        float4 m2 = noise3(rotC(pKm) * (1.0 / 30.0) + .12 * (m1.abr - .5));
         float subW = 1.0 - smoothstep(180.0, 2600.0, foot);
         float isLowMid = 1.0 - step(.05, chW.z);
         float scGuard = smoothstep(.52, .14, s.b) * isLowMid;
         float fineMask = smoothstep(.34, .06, s.b) * isLowMid;
-        float4 m3 = (subW > .02 && fineMask > .02) ? noise3(rotA(pKm) * (1.0 / 13.0) + .12 * (m2.bra - .5)) : float4(.5,.5,.5,.5);
+        bool isDyn = abs(replayAdvect.z) > .5;
+        float2 vLay = isDyn ? replayLayerVel(gn, layerIdx) : 0;
+        const float TpLEO = 7200.0;
+        float4 m0 = .5, m1 = .5, m2 = .5, m3 = .5;
+        [loop] for (int ph = 0; ph < 2; ph++) {
+            float tw = ph == 1 ? 1.0 : 0.0;
+            float3 pCurKm = pKm;
+            if (isDyn) {
+                float uCur = fmod(replayAdvect.y + (ph == 0 ? 0.0 : .5 * TpLEO), 86400.0) / TpLEO;
+                float idxCur = floor(uCur);
+                float pCur = frac(uCur);
+                tw = sin(3.14159265 * pCur);
+                pCurKm = advectSphere(gn, -vLay, (pCur - .5) * TpLEO) * 6371.0 + replayCycleOffset(idxCur * 2.0 + (float)ph);
+            }
+            if (tw > .005) {
+                float4 a0 = noise3(rotA(pCurKm) * (1.0 / 260.0));
+                float4 a1 = noise3(rotB(pCurKm) * (1.0 / 84.0));
+                float4 a2 = noise3(rotC(pCurKm) * (1.0 / 30.0) + .12 * (a1.abr - .5));
+                float4 a3 = (subW > .02 && fineMask > .02) ? noise3(rotA(pCurKm) * (1.0 / 13.0) + .12 * (a2.bra - .5)) : float4(.5,.5,.5,.5);
+                m0 += tw * (a0 - .5);
+                m1 += tw * (a1 - .5);
+                m2 += tw * (a2 - .5);
+                m3 += tw * (a3 - .5);
+            }
+        }
         float macroSwell = .22 * (m0.r - .48) + .12 * (m0.b - .48);
         float scaleMix = smoothstep(.18, .82, m0.g);
         float broadDome = (m1.g - .48) * .54 * scGuard;
@@ -499,18 +616,13 @@ float flowStreak3(float3 pKm, float3 dir, float3 crossDir, float crossKm, float 
     return lerp(accS, accL, widthMix) / max(.6, sqrt(wSum) * 1.04);
 }
 
-// Rich, 100% aperiodic, long-tail multifractal 3-layer global cloud generator.
-// Baked ONCE into a native 16384x8192 dual Lambert equal-area atlas (~1.75 km/texel globally!).
-// Channels: R=lowAlpha (3 km), G=midAlpha (11.5 km), B=highAlpha (22 km), A=long-tail wind-aligned topRelief.
-float4 bakeReplayAtlas(float3 gn) {
-    float3 pKm = gn * 6371.0;
-
-    // Step 1: Seamless C1-Tapered Two-Layer Cyclone Flow:
-    // Lower/Mid swirl CYCLONICALLY INWARD; High 22 km cirrus outflow curves ANTICYCLONICALLY OUTWARD!
-    float3 gnSwirl = gn;
-    float3 stormTang = float3(0, 0, 0);
-    float3 stormOutTang = float3(0, 0, 0);
-    float stormNear = 0, stormTangW = 0, stormOutW = 0;
+// Compute swirled geo coord & cyclone tangent vectors at a given advection time offset tau (s).
+void replayStormSwirl(float3 gn, float tau, out float3 gnSwirl, out float3 stormTang, out float3 stormOutTang,
+                      out float stormNear, out float stormTangW, out float stormOutW) {
+    gnSwirl = gn;
+    stormTang = float3(0, 0, 0);
+    stormOutTang = float3(0, 0, 0);
+    stormNear = 0; stormTangW = 0; stormOutW = 0;
     int nS = min(3, (int)(northPole.w + .5));
     [loop] for (int s = 0; s < nS; s++) {
         float3 sc = stormCore[s].xyz;
@@ -524,15 +636,14 @@ float4 bakeReplayAtlas(float3 gn) {
             float swirlCut = smoothstep(SWIRL_OUTER, SWIRL_OUTER * .30, rKm);
             float intensity = smoothstep(12.0, 44.0, peak);
             float swirlRad = 185.0 + peak * 2.8;
-            float swirlAng = hemi * (1.35 + 2.35 * intensity) * exp(-rKm / swirlRad)
-                           * smoothstep(eyeR * .25, eyeR * 1.7, rKm) * swirlCut;
+            float spinRate = intensity * 0.000095 * exp(-rKm / 340.0) * swirlCut;
+            float swirlAng = hemi * ((1.35 + 2.35 * intensity) * exp(-rKm / swirlRad)
+                           * smoothstep(eyeR * .25, eyeR * 1.7, rKm) * swirlCut - spinRate * tau);
             float3 dRot = rotAxis(d3, sc, swirlAng);
             gnSwirl = normalize(sc + dRot);
             stormNear = max(stormNear, (1.0 - smoothstep(45.0, 210.0, rKm)) * intensity);
             float3 rad = normalize(d3 - sc * dot(d3, sc) + float3(1e-5, 0, 0));
-            // Cyclonic inward-spiralling lower/mid flow
             float3 tang = normalize(cross(sc, rad) * hemi - rad * .36);
-            // Anticyclonic outward-curving upper-tropospheric 22 km cirrus outflow (real Coriolis divergence!)
             float3 outT = normalize(cross(sc, rad) * (-hemi * smoothstep(eyeR * 2.5, eyeR * 8.0, rKm)) + rad * .72);
             float tw = exp(-pow(rKm / (260.0 + peak * 4.2), 1.38))
                      * smoothstep(eyeR * .5, eyeR * 1.7, rKm) * swirlCut * (.40 + .60 * intensity);
@@ -544,34 +655,168 @@ float4 bakeReplayAtlas(float3 gn) {
             stormOutW = max(stormOutW, ow);
         }
     }
+}
+
+struct ReplayOct {
+    float3 n0, n1, n2, n3, n4, n5, n6, n7;
+    float fHuge, fMeso, fCell, fPuff, fFine, ridgeConv, lenMod, widthMix, bMacro, burstRelief;
+};
+
+ReplayOct evalReplayOctaves(float3 pSw) {
+    ReplayOct o;
+    o.n0 = vnoise3(rotA(pSw) * (1.0 / 620.0));
+    o.n1 = vnoise3(rotB(pSw) * (1.0 / 270.0) + .35 * (o.n0 - .5) + float3(3.1,7.4,2.8));
+    o.n2 = vnoise3(rotC(pSw) * (1.0 / 122.0) + .32 * (o.n1.yzx - .5) + float3(8.2,1.9,5.3));
+    o.n3 = vnoise3(rotA(pSw) * (1.0 / 55.0)  + .28 * (o.n2.zxy - .5) + float3(2.7,9.3,6.1));
+    o.n4 = vnoise3(rotB(pSw) * (1.0 / 25.5)  + .24 * (o.n3.yzx - .5) + float3(6.4,3.7,9.5));
+    o.n5 = vnoise3(rotC(pSw) * (1.0 / 13.0)  + .20 * (o.n4.zxy - .5) + float3(1.5,8.6,4.2));
+    o.n6 = vnoise3(rotA(pSw) * (1.0 / 7.0)   + .18 * (o.n5.yzx - .5) + float3(4.8,2.1,7.9));
+    o.n7 = vnoise3(rotB(pSw) * (1.0 / 4.0)   + .15 * (o.n6.zxy - .5) + float3(9.1,5.2,1.4));
+    o.lenMod   = clamp(exp(.85 * (o.n0.y - .5) + .75 * (o.n1.x - .5)), .42, 2.25);
+    o.widthMix = saturate(.50 + 1.25 * (o.n0.z - .5) + .95 * (o.n1.z - .5));
+    o.bMacro   = smoothstep(.28, .82, o.n1.y * .55 + o.n2.x * .45);
+    float bMeso   = pow(saturate(o.n2.y * .55 + o.n3.x * .45 + .15 * (o.n1.y - .5)), 2.2);
+    float bTower  = pow(saturate(o.n3.z * .50 + o.n4.y * .50), 3.0);
+    float bTurret = pow(saturate(o.n5.y * .55 + o.n6.z * .45), 2.8);
+    o.burstRelief = saturate(.42 * o.bMacro * bMeso + .72 * bTower * (.35 + .65 * o.bMacro) + .45 * bTurret * bTower);
+    o.fHuge = (o.n0.x - .5) * 1.30 + (o.n1.z - .5) * 1.10;
+    o.fMeso = (o.n1.x - .5) * .90  + (o.n2.x - .5) * 1.20 + (o.n2.z - .5) * .45;
+    o.fCell = (o.n3.x - .5) * 1.30 + (o.n3.y - .5) * .65;
+    o.fPuff = (o.n4.x - .5) * 1.05 + (o.n4.y - .5) * .60 + (o.n5.y - .5) * .62 + (o.n6.x - .5) * .42 + (o.n7.x - .5) * .22;
+    o.fFine = (o.n5.x - .5) * .78  + (o.n6.y - .5) * .62 + (o.n7.y - .5) * .34;
+    o.ridgeConv = 1.0 - abs(2.0 * o.n4.y - 1.0);
+    return o;
+}
+
+void evalReplayLowDetail(float3 pSw, float3 pKm, ReplayOct oc, float3 windDir, float3 crossDir,
+                         float windAni, float stormTangW, float polarW, float w0, float w1, float w2, float w3,
+                         float layLowR, float vertLowG,
+                         out float closedZ, out float crownClosed, out float closedCarve,
+                         out float openZ, out float crownOpen,
+                         out float cumulusZ, out float crownCumulus,
+                         out float streetsZ, out float crownStreets,
+                         out float polarStratus, out float crownPolar, out float polarRibbon) {
+    closedZ = .65 * oc.fMeso + .55 * oc.fCell + .42 * oc.fPuff;
+    crownClosed = .32 + .24 * oc.fMeso + .35 * oc.burstRelief;
+    closedCarve = 0;
+    [branch] if (w0 > .03 && layLowR > .03) {
+        float3 pwC = pSw + (oc.n1 - .5) * 68.0 + (oc.n2 - .5) * 44.0 + (oc.n3.yzx - .5) * 22.0 + (oc.n4 - .5) * 11.0;
+        float2 cSmall = worleyCell3(rotA(pwC) * (1.0 / 19.0));
+        float2 cLarge = worleyCell3(rotB(pwC) * (1.0 / 44.0) + float3(5.3, 1.9, 7.1));
+        float sizeMix = saturate(.38 + 1.25 * (oc.n1.z - .5) + .85 * (oc.n0.x - .5) + .32 * vertLowG);
+        float f1  = lerp(cSmall.x, cLarge.x, sizeMix);
+        float pancake = smoothstep(.84, .12, f1 + .20 * (oc.n4.z - .5) + .14 * (oc.n5.x - .5));
+        float cellRim = smoothstep(.20, .02, lerp(cSmall.y, cLarge.y, sizeMix) + .06 * (oc.n4.x - .5)) * (.45 + .55 * oc.n5.z);
+        float deckWave = saturate(.48 + .95 * oc.fMeso + .52 * oc.fCell);
+        float leadField = .55 * oc.fMeso + .62 * oc.fCell + .42 * oc.fPuff + .48 * (pancake - .5);
+        float leadBreak = smoothstep(-.08, -.52, leadField) * smoothstep(.22, .72, 1.0 - deckWave);
+        closedZ = .74 * (pancake - .38) - .32 * cellRim + .70 * oc.fMeso + .50 * oc.fCell + .52 * oc.fPuff + .38 * oc.fFine - 1.55 * leadBreak;
+        crownClosed = saturate(.08 + .82 * pancake * (.55 + .45 * deckWave) + .22 * saturate(.5 + oc.fPuff + .45 * oc.fFine) + .16 * pancake * oc.burstRelief - .36 * cellRim);
+        closedCarve = w0 * saturate(leadBreak * 1.15 + .14 * cellRim * (1.0 - .55 * deckWave));
+    }
+
+    openZ = .60 * oc.fCell + .58 * oc.fPuff;
+    crownOpen = .35 + .40 * oc.burstRelief;
+    [branch] if (w1 > .03 && layLowR > .03) {
+        float3 pwO = pSw + (oc.n0 - .5) * 90.0 + (oc.n1.yzx - .5) * 86.0 + (oc.n2 - .5) * 52.0 + (oc.n3 - .5) * 28.0 + (oc.n4.zxy - .5) * 14.0;
+        float2 o1 = worleyCell3(rotB(pwO) * (1.0 / 42.0) + float3(2.7, 9.1, 4.3));
+        float2 o2 = worleyCell3(rotC(pwO) * (1.0 / 88.0) + float3(8.4, 3.2, 1.6));
+        float go = lerp(o1.y, o2.y, saturate(.46 + 1.20 * (oc.n1.y - .5) + .80 * (oc.n0.y - .5)));
+        float wall = smoothstep(.22, .025, go + .11 * (oc.n4.x - .5) + .06 * (oc.n5.y - .5));
+        float popcorn = smoothstep(.30, .76, oc.n4.y * .32 + oc.n5.y * .32 + oc.n6.x * .22 + oc.n7.x * .14);
+        float arcBreak = smoothstep(.26, .74, .48 + .92 * oc.fMeso + .62 * oc.fCell + .45 * (oc.n3.z - .5));
+        float beadWall = wall * (.10 + 1.38 * popcorn) * (.15 + 1.08 * arcBreak);
+        float strayPop = smoothstep(.54, .84, oc.n4.x * .28 + oc.n5.x * .36 + oc.n6.y * .22 + oc.n7.y * .14) * .85;
+        openZ = 2.65 * max(beadWall, strayPop * .62) - 1.26 + .48 * oc.fMeso + .52 * oc.fPuff + .38 * oc.fFine;
+        crownOpen = saturate(.10 + .54 * max(beadWall, strayPop * .55) + .40 * max(beadWall, strayPop * .55) * oc.burstRelief);
+    }
+
+    float cuStreak = 0;
+    [branch] if (w2 > .05 && layLowR > .03) {
+        cuStreak = flowStreak3(pKm, windDir, crossDir, 15.0, oc.lenMod * .80, oc.widthMix, (oc.n1.y - .5) * 1.2, (oc.n2 - .5) * 32.0);
+    }
+    float cuArc = 1.0 - abs(2.0 * oc.n2.y - 1.0);
+    float cuCluster = .78 * oc.fMeso + .68 * (cuArc - .48) + .90 * oc.fCell + (.45 * lerp(.35, 1.0, windAni) * smoothstep(.10, .42, layLowR)) * cuStreak;
+    float bankShape = .68 * (oc.n4.x - .48) + .48 * (oc.n4.y - .48) + .42 * (oc.n5.y - .48) + .30 * (oc.n6.x - .5) + .16 * (oc.n7.x - .5);
+    cumulusZ = cuCluster + .86 * bankShape;
+    crownCumulus = saturate(.22 + .34 * saturate(.5 + .55 * oc.fCell + .45 * oc.fPuff + .30 * oc.fFine) + .42 * oc.burstRelief * smoothstep(-.15, .50, cumulusZ));
+
+    float rolls = 0;
+    [branch] if (w3 > .04 && layLowR > .03) {
+        rolls = flowStreak3(pKm, windDir, crossDir, 13.5, oc.lenMod * 1.15, oc.widthMix, (oc.n1.z - .5) * 1.0, (oc.n2 - .5) * 26.0) * lerp(.45, 1.0, windAni);
+    }
+    streetsZ = 1.75 * rolls + .55 * oc.fMeso + .50 * bankShape;
+    crownStreets = saturate(.20 + .34 * saturate(.5 + .60 * rolls + .40 * oc.fPuff + .25 * oc.fFine) + .40 * oc.burstRelief * saturate(.5 + rolls));
+
+    polarStratus = 0; polarRibbon = 0;
+    [branch] if (polarW > .02 && layLowR > .02) {
+        polarRibbon = flowStreak3(pKm, windDir, crossDir, 15.0, oc.lenMod * .95, oc.widthMix, (oc.n1.y - .5) * 1.4, (oc.n1 - .5) * 52.0 + (oc.n3 - .5) * 16.0);
+        float polarRibW = lerp(.55, 1.48, max(windAni, stormTangW) * smoothstep(.12, .45, layLowR));
+        polarStratus = polarRibW * polarRibbon + .22 * oc.fHuge + .68 * oc.fMeso + .62 * oc.fCell + .58 * oc.fPuff + .44 * oc.fFine;
+    }
+    crownPolar = saturate(.22 + .36 * saturate(.5 + .45 * oc.fCell + .40 * oc.fPuff + .30 * oc.fFine + .25 * polarRibbon) * (.62 + .38 * oc.bMacro) + .30 * oc.burstRelief);
+}
+
+// Rich, 100% aperiodic, long-tail multifractal 3-layer global cloud generator.
+// For dynamic ASVR v2 (replayAdvect.z != 0), advects each layer's procedural noise with a
+// variance-preserving dual-phase cycle matching replayAtlasRaw()'s display velocity!
+float4 bakeReplayAtlas(float3 gn) {
+    float3 pKm = gn * 6371.0;
+    bool dyn = abs(replayAdvect.z) > .5;
+    float tBake = replayAdvect.x;
+
+    // Layer advection velocities (m/s) from BlendReplayLo SV_Target2 (t25)
+    float2 vL = 0, vH = 0, vM = 0;
+    if (dyn) {
+        float4 vt = replayFlow0.SampleLevel(wrapLinear, geoUV(gn), 0);
+        vL = (vt.rg - .5) * 64.0;
+        vH = (vt.ba - .5) * 120.0;
+        vM = lerp(vL, vH, .55);
+    }
+
+    // Dual-phase variance-preserving weights (sin^2 + cos^2 == 1) with aperiodic per-cycle offsets
+    // so Phase 0 and Phase 1 never collide or snap back to t=0 every Tp/2. Exact divisors of 86400s.
+    const float Tp = 14400.0, TpH = 10800.0;
+    float p0 = 0.0, p1 = 0.5, tau0 = 0.0, tau1 = 0.0, phW0 = 0.0, phW1 = 1.0;
+    float pH0 = 0.0, pH1 = 0.5, tauH0 = 0.0, tauH1 = 0.0, phHW0 = 0.0, phHW1 = 1.0;
+    float3 off0 = 0, off1 = 0, offH0 = 0, offH1 = 0;
+    if (dyn) {
+        float u0 = fmod(tBake, 86400.0) / Tp;
+        float u1 = fmod(tBake + .5 * Tp, 86400.0) / Tp;
+        float idx0 = floor(u0), idx1 = floor(u1);
+        p0 = frac(u0); p1 = frac(u1);
+        tau0 = (p0 - .5) * Tp; tau1 = (p1 - .5) * Tp;
+        phW0 = sin(3.14159265 * p0); phW1 = sin(3.14159265 * p1);
+        off0 = replayCycleOffset(idx0 * 2.0);
+        off1 = replayCycleOffset(idx1 * 2.0 + 1.0);
+
+        float uH0 = fmod(tBake, 86400.0) / TpH;
+        float uH1 = fmod(tBake + .5 * TpH, 86400.0) / TpH;
+        float idxH0 = floor(uH0), idxH1 = floor(uH1);
+        pH0 = frac(uH0); pH1 = frac(uH1);
+        tauH0 = (pH0 - .5) * TpH; tauH1 = (pH1 - .5) * TpH;
+        phHW0 = sin(3.14159265 * pH0); phHW1 = sin(3.14159265 * pH1);
+        offH0 = replayCycleOffset(idxH0 * 2.0 + 17.0);
+        offH1 = replayCycleOffset(idxH1 * 2.0 + 18.0);
+    }
+
+    float3 gnL0 = (dyn && phW0 > .005) ? advectSphere(gn, -vL, tau0) : gn;
+    float3 gnL1 = (dyn && phW1 > .005) ? advectSphere(gn, -vL, tau1) : gn;
+    float3 gnM0 = (dyn && phW0 > .005) ? advectSphere(gn, -vM, tau0) : gn;
+    float3 gnM1 = (dyn && phW1 > .005) ? advectSphere(gn, -vM, tau1) : gn;
+    float3 gnH0 = (dyn && phHW0 > .005) ? advectSphere(gn, -vH, tauH0) : gn;
+    float3 gnH1 = (dyn && phHW1 > .005) ? advectSphere(gn, -vH, tauH1) : gn;
+
+    // Step 1: Unadvected storm geometry for ERA5 anchoring & wind alignment
+    float3 gnSwirl, stormTang, stormOutTang;
+    float stormNear, stormTangW, stormOutW;
+    replayStormSwirl(gn, 0.0, gnSwirl, stormTang, stormOutTang, stormNear, stormTangW, stormOutW);
     float3 pSw = gnSwirl * 6371.0;
+    ReplayOct oc0 = evalReplayOctaves(pSw);
 
-    // Step 2: 100% Aperiodic 8-Octave Exact-Wavelength Hierarchy (620 km -> 4.0 km for native 16384x8192!)
-    float3 n0 = vnoise3(rotA(pSw) * (1.0 / 620.0));                                        // 620 km synoptic waves
-    float3 n1 = vnoise3(rotB(pSw) * (1.0 / 270.0) + .35 * (n0 - .5) + float3(3.1,7.4,2.8));// 270 km frontal arcs & scale fields
-    float3 n2 = vnoise3(rotC(pSw) * (1.0 / 122.0) + .32 * (n1.yzx - .5) + float3(8.2,1.9,5.3));// 122 km mesoscale clusters
-    float3 n3 = vnoise3(rotA(pSw) * (1.0 / 55.0)  + .28 * (n2.zxy - .5) + float3(2.7,9.3,6.1));//  55 km cloud banks
-    float3 n4 = vnoise3(rotB(pSw) * (1.0 / 25.5)  + .24 * (n3.yzx - .5) + float3(6.4,3.7,9.5));//  25.5 km convective clusters
-    float3 n5 = vnoise3(rotC(pSw) * (1.0 / 13.0)  + .20 * (n4.zxy - .5) + float3(1.5,8.6,4.2));//  13 km sharp cloud puffs
-    float3 n6 = vnoise3(rotA(pSw) * (1.0 / 7.0)   + .18 * (n5.yzx - .5) + float3(4.8,2.1,7.9));//  7.0 km fine edge detail
-    float3 n7 = vnoise3(rotB(pSw) * (1.0 / 4.0)   + .15 * (n6.zxy - .5) + float3(9.1,5.2,1.4));//  4.0 km native 16K micro-puffs!
-
-    // Long-tail spatially varying scale & intermittency distributions (ZERO lever-arm frequency modulation!)
-    // lenMod: 0.42x (short broken cumulus dashes) -> 2.25x (long sweeping 350 km jet ribbons!)
-    // widthMix: 0.0 (hair-thin 6-14 km filaments) -> 1.0 (broad 28-40 km billow bands!)
-    float lenMod   = clamp(exp(.85 * (n0.y - .5) + .75 * (n1.x - .5)), .42, 2.25);
-    float widthMix = saturate(.50 + 1.25 * (n0.z - .5) + .95 * (n1.z - .5));
-    // Multifractal long-tail convective burst cascade: 70% silky laminar sky, 25% domes, 5% towering anomalies!
-    float bMacro  = smoothstep(.28, .82, n1.y * .55 + n2.x * .45);
-    float bMeso   = pow(saturate(n2.y * .55 + n3.x * .45 + .15 * (n1.y - .5)), 2.2);
-    float bTower  = pow(saturate(n3.z * .50 + n4.y * .50), 3.0);
-    float bTurret = pow(saturate(n5.y * .55 + n6.z * .45), 2.8);
-    // Composite anomalous vertical relief burst (rare dramatic towers, smooth quiet regions!)
-    float burstRelief = saturate(.42 * bMacro * bMeso + .72 * bTower * (.35 + .65 * bMacro) + .45 * bTurret * bTower);
-
-    // Independent phase-shifted mid/high coordinates so Low, Mid, and High decks decouple physically!
-    float3 pMid  = pSw + float3(431.0, -287.0, 193.0);
-    float3 pHigh = pSw + float3(-519.0, 347.0, -409.0);
+    float3 n0 = oc0.n0, n1 = oc0.n1, n2 = oc0.n2, n3 = oc0.n3, n4 = oc0.n4, n5 = oc0.n5, n6 = oc0.n6, n7 = oc0.n7;
+    float lenMod = oc0.lenMod, widthMix = oc0.widthMix, bMacro = oc0.bMacro, burstRelief = oc0.burstRelief;
+    float fHuge = oc0.fHuge, fMeso = oc0.fMeso, fCell = oc0.fCell, fPuff = oc0.fPuff, fFine = oc0.fFine, ridgeConv = oc0.ridgeConv;
 
     // Coarse wind & baseline lookup for flow-aligned curved streamlines
     float4 st0 = state0.SampleLevel(wrapLinear, geoUV(gn), 0);
@@ -585,20 +830,74 @@ float4 bakeReplayAtlas(float3 gn) {
         windDir = normalize(lerp(windDir, normalize(stormTang + float3(1e-5,0,0)), saturate(stormTangW * 1.30)));
     float3 crossDir = normalize(cross(windDir, gn) + float3(1e-5, 0, 0));
 
-    // Step 3: Multi-Scale Fluid Curl Warp dissolves 360x180 ERA5 cells into crisp sweeping fronts & dry slots
+    // Step 3: Multi-Scale Fluid Curl Warp
+    // Static v1 keeps exact oc0 warp; dynamic v2 advects warp octaves per layer so macro
+    // cloud bays & peninsulas translate cleanly instead of sticking to ground coordinates!
     float warpDamp = 1.0 - .82 * stormNear;
     float3 warpMacro = ((n0 - .5) * 95.0 + (n1.yzx - .5) * 58.0) * warpDamp;
     float3 warpMeso  = ((n2 - .5) * 34.0 + (n3.yzx - .5) * 18.0 + (n4 - .5) * 8.5 + (n5.yzx - .5) * 4.0) * warpDamp;
-    float3 warpLow   = (warpMacro * .88 + warpMeso) / 6371.0;
+    float3 wMacL = warpMacro, wMesL = warpMeso;
+    float3 wMacM = warpMacro, wMesM = warpMeso;
+    float3 wMacH = warpMacro;
+    float3 n1M = n1 - .5, n2M = n2 - .5;
+    float3 n0H = n0 - .5, n1H = n1 - .5, n2H = n2 - .5;
+    float fMesoW = fMeso, fCellW = fCell;
+    [branch] if (dyn) {
+        wMacL = 0; wMesL = 0; wMacM = 0; wMesM = 0; wMacH = 0;
+        n1M = 0; n2M = 0; n0H = 0; n1H = 0; n2H = 0;
+        fMesoW = 0; fCellW = 0;
+        [loop] for (int phW = 0; phW < 2; phW++) {
+            float wp  = phW == 0 ? phW0 : phW1;
+            float wpH = phW == 0 ? phHW0 : phHW1;
+            if (wp > .005) {
+                float3 oPh = phW == 0 ? off0 : off1;
+                float3 pWL = (phW == 0 ? gnL0 : gnL1) * 6371.0 + oPh;
+                float3 wn0 = vnoise3(rotA(pWL) * (1.0 / 620.0));
+                float3 wn1 = vnoise3(rotB(pWL) * (1.0 / 270.0) + .35 * (wn0 - .5) + float3(3.1,7.4,2.8));
+                float3 wn2 = vnoise3(rotC(pWL) * (1.0 / 122.0) + .32 * (wn1.yzx - .5) + float3(8.2,1.9,5.3));
+                float3 wn3 = vnoise3(rotA(pWL) * (1.0 / 55.0)  + .28 * (wn2.zxy - .5) + float3(2.7,9.3,6.1));
+                float3 wn4 = vnoise3(rotB(pWL) * (1.0 / 25.5)  + .24 * (wn3.yzx - .5) + float3(6.4,3.7,9.5));
+                float3 wn5 = vnoise3(rotC(pWL) * (1.0 / 13.0)  + .20 * (wn4.zxy - .5) + float3(1.5,8.6,4.2));
+                wMacL += wp * (((wn0 - .5) * 95.0 + (wn1.yzx - .5) * 58.0) * warpDamp);
+                wMesL += wp * (((wn2 - .5) * 34.0 + (wn3.yzx - .5) * 18.0 + (wn4 - .5) * 8.5 + (wn5.yzx - .5) * 4.0) * warpDamp);
+                fMesoW += wp * ((wn1.x - .5) * .90 + (wn2.x - .5) * 1.20 + (wn2.z - .5) * .45);
+                fCellW += wp * ((wn3.x - .5) * 1.30 + (wn3.y - .5) * .65);
+
+                float3 pWM = (phW == 0 ? gnM0 : gnM1) * 6371.0 + oPh;
+                float3 mn0 = vnoise3(rotA(pWM) * (1.0 / 620.0));
+                float3 mn1 = vnoise3(rotB(pWM) * (1.0 / 270.0) + .35 * (mn0 - .5) + float3(3.1,7.4,2.8));
+                float3 mn2 = vnoise3(rotC(pWM) * (1.0 / 122.0) + .32 * (mn1.yzx - .5) + float3(8.2,1.9,5.3));
+                float3 mn3 = vnoise3(rotA(pWM) * (1.0 / 55.0)  + .28 * (mn2.zxy - .5) + float3(2.7,9.3,6.1));
+                float3 mn4 = vnoise3(rotB(pWM) * (1.0 / 25.5)  + .24 * (mn3.yzx - .5) + float3(6.4,3.7,9.5));
+                float3 mn5 = vnoise3(rotC(pWM) * (1.0 / 13.0)  + .20 * (mn4.zxy - .5) + float3(1.5,8.6,4.2));
+                wMacM += wp * (((mn0 - .5) * 95.0 + (mn1.yzx - .5) * 58.0) * warpDamp);
+                wMesM += wp * (((mn2 - .5) * 34.0 + (mn3.yzx - .5) * 18.0 + (mn4 - .5) * 8.5 + (mn5.yzx - .5) * 4.0) * warpDamp);
+                n1M += wp * (mn1 - .5);
+                n2M += wp * (mn2 - .5);
+            }
+            if (wpH > .005) {
+                float3 oPhH = phW == 0 ? offH0 : offH1;
+                float3 pWH = (phW == 0 ? gnH0 : gnH1) * 6371.0 + oPhH;
+                float3 hn0 = vnoise3(rotA(pWH) * (1.0 / 620.0));
+                float3 hn1 = vnoise3(rotB(pWH) * (1.0 / 270.0) + .35 * (hn0 - .5) + float3(3.1,7.4,2.8));
+                float3 hn2 = vnoise3(rotC(pWH) * (1.0 / 122.0) + .32 * (hn1.yzx - .5) + float3(8.2,1.9,5.3));
+                wMacH += wpH * (((hn0 - .5) * 95.0 + (hn1.yzx - .5) * 58.0) * warpDamp);
+                n0H += wpH * (hn0 - .5);
+                n1H += wpH * (hn1 - .5);
+                n2H += wpH * (hn2 - .5);
+            }
+        }
+    }
+    float3 warpLow = (wMacL * .88 + wMesL) / 6371.0;
     warpLow -= gnSwirl * dot(warpLow, gnSwirl);
     float3 gnLow = normalize(gnSwirl + warpLow);
 
-    float3 warpMid = (warpMacro * 1.08 + warpMeso * .95 + windDir * ((n1.z - .5) * 86.0 + (n2.y - .5) * 36.0) * warpDamp) / 6371.0;
+    float3 warpMid = (wMacM * 1.08 + wMesM * .95 + windDir * (n1M.z * 86.0 + n2M.y * 36.0) * warpDamp) / 6371.0;
     warpMid -= gnSwirl * dot(warpMid, gnSwirl);
     float3 gnMid = normalize(gnSwirl + warpMid);
 
-    float3 warpHigh = (warpMacro * 1.24 + windDir * ((n0.z - .5) * 155.0 + (n1.y - .5) * 84.0 + (n2.x - .5) * 38.0) * warpDamp
-                    + crossDir * ((n2.z - .5) * 42.0) * warpDamp) / 6371.0;
+    float3 warpHigh = (wMacH * 1.24 + windDir * (n0H.z * 155.0 + n1H.y * 84.0 + n2H.x * 38.0) * warpDamp
+                    + crossDir * (n2H.z * 42.0) * warpDamp) / 6371.0;
     warpHigh -= gnSwirl * dot(warpHigh, gnSwirl);
     float3 gnHigh = normalize(gnSwirl + warpHigh);
 
@@ -624,103 +923,66 @@ float4 bakeReplayAtlas(float3 gn) {
     float iwpMid  = stMid.r * stMid.r;
     float iwpHigh = stHigh.r * stHigh.r;
 
-    // Coherent 8-octave multi-scale spectral components (tuned right onto MODIS beta ~ 2.4 & HF% ~ 9-10%!)
-    float fHuge = (n0.x - .5) * 1.30 + (n1.z - .5) * 1.10;
-    float fMeso = (n1.x - .5) * .90  + (n2.x - .5) * 1.20 + (n2.z - .5) * .45;
-    float fCell = (n3.x - .5) * 1.30 + (n3.y - .5) * .65;
-    float fPuff = (n4.x - .5) * 1.05 + (n4.y - .5) * .60 + (n5.y - .5) * .62 + (n6.x - .5) * .42 + (n7.x - .5) * .22;
-    float fFine = (n5.x - .5) * .78  + (n6.y - .5) * .62 + (n7.y - .5) * .34;
-    float ridgeConv = 1.0 - abs(2.0 * n4.y - 1.0);
-
-    // Mesoscale regime pockets & high-latitude polar stratus blend (retains silky polar fronts + Sc cells!)
+    // Mesoscale regime pockets & high-latitude polar stratus blend
     float windAni = smoothstep(3.5, 14.0, windSpd);
     float polarW = .76 * smoothstep(.64, .82, abs(gn.y));
     float w0 = semLow.r * (1.0 - polarW);
     float w1 = semLow.g * (1.0 - polarW);
     float w3 = semLow.b;
     float w2 = saturate(1.0 - w0 - w1 - w3);
-    float shiftCO = .54 * saturate(min(w0, w1) * 4.0 + .40 * w0 * smoothstep(.18, .66, vertLow.g)) * tanh(2.0 * fMeso + .85 * fCell);
+    float shiftCO = .54 * saturate(min(w0, w1) * 4.0 + .40 * w0 * smoothstep(.18, .66, vertLow.g)) * tanh(2.0 * fMesoW + .85 * fCellW);
     w0 = max(.001, w0 - shiftCO); w1 = max(.001, w1 + shiftCO);
-    float shiftCS = .28 * saturate(min(w2, w3) * 3.5 + .22 * w3) * tanh(1.6 * fCell);
+    float shiftCS = .28 * saturate(min(w2, w3) * 3.5 + .22 * w3) * tanh(1.6 * fCellW);
     w2 = max(.001, w2 + shiftCS); w3 = max(.001, w3 - shiftCS);
     float wSum = w0 + w1 + w2 + w3;
     w0 /= wSum; w1 /= wSum; w2 /= wSum; w3 /= wSum;
 
-    // =================== LOW LAYER (3.0 km) ===================
-    // 1. Closed-cell Marine Stratocumulus (Peru / Atlantic / Namibia):
-    //    Organic cauliflower cloud pancakes (Worley F1 domes, ZERO cracked-marble Voronoi straight lines!)
-    //    separated by subtle sunlit interstitial ripples & clean sharp ocean leads!
-    float closedZ = .65 * fMeso + .55 * fCell + .42 * fPuff;
-    float crownClosed = .32 + .24 * fMeso + .35 * burstRelief;
-    float closedCarve = 0;
-    [branch] if (w0 > .03 && layLow.r > .03) {
-        float3 pwC = pSw + (n1 - .5) * 68.0 + (n2 - .5) * 44.0 + (n3.yzx - .5) * 22.0 + (n4 - .5) * 11.0;
-        float2 cSmall = worleyCell3(rotA(pwC) * (1.0 / 19.0));
-        float2 cLarge = worleyCell3(rotB(pwC) * (1.0 / 44.0) + float3(5.3, 1.9, 7.1));
-        float sizeMix = saturate(.38 + 1.25 * (n1.z - .5) + .85 * (n0.x - .5) + .32 * vertLow.g);
-        float f1  = lerp(cSmall.x, cLarge.x, sizeMix);
-        // Organic billow pancake domes (NOT straight Voronoi polygon webs!) with crisp MODIS-like stratocumulus pillows
-        float pancake = smoothstep(.84, .12, f1 + .20 * (n4.z - .5) + .14 * (n5.x - .5));
-        float cellRim = smoothstep(.20, .02, lerp(cSmall.y, cLarge.y, sizeMix) + .06 * (n4.x - .5)) * (.45 + .55 * n5.z);
-        float deckWave = saturate(.48 + .95 * fMeso + .52 * fCell);
-        // Clean, sharp irregular dry-air leads & rifts opening all the way to clear dark-blue ocean!
-        float leadField = .55 * fMeso + .62 * fCell + .42 * fPuff + .48 * (pancake - .5);
-        float leadBreak = smoothstep(-.08, -.52, leadField) * smoothstep(.22, .72, 1.0 - deckWave);
-        closedZ = .74 * (pancake - .38) - .32 * cellRim + .70 * fMeso + .50 * fCell + .52 * fPuff + .38 * fFine - 1.55 * leadBreak;
-        crownClosed = saturate(.08 + .82 * pancake * (.55 + .45 * deckWave) + .22 * saturate(.5 + fPuff + .45 * fFine) + .16 * pancake * burstRelief - .36 * cellRim);
-        closedCarve = w0 * saturate(leadBreak * 1.15 + .14 * cellRim * (1.0 - .55 * deckWave));
+    // =================== LOW LAYER (3.0 km) — Single-Loop Dual-Phase Flow-Advected ===================
+    float closedZ = 0, crownClosed = .35, closedCarve = 0;
+    float openZ = 0, crownOpen = .35, cumulusZ = 0, crownCumulus = .35;
+    float streetsZ = 0, crownStreets = .35, polarStratus = 0, crownPolar = .35, polarRibbon = 0;
+    float fMesoL = 0, fCellL = 0, fPuffL = 0, fFineL = 0, fHugeL = 0;
+    float sumW = max(.5, phW0 + phW1);
+    [loop] for (int phL = 0; phL < 2; phL++) {
+        float wPh = phL == 0 ? phW0 : phW1;
+        if (wPh > .005) {
+            float tauPh = phL == 0 ? tau0 : tau1;
+            float3 gnL = phL == 0 ? gnL0 : gnL1;
+            float3 oPh = phL == 0 ? off0 : off1;
+            float3 swL = gnSwirl, d1a, d1b; float d2a, d2b, d2c;
+            if (dyn) replayStormSwirl(gnL, tauPh, swL, d1a, d1b, d2a, d2b, d2c);
+            ReplayOct oL = oc0;
+            if (dyn) oL = evalReplayOctaves(swL * 6371.0 + oPh);
+            float cZ, crC, cc, oZ, crO, cuZ, crCu, stZ, crSt, pS, crP, pR;
+            evalReplayLowDetail(swL * 6371.0 + oPh, gnL * 6371.0 + oPh, oL, windDir, crossDir, windAni, stormTangW, polarW, w0, w1, w2, w3, layLow.r, vertLow.g,
+                                cZ, crC, cc, oZ, crO, cuZ, crCu, stZ, crSt, pS, crP, pR);
+            closedZ += wPh * cZ;
+            crownClosed += wPh * (crC - .35);
+            closedCarve += (wPh * cc) / sumW;
+            openZ += wPh * oZ;
+            crownOpen += wPh * (crO - .35);
+            cumulusZ += wPh * cuZ;
+            crownCumulus += wPh * (crCu - .35);
+            streetsZ += wPh * stZ;
+            crownStreets += wPh * (crSt - .35);
+            polarStratus += wPh * pS;
+            crownPolar += wPh * (crP - .35);
+            polarRibbon += wPh * pR;
+            fHugeL += wPh * oL.fHuge;
+            fMesoL += wPh * oL.fMeso;
+            fCellL += wPh * oL.fCell;
+            fPuffL += wPh * oL.fPuff;
+            fFineL += wPh * oL.fFine;
+        }
     }
-
-    // 2. Open-cell Marine Stratocumulus (SE Pacific / Trade Transitions):
-    //    Organic broken convective cumulus rings & scattered popcorn puffs (ZERO geometric Voronoi foam web!)
-    float openZ = .60 * fCell + .58 * fPuff;
-    float crownOpen = .35 + .40 * burstRelief;
-    [branch] if (w1 > .03 && layLow.r > .03) {
-        float3 pwO = pSw + (n0 - .5) * 90.0 + (n1.yzx - .5) * 86.0 + (n2 - .5) * 52.0 + (n3 - .5) * 28.0 + (n4.zxy - .5) * 14.0;
-        float2 o1 = worleyCell3(rotB(pwO) * (1.0 / 42.0) + float3(2.7, 9.1, 4.3));
-        float2 o2 = worleyCell3(rotC(pwO) * (1.0 / 88.0) + float3(8.4, 3.2, 1.6));
-        float go = lerp(o1.y, o2.y, saturate(.46 + 1.20 * (n1.y - .5) + .80 * (n0.y - .5)));
-        // Strongly broken, discontinuous cumulus arcs (never an unbroken polygonal foam network!)
-        float wall = smoothstep(.22, .025, go + .11 * (n4.x - .5) + .06 * (n5.y - .5));
-        float popcorn = smoothstep(.30, .76, n4.y * .32 + n5.y * .32 + n6.x * .22 + n7.x * .14);
-        float arcBreak = smoothstep(.26, .74, .48 + .92 * fMeso + .62 * fCell + .45 * (n3.z - .5));
-        float beadWall = wall * (.10 + 1.38 * popcorn) * (.15 + 1.08 * arcBreak);
-        float strayPop = smoothstep(.54, .84, n4.x * .28 + n5.x * .36 + n6.y * .22 + n7.y * .14) * .85;
-        openZ = 2.65 * max(beadWall, strayPop * .62) - 1.26 + .48 * fMeso + .52 * fPuff + .38 * fFine;
-        crownOpen = saturate(.10 + .54 * max(beadWall, strayPop * .55) + .40 * max(beadWall, strayPop * .55) * burstRelief);
-    }
-
-    // 3. Coherent Trade Cumulus & Flower Arcs (variable-length wind-aligned bands + anomalous flower clusters!)
-    float cuStreak = 0;
-    [branch] if (w2 > .05 && layLow.r > .03) {
-        cuStreak = flowStreak3(pKm, windDir, crossDir, 15.0, lenMod * .80, widthMix, (n1.y - .5) * 1.2, (n2 - .5) * 32.0);
-    }
-    float cuArc = 1.0 - abs(2.0 * n2.y - 1.0);
-    float cuCluster = .78 * fMeso + .68 * (cuArc - .48) + .90 * fCell + (.45 * lerp(.35, 1.0, windAni) * smoothstep(.10, .42, layLow.r)) * cuStreak;
-    float bankShape = .68 * (n4.x - .48) + .48 * (n4.y - .48) + .42 * (n5.y - .48) + .30 * (n6.x - .5) + .16 * (n7.x - .5);
-    float cumulusZ = cuCluster + .86 * bankShape;
-    float crownCumulus = saturate(.22 + .34 * saturate(.5 + .55 * fCell + .45 * fPuff + .30 * fFine) + .42 * burstRelief * smoothstep(-.15, .50, cumulusZ));
-
-    // 4. Long-Tail Wind-Aligned Cloud Streets (varying continuously from 6 km hair-streets to 32 km rolls!)
-    float rolls = 0;
-    [branch] if (w3 > .04 && layLow.r > .03) {
-        rolls = flowStreak3(pKm, windDir, crossDir, 13.5, lenMod * 1.15, widthMix, (n1.z - .5) * 1.0, (n2 - .5) * 26.0) * lerp(.45, 1.0, windAni);
-    }
-    float streetsZ = 1.75 * rolls + .55 * fMeso + .50 * bankShape;
-    float crownStreets = saturate(.20 + .34 * saturate(.5 + .60 * rolls + .40 * fPuff + .25 * fFine) + .40 * burstRelief * saturate(.5 + rolls));
-
-    // 5. High-Detail Polar Striated Stratus & Polar Streets (silky laminar sheets + billow cells, gated by wind!)
-    float polarStratus = 0;
-    float polarRibbon = 0;
-    [branch] if (polarW > .02 && layLow.r > .02) {
-        polarRibbon = flowStreak3(pKm, windDir, crossDir, 15.0, lenMod * .95, widthMix, (n1.y - .5) * 1.4, (n1 - .5) * 52.0 + (n3 - .5) * 16.0);
-        float polarRibW = lerp(.55, 1.48, max(windAni, stormTangW) * smoothstep(.12, .45, layLow.r));
-        polarStratus = polarRibW * polarRibbon + .22 * fHuge + .68 * fMeso + .62 * fCell + .58 * fPuff + .44 * fFine;
-    }
+    crownClosed = saturate(crownClosed);
+    crownOpen = saturate(crownOpen);
+    crownCumulus = saturate(crownCumulus);
+    crownStreets = saturate(crownStreets);
+    crownPolar = saturate(crownPolar);
 
     float zLowSub = w0 * closedZ + w1 * openZ + w2 * cumulusZ + w3 * streetsZ;
     float zLow = lerp(zLowSub, polarStratus, polarW);
-    float crownPolar = saturate(.22 + .36 * saturate(.5 + .45 * fCell + .40 * fPuff + .30 * fFine + .25 * polarRibbon) * (.62 + .38 * bMacro) + .30 * burstRelief);
     float crownLow = lerp(w0 * crownClosed + w1 * crownOpen + w2 * crownCumulus + w3 * crownStreets, crownPolar, polarW);
 
     float rLow = layLow.r;
@@ -730,21 +992,37 @@ float4 bakeReplayAtlas(float3 gn) {
     float lowCov = smoothstep(.015, .10, rLow) * saturate(lowBias + (rLow - .5) * lowGain + lowAmp * zLow);
     lowCov *= smoothstep(.06 + .04 * w2, .22 + .05 * w2, lowCov);
 
-    // =================== MID LAYER (11.5 km — Variable-Scale Sweeping Fronts & Anomalous Convective Towers!) ===================
+    // =================== MID LAYER (11.5 km) — Single-Loop Dual-Phase Flow-Advected ===================
     float wConv = semMid.a * (1.0 - polarW * .75);
     float wFront = 1.0 - wConv;
-    float midRibbon = 0;
-    [branch] if (layMid.g > .02) {
-        float3 ribDir = normalize(windDir * .88 + crossDir * .22);
-        midRibbon = flowStreak3(pKm + float3(431.0, -287.0, 193.0), ribDir, crossDir, 16.0, lenMod * 1.20, widthMix,
-                                (n1.z - .5) * 1.4, (n1.yzx - .5) * 58.0 + (n2 - .5) * 20.0);
+    float midRibbon = 0, midFine = 0, convCluster = 0, fHugeM = 0;
+    float3 ribDir = normalize(windDir * .88 + crossDir * .22);
+    [loop] for (int phM = 0; phM < 2; phM++) {
+        float wPh = phM == 0 ? phW0 : phW1;
+        if (wPh > .005) {
+            float tauPh = phM == 0 ? tau0 : tau1;
+            float3 gnM = phM == 0 ? gnM0 : gnM1;
+            float3 oPh = phM == 0 ? off0 : off1;
+            float3 swM = gnSwirl, d1a, d1b; float d2a, d2b, d2c;
+            if (dyn) replayStormSwirl(gnM, tauPh, swM, d1a, d1b, d2a, d2b, d2c);
+            ReplayOct oM = oc0;
+            if (dyn) oM = evalReplayOctaves(swM * 6371.0 + oPh);
+            float3 pM = swM * 6371.0 + oPh + float3(431.0, -287.0, 193.0);
+            float mR = 0;
+            [branch] if (layMid.g > .02)
+                mR = flowStreak3(gnM * 6371.0 + oPh + float3(431.0, -287.0, 193.0), ribDir, crossDir, 16.0, oM.lenMod * 1.20, oM.widthMix,
+                                 (oM.n1.z - .5) * 1.4, (oM.n1.yzx - .5) * 58.0 + (oM.n2 - .5) * 20.0);
+            float3 mf = vnoise3(rotB(pM) * (1.0 / 12.0) + .20 * (oM.n4 - .5));
+            midRibbon += wPh * mR;
+            midFine += wPh * ((mf.x - .5) * 1.00 + (oM.n6.z - .5) * .56 + (oM.n7.z - .5) * .30);
+            convCluster += wPh * (.52 * oM.fMeso + .85 * oM.fCell + .78 * (oM.ridgeConv - .45) + .62 * (mf.y - .48) + .40 * (oM.n6.x - .5) + .22 * (oM.n7.y - .5));
+            fHugeM += wPh * oM.fHuge;
+        }
     }
-    float3 mFine3 = vnoise3(rotB(pMid) * (1.0 / 12.0) + .20 * (n4 - .5));
-    float midFine = (mFine3.x - .5) * 1.00 + (n6.z - .5) * .56 + (n7.z - .5) * .30;
+    float fHugeUse = dyn ? fHugeM : fHuge;
     float midRibW = 1.88 * lerp(.75, 1.0, smoothstep(.08, .35, layMid.g));
-    float convCluster = .52 * fMeso + .85 * fCell + .78 * (ridgeConv - .45) + .62 * (mFine3.y - .48) + .40 * (n6.x - .5) + .22 * (n7.y - .5);
-    float zMid = wFront * (midRibW * midRibbon + .48 * fHuge + .42 * fMeso + .34 * fCell + .68 * midFine)
-               + wConv * (1.35 * convCluster + .36 * fHuge);
+    float zMid = wFront * (midRibW * midRibbon + .48 * fHugeUse + .42 * fMesoL + .34 * fCellL + .68 * midFine)
+               + wConv * (1.35 * convCluster + .36 * fHugeUse);
     float rMid = layMid.g;
     float midAmp = .78 * (1.0 - .18 * rMid * rMid) + .16 * wConv;
     float midGain = lerp(2.05, 2.60, wFront);
@@ -752,34 +1030,53 @@ float4 bakeReplayAtlas(float3 gn) {
     float midCov = smoothstep(.016, .10, rMid) * saturate(midBias + (rMid - .5) * midGain + midAmp * zMid);
     midCov *= smoothstep(.03, .24, midCov);
 
-    // =================== HIGH / CIRRUS LAYER (22.0 km — Anticyclonic Outflow & Jet-Stream Filaments!) ===================
+    // =================== HIGH / CIRRUS LAYER (22.0 km) — Single-Loop Dual-Phase Flow-Advected ===================
     float wCirrus = vertHigh.a;
     float wVeil = 1.0 - wCirrus;
-    float ciRibbon = 0;
-    float ciOutflow = 0;
-    [branch] if (layHigh.b > .02 || stormTangW > .03 || stormOutW > .03) {
-        float ciL = lerp(lenMod * 1.30, 1.45 * lerp(.65, 1.45, n1.y), saturate(stormTangW));
-        float ciMix = lerp(widthMix, saturate(.25 + .75 * n2.z), saturate(stormTangW));
-        ciRibbon = flowStreak3(pKm + float3(-519.0, 347.0, -409.0), windDir, crossDir, 14.5, ciL, ciMix,
-                               (n0.y - .5) * 1.5, (n0 - .5) * 64.0 + (n2.yzx - .5) * 24.0);
-        // True anticyclonic radial-outward cirrus plumes above outer cyclonic storm bands!
-        if (stormOutW > .04) {
-            float3 outDir = normalize(lerp(windDir, normalize(stormOutTang + float3(1e-5, 0, 0)), saturate(stormOutW * 1.35)));
-            float3 outCross = normalize(cross(outDir, gn) + float3(1e-5, 0, 0));
-            ciOutflow = flowStreak3(pKm + float3(277.0, 613.0, -181.0), outDir, outCross, 13.0, 1.65, .25,
-                                    (n1.x - .5) * 1.2, (n0 - .5) * 48.0);
+    float ciRibbon = 0, ciOutflow = 0, ciFine = 0;
+    [loop] for (int phH = 0; phH < 2; phH++) {
+        float wPh = phH == 0 ? phHW0 : phHW1;
+        if (wPh > .005) {
+            float tauPh = phH == 0 ? tauH0 : tauH1;
+            float3 gnH = phH == 0 ? gnH0 : gnH1;
+            float3 oPhH = phH == 0 ? offH0 : offH1;
+            float3 swH = gnSwirl, d1a, d1b; float d2a, d2b, d2c;
+            if (dyn) replayStormSwirl(gnH, tauPh, swH, d1a, d1b, d2a, d2b, d2c);
+            ReplayOct oH = oc0;
+            if (dyn) oH = evalReplayOctaves(swH * 6371.0 + oPhH);
+            float3 pH = swH * 6371.0 + oPhH + float3(-519.0, 347.0, -409.0);
+            float cR = 0, cO = 0;
+            [branch] if (layHigh.b > .02 || stormTangW > .03 || stormOutW > .03) {
+                float ciL = lerp(oH.lenMod * 1.30, 1.45 * lerp(.65, 1.45, oH.n1.y), saturate(stormTangW));
+                float ciMix = lerp(oH.widthMix, saturate(.25 + .75 * oH.n2.z), saturate(stormTangW));
+                cR = flowStreak3(gnH * 6371.0 + oPhH + float3(-519.0, 347.0, -409.0), windDir, crossDir, 14.5, ciL, ciMix,
+                                 (oH.n0.y - .5) * 1.5, (oH.n0 - .5) * 64.0 + (oH.n2.yzx - .5) * 24.0);
+                if (stormOutW > .04) {
+                    float3 outDir = normalize(lerp(windDir, normalize(stormOutTang + float3(1e-5, 0, 0)), saturate(stormOutW * 1.35)));
+                    float3 outCross = normalize(cross(outDir, gn) + float3(1e-5, 0, 0));
+                    cO = flowStreak3(gnH * 6371.0 + oPhH + float3(277.0, 613.0, -181.0), outDir, outCross, 13.0, 1.65, .25,
+                                     (oH.n1.x - .5) * 1.2, (oH.n0 - .5) * 48.0);
+                }
+            }
+            float3 hf = vnoise3(rotC(pH) * (1.0 / 10.5) + .22 * (oH.n4.zxy - .5));
+            ciRibbon += wPh * cR;
+            ciOutflow += wPh * cO;
+            ciFine += wPh * ((hf.x - .5) * 1.00 + ((1.0 - 2.0 * abs(hf.y - .5)) - .704) * 1.05 + (oH.n7.x - .5) * .24);
         }
     }
-    float3 hFine3 = vnoise3(rotC(pHigh) * (1.0 / 10.5) + .22 * (n4.zxy - .5));
-    float ciFine = (hFine3.x - .5) * 1.00 + ((1.0 - 2.0 * abs(hFine3.y - .5)) - .704) * 1.05 + (n7.x - .5) * .24;
-    float zHigh = wCirrus * (2.00 * ciRibbon + .72 * ciFine + .28 * fPuff)
-                + wVeil * (.48 * fMeso + .55 * convCluster + 1.48 * ciRibbon + .58 * ciFine);
+    float zHigh = wCirrus * (2.00 * ciRibbon + .72 * ciFine + .28 * fPuffL)
+                + wVeil * (.48 * fMesoL + .55 * convCluster + 1.48 * ciRibbon + .58 * ciFine);
     float rHigh = layHigh.b;
     float highCov = smoothstep(.018, .12, rHigh) * saturate(.40 + (rHigh - .5) * 1.65 + .95 * zHigh);
     highCov *= smoothstep(.01, .28, highCov);
 
+    // Remap aliases for storm loop below (rotates spiral arms coherently in dynamic v2!)
+    fMeso = fMesoL; fCell = fCellL; fPuff = fPuffL; fFine = fFineL;
+    if (dyn) fHuge = fHugeL;
+
     // =================== REALISTIC MODIS/ISS HURRICANES (SPIRAL-ALIGNED MULTI-SCALE 3D TOPOGRAPHY!) ===================
     float stormBoostLwp = 0, stormBoostIwp = 0, stormEye = 0, stormWall = 0, stormCdo = 0, stormBandBoost = 0;
+    int nS = min(3, (int)(northPole.w + .5));
     [loop] for (int s = 0; s < nS; s++) {
         float3 sc = stormCore[s].xyz;
         float3 d3 = gn - sc;
@@ -798,18 +1095,20 @@ float4 bakeReplayAtlas(float3 gn) {
             float bandCut = smoothstep(BAND_OUTER, BAND_OUTER * .32, rKm);
             float catScale = smoothstep(16.0, 46.0, peak);
             float sPhase = (float)s * 2.31 + dot(sc, float3(3.1, 5.7, 2.3));
+            float angSpin = dyn ? (smoothstep(14.0, 44.0, peak) * 0.000095 * exp(-rKm / 340.0) * smoothstep(BAND_OUTER, BAND_OUTER * .32, rKm) * tBake) : 0.0;
+            ang -= angSpin;
             float outFade = smoothstep(eyeR * 1.0, eyeR * 4.2, rKm);
             float rOrg = max(0.0, rKm + outFade * (145.0 * fMeso + 68.0 * fCell + 28.0 * fPuff));
             float asym = max(.36, .56 + .42 * cos(ang - sPhase) + .20 * cos(2.0 * ang - sPhase * 1.55));
             float plumeDir = saturate(.45 + .55 * cos(ang - sPhase));
 
-            float battlement = .18 * (n3.y - .5) + .14 * (n4.y - .5) + .08 * (n5.x - .5);
+            float battlement = dyn ? (.22 * fCellL + .18 * fPuffL) : (.18 * (n3.y - .5) + .14 * (n4.y - .5) + .08 * (n5.x - .5));
             float rho = rKm / eyeR + battlement;
             float eyeStr = smoothstep(28.0, 42.0, peak);
             float eye = saturate((1.02 - rho) * 1.70) * eyeStr;
             float stadiumSlope = smoothstep(.28, 2.05, rho);
             // Organic fibrous eyewall mesovortices blending seamlessly into CDO spiral bands (NO hard clay caldera!)
-            float wallAzim = .72 + .28 * cos(ang - sPhase + .8) + .26 * (n3.x - .5);
+            float wallAzim = .72 + .28 * cos(ang - sPhase + .8) + (dyn ? (.26 * fCellL) : (.26 * (n3.x - .5)));
             float wallIn = smoothstep(.78, 1.62, rho);
             float wallOut = exp(-pow(max(0.0, rho - 1.62) / 3.8, 1.65));
             float wall = wallIn * wallOut * saturate(wallAzim) * smoothstep(22.0, 36.0, peak);
@@ -858,10 +1157,10 @@ float4 bakeReplayAtlas(float3 gn) {
             float gwWin = smoothstep(eyeR * 1.8, eyeR * 4.5, rKm) * cdoEnv;
             float gravWave = .5 + .5 * sin(rKm * .23 + 2.2 * fMeso + 1.5 * fCell); // ~27 km radiating outflow waves
             float outRibs  = saturate(.50 + 1.28 * outStream);
-            float giantDome = pow(saturate(plumeDir * .55 + .45 * n2.x), 1.45) * cdoEnv;
-            float hotTowers = pow(saturate(spiralRidge * .42 + .34 * ridgeConv + .24 * n5.y), 1.75) * cdoEnv;
-            float mesoTowers = pow(saturate(spiralRidge * .36 + .32 * n3.x + .32 * n4.y), 1.85) * cdoEnv;
-            float turretPops = pow(saturate(spiralRidge * .34 + .32 * n5.x + .34 * n6.y), 2.05) * cdoEnv;
+            float giantDome = pow(saturate(plumeDir * .55 + .45 * (dyn ? saturate(.5 + .5 * fMesoL) : n2.x)), 1.45) * cdoEnv;
+            float hotTowers = pow(saturate(spiralRidge * .42 + .34 * (dyn ? saturate(.5 + .6 * fPuffL) : ridgeConv) + .24 * (dyn ? saturate(.5 + .7 * fFineL) : n5.y)), 1.75) * cdoEnv;
+            float mesoTowers = pow(saturate(spiralRidge * .36 + .32 * (dyn ? saturate(.5 + .5 * fCellL) : n3.x) + .32 * (dyn ? saturate(.5 + .55 * fPuffL) : n4.y)), 1.85) * cdoEnv;
+            float turretPops = pow(saturate(spiralRidge * .34 + .32 * (dyn ? saturate(.5 + .6 * fPuffL) : n5.x) + .34 * (dyn ? saturate(.5 + .7 * fFineL) : n6.y)), 2.05) * cdoEnv;
             float canopyH = cdo * (.16 + .40 * spiralHeight + .20 * giantDome + .18 * gravWave * gwWin + .18 * outRibs)
                           + .58 * hotTowers + .42 * mesoTowers + .32 * turretPops + .06 * outFib;
             float bandCrest = swBand * (.22 + .58 * pow(spiralHeight, 1.25) * (.55 + .45 * bMacro) + .30 * burstRelief);
@@ -915,7 +1214,7 @@ float4 bakeReplayAtlas(float3 gn) {
 // Smooth 4-step Parallax Occlusion Raymarch (POM) over the 16384x8192 mipmapped heightfield!
 // Eliminates single-step pixel tearing at grazing angles while rendering genuine 3-11 km vertical
 // cloud walls & towering 22 km hurricane eyewalls with silky curved silhouettes!
-float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4 chW, out float3 gnOut) {
+float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4 chW, int layerIdx, out float3 gnOut) {
     float cosV = max(.28, abs(dot(n, d)));
     float3 vTan = d - n * dot(d, n);
     float spanKm = min(dispKm / cosV, 26.0);
@@ -925,7 +1224,7 @@ float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4
     bool hit = false;
     [loop] for (int k = 0; k <= 4; k++) {
         float z = 1.0 - k * .25;
-        float4 s = replayAtlasRaw(normalize(cur), foot);
+        float4 s = replayAtlasRaw(normalize(cur), foot, layerIdx);
         float h = dot(s, chW);
         if (!hit && h >= z) {
             float denom = max(.001, (h - z) - (prevH - prevZ));
@@ -939,7 +1238,7 @@ float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4
         cur += vStep;
     }
     gnOut = normalize(gn - vStep * (4.0 * (1.0 - hitT)));
-    return replaySampleLEO(gnOut, foot);
+    return replaySampleLEO(gnOut, foot, layerIdx);
 }
 
 // Physically exact spherical-shell Chapman + Rayleigh + weak Chappuis Ozone + Aerosol transmittance!
@@ -986,16 +1285,16 @@ float3 replayHazeCol(float e, float mu) {
 // Uses replaySmoothHeight (NEVER m3 opacity cliffs!) and compares shadow taps against consistent
 // raw atlas height h0Raw -> crisp sunlit cumulus puffs & sweeping shadows, ZERO charcoal spray-paint!
 void replayReliefLight(float3 gn, float3 sunGeo, float e, float foot, float reliefM, float4 chW,
-                       float grazing, out float slope, out float selfShadow) {
+                       int layerIdx, float grazing, out float slope, out float selfShadow) {
     slope = 0;
     selfShadow = 0;
     float3 gE = normalize(cross(gn, float3(0, 1, 0)) + float3(0, 0, 1e-5));
     float3 gN = cross(gE, gn);
     float dM = clamp(foot * 1.05, 650.0, 12000.0);
     float dA = dM / 6371000.0;
-    float hC = replaySmoothHeight(gn, foot, chW);
-    float hE = replaySmoothHeight(normalize(gn + gE * dA), foot, chW);
-    float hN = replaySmoothHeight(normalize(gn + gN * dA), foot, chW);
+    float hC = replaySmoothHeight(gn, foot, chW, layerIdx);
+    float hE = replaySmoothHeight(normalize(gn + gE * dA), foot, chW, layerIdx);
+    float hN = replaySmoothHeight(normalize(gn + gN * dA), foot, chW, layerIdx);
     float rEff = reliefM * (1.0 - .22 * grazing);
     float3 bN = normalize(gn - gE * ((hE - hC) * rEff / dM) - gN * ((hN - hC) * rEff / dM));
     slope = clamp(dot(bN, sunGeo) - e, -.68, .65);
@@ -1004,12 +1303,12 @@ void replayReliefLight(float3 gn, float3 sunGeo, float e, float foot, float reli
     float3 sTan = sunGeo - gn * e;
     float stLen = length(sTan);
     if (stLen > 1e-4 && e < .68) {
-        float h0Raw = dot(replayAtlasRaw(gn, max(foot, 1100.0)), chW);
+        float h0Raw = dot(replayAtlasRaw(gn, max(foot, 1100.0), layerIdx), chW);
         float3 sDir = sTan / stLen;
         float tanE = max(.032, max(0.0, e) / max(.20, stLen));
         float stepM = clamp(foot * 2.1, 2400.0, 14000.0);
         [loop] for (int k = 0; k < 5; k++) {
-            float4 sTap = replayAtlasRaw(normalize(gn + sDir * (stepM / 6371000.0)), max(foot, stepM * .20));
+            float4 sTap = replayAtlasRaw(normalize(gn + sDir * (stepM / 6371000.0)), max(foot, stepM * .20), layerIdx);
             float hTap = dot(sTap, chW);
             float hRay = h0Raw + (stepM / max(2200.0, rEff)) * tanE;
             float occ = saturate((hTap - hRay) * 2.25);
@@ -1038,7 +1337,11 @@ float4 earthColumn(float3 n,float blend) {
 
 // Displace the same billows in the flight and sunlight passes.
 float3 earthOffset(float3 n) {
-    float3 dir = isReplay() ? geographic(n) : n;
+#ifdef ASVC_REPLAY
+    float3 dir = geographic(flightAdvectLow(n));
+#else
+    float3 dir = n;
+#endif
     return .61*(noise3(dir.zxy*(eye.w/217000)).abr-.5);
 }
 
@@ -1047,7 +1350,8 @@ float4 earthWeather(float3 n) {
     float4 layers,state;
 #ifdef ASVC_REPLAY
     earthSample(gn,orbit.y,layers,state);
-    float3 q = gn*(6371.0/82.0);
+    float3 gnAdv = geographic(flightAdvectLow(n));
+    float3 q = gnAdv*(6371.0/82.0);
     float4 field0 = noise3(q);
     float bank = field0.a-.5;
     float pockets = noise3(q.zxy*2.31+.14*(field0.abr-.5)).b-.5;
@@ -1121,7 +1425,11 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     if (options.w<=layer.y || abs(p.y)>.99*length(p)) return 0;
     float storm = (options.w-layer.x)/(layer.y-layer.x);
     if (h>=storm) return 0;
-    float3 up = normalize(p);
+    float3 pL = p;
+#ifdef ASVC_REPLAY
+    pL = flightAdvectLow(p);
+#endif
+    float3 up = normalize(pL);
     float tiles = eye.w/(19500*style.x);
     float3 pos = up*tiles;
     float3 origin = float3(.39,.62,.12);
@@ -1143,10 +1451,14 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         // glancing cuts or displacing it as the camera moves.
         float offset = abs(length(centre)-tiles);
         if (offset<.205) {
-            float4 localWeather = weather(centre);
+            float3 trueCentre = centre;
+#ifdef ASVC_REPLAY
+            trueCentre = flightUnadvectLow(centre);
+#endif
+            float4 localWeather = weather(trueCentre);
             cell.base = localWeather.z;
             float potential = smoothstep(.36,.69,localWeather.x)*(1-.96*localWeather.y)*
-                (1-smoothstep(.68,.96,abs(normalize(centre).y)))*(1-smoothstep(.115,.205,offset));
+                (1-smoothstep(.68,.96,abs(normalize(trueCentre).y)))*(1-smoothstep(.115,.205,offset));
             cell.pulse = .5+.5*sin(6*style.z + 18*seed.a);
             cell.energy = saturate(potential*(.42+.8*cell.pulse)+.45*(seed.b-.5)*smoothstep(.05,.30,potential));
         }
@@ -1164,7 +1476,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     // Updrafts gather into turrets around a rising core. Above the
     // inversion, outflow spreads in a shallower downwind sheet.
     float3 wind = cross(float3(0,1,0),up);
-    float3 uv = p/(16900*style.x)-up*.032*sin(6*style.z);
+    float3 uv = pL/(16900*style.x)-up*.032*sin(6*style.z);
     float4 shape = noise3(uv);
     float4 detail = noise3(uv*3.61+.038*shape.abr);
     float folds = (detail.g-.5)*.063+(detail.r-.5)*.032;
@@ -1263,18 +1575,28 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     bool hasLow = hLow>.005 && hLow<1.16 && w.x>=.035;
     if (!hasMid && !hasLow) return tower;
     float3 up = normalize(p);
-    float3 q = p / (16900*style.x);
+    float3 pL = p;
+    float3 pM = p;
+#ifdef ASVC_REPLAY
+    pL = flightAdvectLow(p);
+    pM = flightAdvectMid(p);
+#endif
+    float3 q = pL / (16900*style.x);
 #ifdef ASVC_EARTH
     if (temporal.w>0) q += earthOffset(up);
 #endif
     if (hasMid) {
-        float4 mid = noise3(q*.64 + float3(.17,.36,.04)+ .06*sin(style.z));
+        float3 qM = pM / (16900*style.x);
+#ifdef ASVC_EARTH
+        if (temporal.w>0) qM += earthOffset(up);
+#endif
+        float4 mid = noise3(qM*.64 + float3(.17,.36,.04)+ .06*sin(style.z));
         float level = 1.09+.29*(mid.b-.5)-.12*w.y;
         float thickness = .055+.14*smoothstep(.54,.81,w.w);
         float depth = abs(h-level)/thickness;
         float wet = mid.r+.34*(mid.g-.48)+1.6*(w.w-.65)-.48;
         if (fine>0 && depth<1) {
-            float4 ripples = noise3(q.zxy*3.2+mid.bra*.13);
+            float4 ripples = noise3(qM.zxy*3.2+mid.bra*.13);
             wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
         tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
@@ -1284,7 +1606,7 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     h = hLow;
     // Pull some of a cumulus crown down into its supporting stem.
     float stem = (1-w.y)*smoothstep(.23,.63,w.x);
-    float3 main = q + up*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
+    float3 main = q + normalize(pL)*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
     float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
     q += flow*.031;
     float4 n = noise3(main+.019*flow);
@@ -1799,8 +2121,9 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     float path = 1/max(.16,abs(dot(n,d)));
 #ifdef ASVC_EARTH
     [branch] if (temporal.w>0 && isReplay()) {
-        // Sample the exact 8192x4096 3-layer replay atlas so distant flight clouds match Orbit() seamlessly!
-        float4 atl = replaySampleLEO(geographic(n), max(footprint, 900.0));
+        // Sample the exact replay atlas so distant horizon flight clouds match Orbit() seamlessly
+        // without pulling replaySampleLEO's micro-detail loop into March().
+        float4 atl = replayAtlasRaw(geographic(n), max(footprint, 900.0), 0);
         float opacity = saturate(1.0 - (1.0 - atl.r) * (1.0 - atl.g) * (1.0 - atl.b * .72));
         float3 tint = lerp(float3(1,.36,.15),float3(1,.985,.975),smoothstep(-.06,.24,e));
         float3 c = tint*(.18+.86*pow(saturate(e),.72))*(.84+.18*atl.a);
@@ -2054,7 +2377,25 @@ float surfaceDistance(float3 p,float3 d,float z) {
     return surface;
 }
 
+int2 updateOffset(int stride) {
+    int phase = int(temporal.y) % (stride*stride);
+    if (stride==4) {
+        // Each run of four samples covers all quadrants.
+        int2 quad = int2(phase&1,(phase^(phase>>1))&1);
+        int2 sub = int2((phase>>2)&1,(phase>>3)&1);
+        return quad*2+(sub^quad.yx);
+    }
+    int y = phase/stride;
+    return int2((phase+y)%stride,stride==3 ? (phase+2*y)%3 : y);
+}
+
 Result Orbit(Raster r) {
+    if (orbit.z>1) {
+        int stride = int(orbit.z);
+        float2 size = ceil(target.xy/options.x);
+        r.pos.xy = min(int2(r.pos.xy)*stride+updateOffset(stride),int2(size)-1)+.5;
+        r.uv = r.pos.xy/size;
+    }
     Result o = (Result)0;
     float3 p = eye.xyz, d = rayAt(r.uv);
     float z = sceneZ(int2(r.uv*target.xy));
@@ -2106,7 +2447,7 @@ Result Orbit(Raster r) {
                 float4 chW = sh == 0 ? float4(.22, 0, 0, .78) : (sh == 1 ? float4(0, .24, 0, .76) : float4(0, 0, .16, .84));
                 float dispKm = sh == 0 ? 3.6 : (sh == 1 ? 7.0 : 11.5);
                 float3 gnS;
-                float4 sS = replayPOM(geographic(nS), nS, d, footS, dispKm, chW, gnS);
+                float4 sS = replayPOM(geographic(nS), nS, d, footS, dispKm, chW, sh, gnS);
                 float limbFade = smoothstep(.02, .12, abs(dot(nS, d)));
                 float rawA = sh == 0 ? sS.r : (sh == 1 ? sS.g : sS.b);
                 float aS;
@@ -2140,7 +2481,7 @@ Result Orbit(Raster r) {
                         float relHi = sh == 0 ? 5200.0 : (sh == 1 ? 8000.0 : 10800.0);
                         float footHi = sh == 0 ? 3200.0 : (sh == 1 ? 3400.0 : 3600.0);
                         float reliefM = lerp(relLo, relHi, smoothstep(sh == 2 ? 550.0 : 500.0, footHi, footS));
-                        replayReliefLight(gnS, sunGeo, eS, footS, reliefM, chW, grazingS, slopeS, selfSh);
+                        replayReliefLight(gnS, sunGeo, eS, footS, reliefM, chW, sh, grazingS, slopeS, selfSh);
                         slopeS = (slopeS >= 0 ? slopeS : slopeS * edgeClean) * reliefW;
                         selfSh *= reliefW * edgeClean;
                     }
@@ -2152,10 +2493,10 @@ Result Orbit(Raster r) {
                             float shFade = sh == 0 ? smoothstep(-.05, .01, eS) : smoothstep(-.07, -.01, eS);
                             float3 hitPos = nS * (eye.w + hShell);
                             float trH = crossings(hitPos, sun.xyz, eye.w + hHigh).y;
-                            float4 shH = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footS, trH * .0093));
+                            float4 shH = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footS, trH * .0093), 2);
                             if (sh == 0) {
                                 float trM = crossings(hitPos, sun.xyz, eye.w + hMid).y;
-                                float4 shM = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trM)), max(footS, trM * .0093));
+                                float4 shM = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trM)), max(footS, trM * .0093), 1);
                                 overheadShadow = saturate(shM.g * .64 + shH.b * (.34 + .34 * smoothstep(.35, .85, shH.a))) * shFade;
                             } else {
                                 overheadShadow = saturate(shH.b * (.32 + .40 * smoothstep(.35, .85, shH.a))) * shFade;
@@ -2224,10 +2565,10 @@ Result Orbit(Raster r) {
                     float tr = crossings(ground, sun.xyz, eye.w + hS).y;
                     float blur = max(pitch * 1.4, max(tr * .014, minBlur));
                     float3 gnSh = geographic(normalize(ground + sun.xyz * tr));
-                    float4 rawSh = replayAtlasRaw(gnSh, blur);
+                    float4 rawSh = replayAtlasRaw(gnSh, blur, sh);
                     float shVal = sh == 0 ? rawSh.r : (sh == 1 ? rawSh.g : rawSh.b);
                     [branch] if (useLeo > .01 && shVal > .02 && shVal < .98) {
-                        float4 leoSh = replaySampleLEO(gnSh, blur);
+                        float4 leoSh = replaySampleLEO(gnSh, blur, sh);
                         float leoVal = sh == 0 ? leoSh.r : (sh == 1 ? leoSh.g : leoSh.b);
                         shVal = lerp(shVal, leoVal, useLeo);
                     }
@@ -2818,18 +3159,6 @@ Result Volume(Raster r) {
 }
 
 // After baking, orbit.z selects the grid for both parts of the blend.
-int2 updateOffset(int stride) {
-    int phase = int(temporal.y) % (stride*stride);
-    if (stride==4) {
-        // Each run of four samples covers all quadrants.
-        int2 quad = int2(phase&1,(phase^(phase>>1))&1);
-        int2 sub = int2((phase>>2)&1,(phase>>3)&1);
-        return quad*2+(sub^quad.yx);
-    }
-    int y = phase/stride;
-    return int2((phase+y)%stride,stride==3 ? (phase+2*y)%3 : y);
-}
-
 Result March(Raster r) {
     if (orbit.z>1) {
         int stride = int(orbit.z);
@@ -2837,18 +3166,24 @@ Result March(Raster r) {
         r.pos.xy = min(int2(r.pos.xy)*stride+updateOffset(stride),int2(size)-1)+.5;
         r.uv = r.pos.xy/size;
     }
-    Result v = Volume(r);
-    [branch] if (orbit.x>0) {
-        Result shell = Orbit(r);
-        v.light = lerp(v.light,shell.light,orbit.x);
-        v.guide.y = lerp(v.guide.y,shell.guide.y,orbit.x);
-        // Zero is a missing hit, not a point at the eye. Interpolating
-        // it would pull kilometre-scale ranges down to metres at either
-        // end of the blend, invalidating history even in light wind.
-        v.guide.z = v.guide.z>0 && shell.guide.z>0
-            ? lerp(v.guide.z,shell.guide.z,orbit.x) : max(v.guide.z,shell.guide.z);
-        v.guide.w *= 1-orbit.x;
-    }
+    return Volume(r);
+}
+
+Result BlendOrbit(Raster r) {
+    int3 p = int3(int2(r.pos.xy), 0);
+    Result v;
+    v.light = cloud.Load(p);
+    v.guide = info.Load(p);
+    float4 shellLight = history.Load(p);
+    float4 shellGuide = ranges.Load(p);
+    v.light = lerp(v.light, shellLight, orbit.x);
+    v.guide.y = lerp(v.guide.y, shellGuide.y, orbit.x);
+    // Zero is a missing hit, not a point at the eye. Interpolating
+    // it would pull kilometre-scale ranges down to metres at either
+    // end of the blend, invalidating history even in light wind.
+    v.guide.z = v.guide.z>0 && shellGuide.z>0
+        ? lerp(v.guide.z, shellGuide.z, orbit.x) : max(v.guide.z, shellGuide.z);
+    v.guide.w *= 1-orbit.x;
     return v;
 }
 
@@ -3021,6 +3356,9 @@ Result Accumulate(Raster r) {
     // Both cameras are in the moving weather frame. Subtract their origins
     // before adding the hit vector to retain precision near RSS Earth.
     float3 shift = eye.xyz-oldEye.xyz;
+#ifdef ASVC_REPLAY
+    shift -= flightDelta.xyz;
+#endif
     float3 v = shift + rayAt(r.uv)*guide.z;
     float forward = dot(v,oldLook.xyz);
     if (forward<=0) return o;
@@ -3061,6 +3399,10 @@ Result Accumulate(Raster r) {
     // foreground lobes to shift independently of clouds behind them.
     // Keep light damping on pure rotation so cubic sharpening cannot ring.
     float trust = orbit.z>=2 ? (1-smoothstep(.25,2.5,parallax))*(1-.15*smoothstep(.05,.5,motion)) : 0;
+#ifdef ASVC_REPLAY
+    if (flightDelta.w>2.0)
+        trust *= 1-smoothstep(4.0, 28.0, flightDelta.w);
+#endif
     prior = lerp(clamp(prior,lo-.025,hi+.025),prior,trust);
     // Under translation, viewing geometry and lighting evolve along the ray
     // even on opaque clouds. Shorten the history window so fresh rays converge
@@ -3170,15 +3512,18 @@ float4 GlobalAtlas(Raster r) : SV_Target {
     float cl = cos(lat);
     float3 gn = float3(cl * cos(lon), sin(lat), cl * sin(lon));
     float foot = max(3500.0, 40075000.0 * max(.2, cl) / max(1.0, target.x));
-    float4 s = replayAtlasRaw(gn, foot);
+    float4 sL = replayAtlasRaw(gn, foot, 0);
+    float4 sM = replayAtlasRaw(gn, foot, 1);
+    float4 sH = replayAtlasRaw(gn, foot, 2);
+    float4 s = float4(sL.r, sM.g, sH.b, max(sL.a, max(sM.a, sH.a)));
     float3 gE = normalize(cross(gn, float3(0,1,0)) + float3(0,0,1e-5));
     float3 gN = cross(gE, gn);
     float dM = clamp(foot * 1.15, 3500.0, 18000.0);
     float dA = dM / 6371000.0;
     float3 sunDir = normalize(gn * .78 - gE * .45 + gN * .42);
     float h0 = s.a * .70 + max(s.r, s.g) * .30;
-    float4 sE = replayAtlasRaw(normalize(gn + gE * dA), foot);
-    float4 sN = replayAtlasRaw(normalize(gn + gN * dA), foot);
+    float4 sE = replayAtlasRaw(normalize(gn + gE * dA), foot, 0);
+    float4 sN = replayAtlasRaw(normalize(gn + gN * dA), foot, 0);
     float hE = sE.a * .70 + max(sE.r, sE.g) * .30;
     float hN = sN.a * .70 + max(sN.r, sN.g) * .30;
     float3 n0 = normalize(gn - gE * ((hE - h0) * 3800.0 / dM) - gN * ((hN - h0) * 3800.0 / dM));

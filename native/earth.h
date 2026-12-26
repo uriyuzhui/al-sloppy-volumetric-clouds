@@ -21,11 +21,16 @@ struct ReplayHeader {
 };
 
 struct GeographyBuffer {
-    float axes[3][4];    // [0].w=replayMode, [1].w=stormCount, [2].w=1/replayH
+    float axes[3][4];         // [0].w=replayMode, [1].w=stormCount, [2].w=1/replayH
     float stormCore[8][4];
     float stormAxis[8][4];
-    float replayTime[4]; // x=blend, y=dtSeconds, z=hasAux, w=1/blendLoH
+    float replayTime[4];      // x=blend, y=dtSeconds, z=hasAux+2*hasFlow, w=1/blendLoH
+    float replayAdvect[4];    // x=bakeTimeMod, y=liveTimeMod, z=orbitDeltaT (+900/-900/0), w=orbitAlpha
+    float flightRotLow[3][4]; // body-space 3x3 inverse wind rotation ([0].w=flightAdvectActive)
+    float flightRotMid[3][4]; // body-space 3x3 inverse mid wind rotation
+    float flightDelta[4];     // xyz=per-frame body-space low cloud shift (m), w=|xyz|
 };
+static_assert(sizeof(GeographyBuffer) % 16 == 0, "GeographyBuffer must be 16-byte aligned");
 
 struct EarthProvider {
     using Schedule=asvc_weather::Schedule;
@@ -37,7 +42,7 @@ struct EarthProvider {
         Ref<ID3D11Texture2D> tex[6]; // layers, state, sem, vert, aux, flow
         Ref<ID3D11ShaderResourceView> srv[6];
         uint32_t frameIdx = UINT32_MAX;
-    } replaySlot[2];
+    } replaySlot[3];
     Ref<ID3D11ShaderResourceView> atlas[2];
     Ref<ID3D11ShaderResourceView> replayMaps[4]; // ASVR v1 immutable: layers, state, sem, vert
     Ref<ID3D11ShaderResourceView> neutralSrv;    // 1x1 fallback for missing optional maps
@@ -45,10 +50,16 @@ struct EarthProvider {
     Ref<ID3D11RasterizerState> scissors;
     Ref<ID3D11PixelShader> generate;
     Ref<ID3D11PixelShader> blendHi, blendLo;
-    Target blended[4]; // ASVR v2 pre-blended active maps: layers, state, sem, vert
+    Target blended[4], blendedVel; // ASVR v2 live pre-blended maps + combined velocity (t25)
+    Target bakeBlended[4], bakeBlendedVel; // ASVR v2 pinned-epoch bake maps + velocity
     UINT blendHiW=0, blendHiH=0, blendLoW=0, blendLoH=0;
     uint32_t blendedK0=UINT32_MAX, blendedK1=UINT32_MAX;
     float blendedT=-1.f;
+    uint32_t bakeK0=UINT32_MAX, bakeK1=UINT32_MAX;
+    float bakeT=-1.f;
+    bool liveUsingBlend=false;
+    int liveS0=0;
+    GeographyBuffer lastGb={};
     Target detail;
     bool detailReady=false;
     bool replayMode=false;
@@ -60,8 +71,8 @@ struct EarthProvider {
     float stormCore[8][4]={};
     float stormAxis[8][4]={};
     AsvrStream stream;
-    uint8_t* cpuBuf[2]={nullptr,nullptr};
-    uint32_t cpuFrame[2]={UINT32_MAX,UINT32_MAX};
+    uint8_t* cpuBuf[3]={nullptr,nullptr,nullptr};
+    uint32_t cpuFrame[3]={UINT32_MAX,UINT32_MAX,UINT32_MAX};
     uint32_t lastK0=UINT32_MAX, lastK1=UINT32_MAX;
     float lastBlend=0.f;
     uint8_t data[asvc_weather::atlasBytes];
@@ -70,7 +81,7 @@ struct EarthProvider {
     int body=0;
 
     ~EarthProvider() {
-        for (int i=0;i<2;i++) {
+        for (int i=0;i<3;i++) {
             if (cpuBuf[i]) { free(cpuBuf[i]); cpuBuf[i]=nullptr; }
         }
         stream.close();
@@ -187,7 +198,7 @@ struct EarthProvider {
         hasFlow=(stream.findMap(ASVR_MAP_FLOW)!=nullptr);
 
         static const int slotIds[6]={ASVR_MAP_LAYERS,ASVR_MAP_STATE,ASVR_MAP_SEM,ASVR_MAP_VERT,ASVR_MAP_AUX,ASVR_MAP_FLOW};
-        for (int s=0;s<2;s++) {
+        for (int s=0;s<3;s++) {
             replaySlot[s].frameIdx=UINT32_MAX;
             for (int m=0;m<6;m++) {
                 const AsvrMapDesc* md=stream.findMap(slotIds[m]);
@@ -222,9 +233,16 @@ struct EarthProvider {
         if (!blended[0].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !blended[2].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !blended[1].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
-            !blended[3].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM))
+            !blended[3].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !blendedVel.create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !bakeBlended[0].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !bakeBlended[2].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !bakeBlended[1].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !bakeBlended[3].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !bakeBlendedVel.create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM))
             return false;
         blendedK0=blendedK1=UINT32_MAX; blendedT=-1.f;
+        bakeK0=bakeK1=UINT32_MAX; bakeT=-1.f;
         return true;
     }
 
@@ -252,12 +270,12 @@ struct EarthProvider {
         return true;
     }
 
-    void interpolateStorms(uint32_t k0,uint32_t k1,float t) {
+    void interpolateStormsInto(uint32_t k0,uint32_t k1,float t,UINT& outCount,float outCore[8][4],float outAxis[8][4]) const {
         const AsvrFrameEntry& e0=stream.index[k0];
         const AsvrFrameEntry& e1=stream.index[k1];
         UINT n=e0.stormCount>e1.stormCount ? e0.stormCount : e1.stormCount;
         if (n>8) n=8;
-        stormCount=n;
+        outCount=n;
         for (UINT i=0;i<8;i++) {
             const float* c0=&e0.storms[i][0];
             const float* c1=&e1.storms[i][0];
@@ -267,31 +285,40 @@ struct EarthProvider {
             if (p0>0.f && p1>0.f) {
                 float dotC=c0[0]*c1[0]+c0[1]*c1[1]+c0[2]*c1[2];
                 if (dotC>0.985f) { // same storm within ~10 deg
-                    nlerp3(c0,c1,t,stormCore[i]);
-                    stormCore[i][3]=p0+(p1-p0)*t;
-                    nlerp3(a0,a1,t,stormAxis[i]);
-                    stormAxis[i][3]=a0[3]+(a1[3]-a0[3])*t;
+                    nlerp3(c0,c1,t,outCore[i]);
+                    outCore[i][3]=p0+(p1-p0)*t;
+                    nlerp3(a0,a1,t,outAxis[i]);
+                    outAxis[i][3]=a0[3]+(a1[3]-a0[3])*t;
                 } else {
                     const float* cs=(t<0.5f) ? c0 : c1;
                     const float* as=(t<0.5f) ? a0 : a1;
                     float fade=(t<0.5f) ? (1.f-2.f*t) : (2.f*t-1.f);
-                    stormCore[i][0]=cs[0]; stormCore[i][1]=cs[1]; stormCore[i][2]=cs[2];
-                    stormCore[i][3]=cs[3]*fade;
-                    memcpy(stormAxis[i],as,16);
+                    outCore[i][0]=cs[0]; outCore[i][1]=cs[1]; outCore[i][2]=cs[2];
+                    outCore[i][3]=cs[3]*fade;
+                    memcpy(outAxis[i],as,16);
                 }
             } else if (p0>0.f) {
-                stormCore[i][0]=c0[0]; stormCore[i][1]=c0[1]; stormCore[i][2]=c0[2];
-                stormCore[i][3]=p0*(1.f-t);
-                memcpy(stormAxis[i],a0,16);
+                outCore[i][0]=c0[0]; outCore[i][1]=c0[1]; outCore[i][2]=c0[2];
+                outCore[i][3]=p0*(1.f-t);
+                memcpy(outAxis[i],a0,16);
             } else if (p1>0.f) {
-                stormCore[i][0]=c1[0]; stormCore[i][1]=c1[1]; stormCore[i][2]=c1[2];
-                stormCore[i][3]=p1*t;
-                memcpy(stormAxis[i],a1,16);
+                outCore[i][0]=c1[0]; outCore[i][1]=c1[1]; outCore[i][2]=c1[2];
+                outCore[i][3]=p1*t;
+                memcpy(outAxis[i],a1,16);
             } else {
-                memset(stormCore[i],0,16);
-                memset(stormAxis[i],0,16);
+                memset(outCore[i],0,16);
+                memset(outAxis[i],0,16);
             }
         }
+    }
+
+    void interpolateStorms(uint32_t k0,uint32_t k1,float t) {
+        interpolateStormsInto(k0,k1,t,stormCount,stormCore,stormAxis);
+    }
+
+    static void setIdentity3x4(float m[3][4]) {
+        memset(m,0,48);
+        m[0][0]=m[1][1]=m[2][2]=1.f;
     }
 
     static void sampleMapBilinear(const uint8_t* ptr,int w,int h,double latDeg,double lonDeg,float out4[4]) {
@@ -319,8 +346,11 @@ struct EarthProvider {
     // Returns [u_low, v_low, u_high, v_high, surface_rh, rain_rate, t2m_k, rh_upper]
     bool sampleAtmosphere(double latDeg,double lonDeg,double /*altM*/,float out8[8]) const {
         if (!replayV2 || !cpuBuf[0] || lastK0==UINT32_MAX) return false;
-        int s0=(cpuFrame[0]==lastK0) ? 0 : (cpuFrame[1]==lastK0 ? 1 : -1);
-        int s1=(cpuFrame[0]==lastK1) ? 0 : (cpuFrame[1]==lastK1 ? 1 : -1);
+        int s0=-1, s1=-1;
+        for (int s=0;s<3;s++) {
+            if (cpuFrame[s]==lastK0) s0=s;
+            if (cpuFrame[s]==lastK1) s1=s;
+        }
         if (s0<0) return false;
         if (s1<0) s1=s0;
         float t=lastBlend;
@@ -351,6 +381,145 @@ struct EarthProvider {
         return true;
     }
 
+    bool sampleAtmosphereSmoothed(double latDeg,double lonDeg,float out8[8]) const {
+        float c[8]={}, e[8]={}, w[8]={}, n[8]={}, s[8]={};
+        if (!sampleAtmosphere(latDeg,lonDeg,0.0,c)) return false;
+        double d=1.5;
+        double cosL=fmax(0.2,cos(latDeg*(3.141592653589793/180.0)));
+        double dl=d/cosL;
+        sampleAtmosphere(latDeg,lonDeg+dl,0.0,e);
+        sampleAtmosphere(latDeg,lonDeg-dl,0.0,w);
+        sampleAtmosphere(fmin(88.0,latDeg+d),lonDeg,0.0,n);
+        sampleAtmosphere(fmax(-88.0,latDeg-d),lonDeg,0.0,s);
+        for (int i=0;i<8;i++) out8[i]=0.4f*c[i]+0.15f*(e[i]+w[i]+n[i]+s[i]);
+        return true;
+    }
+
+    bool runBlendPass(ID3D11DeviceContext* ctx,int s0,int s1,uint32_t k0,uint32_t k1,float blend,
+                      Target dst[4],Target& dstVel,uint32_t& cacheK0,uint32_t& cacheK1,float& cacheT,
+                      const GeographyBuffer& gb) {
+        if (!blendHi.p || !blendLo.p) return false;
+        if (cacheK0==k0 && cacheK1==k1 && fabsf(cacheT-blend)<1e-5f) return true;
+        ctx->UpdateSubresource(geography.p,0,nullptr,&gb,0,0);
+        ctx->PSSetConstantBuffers(2,1,&geography.p);
+        ID3D11ShaderResourceView* pair[]={
+            replaySlot[s0].srv[0].p,replaySlot[s0].srv[1].p,
+            replaySlot[s1].srv[0].p,replaySlot[s1].srv[1].p
+        };
+        ctx->PSSetShaderResources(12,4,pair);
+        ID3D11ShaderResourceView* extra[]={replaySlot[s0].srv[2].p,replaySlot[s0].srv[3].p};
+        ctx->PSSetShaderResources(18,2,extra);
+        ID3D11ShaderResourceView* dyn[]={
+            replaySlot[s1].srv[2].p,replaySlot[s1].srv[3].p,
+            replaySlot[s0].srv[4].p,replaySlot[s1].srv[4].p,
+            replaySlot[s0].srv[5].p
+        };
+        ctx->PSSetShaderResources(21,5,dyn);
+
+        D3D11_VIEWPORT vpHi={0,0,(float)blendHiW,(float)blendHiH,0,1};
+        ctx->RSSetViewports(1,&vpHi);
+        ID3D11RenderTargetView* outHi[]={dst[0].write.p,dst[2].write.p};
+        ctx->OMSetRenderTargets(2,outHi,nullptr);
+        ctx->PSSetShader(blendHi.p,nullptr,0);
+        ctx->Draw(3,0);
+
+        D3D11_VIEWPORT vpLo={0,0,(float)blendLoW,(float)blendLoH,0,1};
+        ctx->RSSetViewports(1,&vpLo);
+        ID3D11RenderTargetView* outLo[]={dst[1].write.p,dst[3].write.p,dstVel.write.p};
+        ctx->OMSetRenderTargets(3,outLo,nullptr);
+        ctx->PSSetShader(blendLo.p,nullptr,0);
+        ctx->Draw(3,0);
+
+        ID3D11RenderTargetView* none3[]={nullptr,nullptr,nullptr};
+        ctx->OMSetRenderTargets(3,none3,nullptr);
+        cacheK0=k0; cacheK1=k1; cacheT=blend;
+        return true;
+    }
+
+    int findOrLoadSlot(ID3D11DeviceContext* ctx,uint32_t frameIdx,int protectA=-1,int protectB=-1) {
+        for (int s=0;s<3;s++)
+            if (replaySlot[s].frameIdx==frameIdx) return s;
+        for (int s=0;s<3;s++) {
+            if (s==protectA || s==protectB) continue;
+            if (!ensureSlot(ctx,s,frameIdx)) return -1;
+            return s;
+        }
+        return -1;
+    }
+
+    bool bindReplayEpoch(ID3D11DeviceContext* ctx,double bakeUT,const float axes[3][4],const float advect[4]) {
+        if (!replayV2) return false;
+        uint32_t k0=0,k1=0;
+        float blend=0.f;
+        stream.resolveTime(bakeUT,k0,k1,blend);
+        int liveKeep0=-1, liveKeep1=-1;
+        for (int s=0;s<3;s++) {
+            if (cpuFrame[s]==lastK0) liveKeep0=s;
+            if (cpuFrame[s]==lastK1) liveKeep1=s;
+        }
+        int s0=findOrLoadSlot(ctx,k0,liveKeep0,liveKeep1);
+        if (s0<0) return false;
+        int s1=(k1==k0) ? s0 : findOrLoadSlot(ctx,k1,liveKeep0,s0);
+        if (s1<0) return false;
+        UINT sc=0;
+        float core[8][4]={},axis[8][4]={};
+        interpolateStormsInto(k0,k1,blend,sc,core,axis);
+        GeographyBuffer gb={};
+        memcpy(gb.axes,axes,sizeof gb.axes);
+        gb.axes[0][3]=1.f;
+        gb.axes[1][3]=(float)sc;
+        gb.axes[2][3]=1.f/(float)blendHiH;
+        memcpy(gb.stormCore,core,sizeof core);
+        memcpy(gb.stormAxis,axis,sizeof axis);
+        gb.replayTime[0]=(k0==k1) ? 0.f : blend;
+        gb.replayTime[1]=(float)stream.header.dtSeconds;
+        gb.replayTime[2]=(hasAux ? 1.f : 0.f) + (hasFlow ? 2.f : 0.f);
+        gb.replayTime[3]=1.f/(float)blendLoH;
+        memcpy(gb.replayAdvect,advect,16);
+        setIdentity3x4(gb.flightRotLow);
+        setIdentity3x4(gb.flightRotMid);
+        // Always run blend pass so bakeBlendedVel (t25) is populated even at exact keyframe blend==0!
+        if (!runBlendPass(ctx,s0,s1,k0,k1,gb.replayTime[0],bakeBlended,bakeBlendedVel,bakeK0,bakeK1,bakeT,gb))
+            return false;
+        ctx->UpdateSubresource(geography.p,0,nullptr,&gb,0,0);
+        ctx->PSSetConstantBuffers(2,1,&geography.p);
+        ID3D11ShaderResourceView* active[]={
+            bakeBlended[0].read.p,bakeBlended[1].read.p,
+            bakeBlended[0].read.p,bakeBlended[1].read.p
+        };
+        ctx->PSSetShaderResources(12,4,active);
+        ID3D11ShaderResourceView* activeExtra[]={bakeBlended[2].read.p,bakeBlended[3].read.p};
+        ctx->PSSetShaderResources(18,2,activeExtra);
+        ID3D11ShaderResourceView* dyn[]={nullptr,nullptr,nullptr,nullptr,bakeBlendedVel.read.p};
+        ctx->PSSetShaderResources(21,5,dyn);
+        return true;
+    }
+
+    void bindLiveReplay(ID3D11DeviceContext* ctx,const GeographyBuffer& gb) {
+        ctx->UpdateSubresource(geography.p,0,nullptr,&gb,0,0);
+        ctx->PSSetConstantBuffers(2,1,&geography.p);
+        if (replayV2) {
+            ID3D11ShaderResourceView* active[]={
+                blended[0].read.p,blended[1].read.p,
+                blended[0].read.p,blended[1].read.p
+            };
+            ctx->PSSetShaderResources(12,4,active);
+            ID3D11ShaderResourceView* activeExtra[]={blended[2].read.p,blended[3].read.p};
+            ctx->PSSetShaderResources(18,2,activeExtra);
+            ID3D11ShaderResourceView* dyn[]={nullptr,nullptr,nullptr,nullptr,blendedVel.read.p};
+            ctx->PSSetShaderResources(21,5,dyn);
+        } else {
+            ID3D11ShaderResourceView* pair[]={
+                replayMaps[0].p,replayMaps[1].p,replayMaps[0].p,replayMaps[1].p
+            };
+            ctx->PSSetShaderResources(12,4,pair);
+            ID3D11ShaderResourceView* extra[]={replayMaps[2].p,replayMaps[3].p};
+            ctx->PSSetShaderResources(18,2,extra);
+            ID3D11ShaderResourceView* dyn[]={replayMaps[2].p,replayMaps[3].p,neutralSrv.p,neutralSrv.p,neutralSrv.p};
+            ctx->PSSetShaderResources(21,5,dyn);
+        }
+    }
+
     // Pending is a copy. The caller publishes it after ExecuteCommandList.
     bool record(ID3D11DeviceContext* ctx,const EarthRequest& request,Schedule& pending,
                 Schedule::Step& step) {
@@ -361,6 +530,8 @@ struct EarthProvider {
             step.blend=0.f;
             step.time=request.time;
             step.reset=(body!=request.body);
+            pending.initialized=true;
+            pending.previous=request.time;
             GeographyBuffer gb={};
             memcpy(gb.axes,request.axes,sizeof request.axes);
             gb.axes[0][3]=1.f;
@@ -368,32 +539,20 @@ struct EarthProvider {
             gb.axes[2][3]=1.f/(float)replayH;
             memcpy(gb.stormCore,stormCore,sizeof stormCore);
             memcpy(gb.stormAxis,stormAxis,sizeof stormAxis);
-            ctx->UpdateSubresource(geography.p,0,nullptr,&gb,0,0);
-            ctx->PSSetConstantBuffers(2,1,&geography.p);
-            ID3D11ShaderResourceView* pair[]={
-                replayMaps[0].p,replayMaps[1].p,replayMaps[0].p,replayMaps[1].p
-            };
-            ctx->PSSetShaderResources(12,4,pair);
-            ID3D11ShaderResourceView* extra[]={replayMaps[2].p,replayMaps[3].p};
-            ctx->PSSetShaderResources(18,2,extra);
-            ID3D11ShaderResourceView* dyn[]={replayMaps[2].p,replayMaps[3].p,neutralSrv.p,neutralSrv.p};
-            ctx->PSSetShaderResources(21,4,dyn);
+            setIdentity3x4(gb.flightRotLow);
+            setIdentity3x4(gb.flightRotMid);
+            lastGb=gb;
+            bindLiveReplay(ctx,gb);
             return true;
         }
         if (replayV2) {
             uint32_t k0=0,k1=0;
             float blend=0.f;
             stream.resolveTime(request.time,k0,k1,blend);
-            // Reuse whichever slot already holds k0 or k1 to minimize disk reads.
-            int s0=-1,s1=-1;
-            if (replaySlot[0].frameIdx==k0) s0=0;
-            else if (replaySlot[1].frameIdx==k0) s0=1;
-            if (replaySlot[0].frameIdx==k1) s1=0;
-            else if (replaySlot[1].frameIdx==k1) s1=1;
-            if (s0<0) s0=(s1==0) ? 1 : 0;
-            if (s1<0) s1=(k1==k0) ? s0 : ((s0==0) ? 1 : 0);
-            if (!ensureSlot(ctx,s0,k0)) return false;
-            if (s1!=s0 && !ensureSlot(ctx,s1,k1)) return false;
+            int s0=findOrLoadSlot(ctx,k0);
+            if (s0<0) return false;
+            int s1=(k1==k0) ? s0 : findOrLoadSlot(ctx,k1,s0);
+            if (s1<0) return false;
             lastK0=k0; lastK1=k1; lastBlend=blend;
             interpolateStorms(k0,k1,blend);
 
@@ -404,6 +563,8 @@ struct EarthProvider {
             step.blend=blend;
             step.time=request.time;
             step.reset=(body!=request.body);
+            pending.initialized=true;
+            pending.previous=request.time;
             GeographyBuffer gb={};
             memcpy(gb.axes,request.axes,sizeof request.axes);
             gb.axes[0][3]=1.f;
@@ -415,62 +576,15 @@ struct EarthProvider {
             gb.replayTime[1]=(float)stream.header.dtSeconds;
             gb.replayTime[2]=(hasAux ? 1.f : 0.f) + (hasFlow ? 2.f : 0.f);
             gb.replayTime[3]=1.f/(float)blendLoH;
-            ctx->UpdateSubresource(geography.p,0,nullptr,&gb,0,0);
-            ctx->PSSetConstantBuffers(2,1,&geography.p);
+            setIdentity3x4(gb.flightRotLow);
+            setIdentity3x4(gb.flightRotMid);
 
-            bool needBlend=(k0!=k1) && (blend>1e-4f) && blendHi.p && blendLo.p;
-            if (needBlend) {
-                bool cached=(blendedK0==k0 && blendedK1==k1 && fabsf(blendedT-blend)<1e-5f);
-                if (!cached) {
-                    ID3D11ShaderResourceView* pair[]={
-                        replaySlot[s0].srv[0].p,replaySlot[s0].srv[1].p,
-                        replaySlot[s1].srv[0].p,replaySlot[s1].srv[1].p
-                    };
-                    ctx->PSSetShaderResources(12,4,pair);
-                    ID3D11ShaderResourceView* extra[]={replaySlot[s0].srv[2].p,replaySlot[s0].srv[3].p};
-                    ctx->PSSetShaderResources(18,2,extra);
-                    ID3D11ShaderResourceView* dyn[]={
-                        replaySlot[s1].srv[2].p,replaySlot[s1].srv[3].p,
-                        replaySlot[s0].srv[4].p,replaySlot[s1].srv[4].p,
-                        replaySlot[s0].srv[5].p
-                    };
-                    ctx->PSSetShaderResources(21,5,dyn);
-
-                    D3D11_VIEWPORT vpHi={0,0,(float)blendHiW,(float)blendHiH,0,1};
-                    ctx->RSSetViewports(1,&vpHi);
-                    ID3D11RenderTargetView* outHi[]={blended[0].write.p,blended[2].write.p};
-                    ctx->OMSetRenderTargets(2,outHi,nullptr);
-                    ctx->PSSetShader(blendHi.p,nullptr,0);
-                    ctx->Draw(3,0);
-
-                    D3D11_VIEWPORT vpLo={0,0,(float)blendLoW,(float)blendLoH,0,1};
-                    ctx->RSSetViewports(1,&vpLo);
-                    ID3D11RenderTargetView* outLo[]={blended[1].write.p,blended[3].write.p};
-                    ctx->OMSetRenderTargets(2,outLo,nullptr);
-                    ctx->PSSetShader(blendLo.p,nullptr,0);
-                    ctx->Draw(3,0);
-
-                    ctx->OMSetRenderTargets(0,nullptr,nullptr);
-                    blendedK0=k0; blendedK1=k1; blendedT=blend;
-                }
-                ID3D11ShaderResourceView* active[]={
-                    blended[0].read.p,blended[1].read.p,
-                    blended[0].read.p,blended[1].read.p
-                };
-                ctx->PSSetShaderResources(12,4,active);
-                ID3D11ShaderResourceView* activeExtra[]={blended[2].read.p,blended[3].read.p};
-                ctx->PSSetShaderResources(18,2,activeExtra);
-            } else {
-                ID3D11ShaderResourceView* active[]={
-                    replaySlot[s0].srv[0].p,replaySlot[s0].srv[1].p,
-                    replaySlot[s0].srv[0].p,replaySlot[s0].srv[1].p
-                };
-                ctx->PSSetShaderResources(12,4,active);
-                ID3D11ShaderResourceView* activeExtra[]={replaySlot[s0].srv[2].p,replaySlot[s0].srv[3].p};
-                ctx->PSSetShaderResources(18,2,activeExtra);
-            }
-            ID3D11ShaderResourceView* none5[]={nullptr,nullptr,nullptr,nullptr,nullptr};
-            ctx->PSSetShaderResources(21,5,none5);
+            // Always run blend pass (cached by k0/k1/t) so blendedVel (t25) is valid even at blend == 0!
+            runBlendPass(ctx,s0,s1,k0,k1,gb.replayTime[0],blended,blendedVel,blendedK0,blendedK1,blendedT,gb);
+            liveUsingBlend=true;
+            liveS0=s0;
+            lastGb=gb;
+            bindLiveReplay(ctx,gb);
             return true;
         }
         if (body!=request.body || seed!=request.seed) pending=Schedule{};
