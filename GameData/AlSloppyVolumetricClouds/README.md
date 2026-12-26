@@ -10,6 +10,7 @@ An open-source project that adds volumetric clouds and other visual-only feature
 - Procedural cloud generation calibrated on [ERA5 climate dataset](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview).
 - A separate orbital rendering mode for distant views and the main menu.
 - Independent flight and map resolution settings. Flight defaults to half width and height (divisor `2`, 32 steps). Map view stays at full resolution.
+- With RSS Earth replay active, open **SLOP** and enable **Show regional cloud cover**. The temporary map estimates visible sky cover. Dark = clear, blue = few, green = scattered, orange = broken and white = overcast. Switch it off to resume normal rendering. These are model categories, not observed airport reports.
 - In-game settings via the **SLOP** toolbar button. **Reload config** saves and applies edits. **Alt+C** toggles clouds. To restore defaults with KSP closed, copy `PluginData/home_default.cfg` over `home.cfg` or `PluginData/rss_default.cfg` over `rss.cfg` in the same folder.
 
 ## Installation
@@ -31,4 +32,4 @@ The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS 
 
 ## Further reading
 
-The [technical note](https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/blob/main/docs/technical-note.md) covers building from source, procedural cloud rendering, and the experimental ERA5-based weather model for RSS Earth.
+The [technical note](https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/blob/main/docs/technical-note.md) covers building from source, procedural cloud rendering, and the experimental ERA5-based weather model for RSS Earth. For local `.build/` setup and running the offscreen test suite, see [docs/development.md](https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/blob/main/docs/development.md).

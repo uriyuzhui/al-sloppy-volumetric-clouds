@@ -4,6 +4,8 @@ __pycache__/
 .zig-cache/
 
 # Local settings and development outputs
+/AGENTS.md
+/CURRENT_PROGRESS.md
 .env*
 *.user
 .vs/
