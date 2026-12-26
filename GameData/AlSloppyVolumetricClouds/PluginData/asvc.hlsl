@@ -2452,6 +2452,13 @@ int2 updateOffset(int stride) {
     return int2((phase+y)%stride,stride==3 ? (phase+2*y)%3 : y);
 }
 
+// Scaled-space glare is already in the camera color. Unlit clouds
+// otherwise stencil their opacity into it over the dark planet.
+// Keep off-disk silhouettes and restore full opacity before twilight.
+float nightOpacity(float elevation, float surface) {
+    return look.w > 0 && surface < 1e9 ? smoothstep(-.22, -.15, elevation) : 1;
+}
+
 Result Orbit(Raster r) {
     if (orbit.z>1) {
         int2 stride = updatePitch();
@@ -2523,6 +2530,7 @@ Result Orbit(Raster r) {
                 } else {
                     aS = saturate(rawA * lerp(1.0, .86, grazingS)) * limbFade;
                 }
+                aS *= nightOpacity(eS, surface);
                 if (aS > .003) {
                     float hKmBase = sh == 0 ? 2.8 : (sh == 1 ? 9.5 : 16.0);
                     float hKmSpan = sh == 0 ? 1.0 : 2.5;
@@ -2712,6 +2720,7 @@ Result Orbit(Raster r) {
             float tau = coverage*coverage*layer.w*(layer.y-layer.x)*.34;
             if (decks==2) tau *= .61+.78*bank.y;
             float opacity = (1-exp(-tau*path))*(.60+.32*coverage);
+            opacity *= nightOpacity(e, surface);
             float3 tint = lerp(float3(1,.34,.14),float3(1,.97,.96),smoothstep(-.08,.26,e));
             float3 c = tint*(.25+.73*saturate(1.55*e))*(.60+.42*coverage);
             float daylight = smoothstep(-.065,.085,e);
@@ -2817,6 +2826,7 @@ Result Orbit(Raster r) {
         }
         float e = dot(n,sun.xyz);
         float3 c = lerp(float3(1,.32,.14),float3(.85,.92,1),smoothstep(-.08,.29,e));
+        alpha *= nightOpacity(e, surface);
         float iceLight = smoothstep(-.15,.07,e);
 #ifdef ASVC_EARTH
         if (temporal.w>0) iceLight = smoothstep(-.015,.085,e+sqrt(2*iceHeight()/eye.w));
