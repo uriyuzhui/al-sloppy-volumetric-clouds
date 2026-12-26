@@ -304,6 +304,20 @@ struct Thermal {
         seed=initial^0xb534da89u;
         state.x=floorf(pick(1,8));
         state.y=exp2f(pick(-2.5f,.65f));
+        state.z=pick(.17f,.46f)*(tail.y<0 ? -1.f : 1.f);
+        state.w=pick(-.25f,.25f);
+
+        // Vary the fraction of the available depth reached by this
+        // thermal independently of the number of active updrafts.
+        float rise=pick(.46f,1.06f);
+        phase.w*=rise;
+        skirt.x*=pick(.61f,.87f);
+        skirt.z*=pick(.86f,1.28f);
+        tail.x=skirt.x*pick(.72f,1.05f);
+        tail.w*=pick(.52f,1.16f);
+        // Let the strongest plume spread sideways as growth slows.
+        radius[0].x*=1.34f-.25f*rise;
+        radius[0].y*=1.30f-.24f*rise;
     }
 };
 

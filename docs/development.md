@@ -169,8 +169,11 @@ Add `--cu-seed 0 --cu-seed 9 --cu-seed 10` to render the original
 arrangement and two seeded variants in separate `seed-*` folders.
 Omitting the option keeps the original arrangement and output paths.
 Each nonzero unsigned 32-bit seed selects a horizontal orientation,
-footprint, skirt, height scale, competing updrafts, branch directions
-and noise offset. The harness uploads these parameters once per cloud.
+footprint, curved base, height scale, competing updrafts, branch directions
+and noise offset. Growth varies continuously even at a fixed layer depth.
+A shallow cloud can spread sideways and a lone updraft draws its base
+toward it, with unequal shoulders. These are draws from one generator.
+The harness uploads these parameters once per cloud.
 The same data drives all eight views and all lighting passes. Hold the
 weather file fixed to compare shapes, or reuse a seed across weather
 files to check growth. The seed affects the isolated fixture only.
