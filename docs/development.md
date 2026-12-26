@@ -78,6 +78,15 @@ travels 3.26 and 9.76 km per frame respectively. Both must stay at stride 2,
 including the faster track where history resets. These checks reuse the tracks
 below without capturing a second set of reference frames.
 
+For annual RSS replay, the wide downward pivot also checks the 128 km
+lighting cache. It reuses the two 128 × 128 × 96 local volumes above the
+local band and tracks the projected cloud deck. The cache can warm while
+stationary. Sampling starts above 1 km of camera travel per frame and stops
+at 750 m or less. A stationary camera, a skipped frame, a lens change or a
+narrow view (vertical FOV below about 38°) restores direct lighting in this
+band. The 32 km near-flight cache and Kerbin use their existing paths.
+Inspect the first frames after stopping for residual shading in history.
+
 Read budget.txt beside the replay log. Each timed window appears once even if
 multiple poses were saved. Prioritize scenes above 16 ms in mean or p95. A
 scene below 10 ms in both can trade some performance for a larger improvement

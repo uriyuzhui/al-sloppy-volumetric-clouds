@@ -888,6 +888,10 @@ int main(int argc, char** argv) {
                         renderFrame(capeDetail ? pose(tick) : pose(19,km*1000.f),axes,nullptr);
                         EXPECT(renderer.lastId==H.frameId);
                         if (i<0) continue;
+                        // The sun-map transition changes ground bounce. The
+                        // six-frame rebuild must start on the crossing frame.
+                        if (capeRange && official && isV2 && (i==9 || i==28))
+                            EXPECT(renderer.previous.lightEast[3]==128000.f && renderer.previous.lightInfo[3]==1);
                         if (fullGrid) EXPECT(renderer.previous.orbit[2]==0 && renderer.age==1);
                         if (capeDetail && !fullGrid && official && i>=1 && i<=16)
                             EXPECT(renderer.previous.orbit[2]==2 && renderer.age==1);
@@ -914,6 +918,8 @@ int main(int argc, char** argv) {
                     renderFrame(pose(i<0 ? 0 : i),axes,&ms);
                     EXPECT(ms>=0 && renderer.lastId==H.frameId);
                     if (i>=4) times[i-4]=ms;
+                    if (capeMotion && official && isV2 && i>=4 && sc.height>80000)
+                        EXPECT(renderer.previous.lightInfo[3]==0);
                     if (i>=0 || &sc==tracks) {
                         int stride=(int)fmax(1,renderer.previous.orbit[2]);
                         if (i>1 && i<19 && lastStride!=stride) ++changes;
@@ -952,13 +958,19 @@ int main(int argc, char** argv) {
                 uint8_t *live=nullptr,*settled=nullptr;
                 EXPECT(readFrame(&live));
                 if (pivot && official) {
+                    if (isV2) {
+                        EXPECT(renderer.previous.lightEast[3]==128000.f);
+                        EXPECT(renderer.previous.lightInfo[3]==1);
+                    }
                     // Stopping after a reset must not trigger a full-cost frame.
                     renderFrame(pose(19),axes,nullptr);
                     EXPECT(renderer.previous.orbit[2]>=2);
+                    EXPECT(renderer.previous.lightInfo[3]==0);
                     // A skipped frame ID must still invalidate the whole grid.
                     H.frameId+=10;
                     renderFrame(pose(18),axes,nullptr);
                     EXPECT(renderer.age==1 && renderer.previous.orbit[2]==0);
+                    EXPECT(renderer.previous.lightInfo[3]==0);
                 }
                 H.frameId+=10;
                 for (int i=0;i<32;i++) renderFrame(pose(19),axes,nullptr);

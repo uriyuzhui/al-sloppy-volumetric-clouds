@@ -136,7 +136,7 @@ struct LightBasis {
     float span = 0;
 };
 struct LightState {
-    bool bound = false, bounce = false;
+    bool bound = false, bounce = false, regional = false;
     int active = 0, build = -1, slices = 0;
     LightBasis activeBasis, buildBasis;
     float activePhase = 0, activeBlend = 0, activeSun[3] = {};
@@ -1261,15 +1261,38 @@ struct Renderer {
         // Rebuilds write the inactive buffer a few slices per frame and are
         // published only after the command list executes.
         LightState next=lights;
-        const float lightExtent=32000.f, lightSpan=ceiling+200.f;
+        // A 128 km footprint trades fine shadow gradients for cheaper light
+        // queries during fast RSS camera orbits. Keep the local 32 km grid
+        // below this band. Restrict the coarse grid to wide downward views
+        // with a complete annual atlas, outside the orbital transition.
+        const float localLimit=ceiling+16500.f;
+        const bool regional = filter && request && earth->replayV2 && !previewEarth &&
+            p.orbit[3]>0 && nxtMix==1.f && p.orbit[0]==0 && slow && p.style[1]<=48 &&
+            eye[3]>6300000.f && eye[3]<6450000.f && altitude>localLimit && altitude<160000.f &&
+            upNow>.12f && directionDot(eye,p.forward)<-.32f;
+        const float lightExtent=regional ? 128000.f : 32000.f, lightSpan=ceiling+200.f;
         const int lightW=128, lightD=96, lightBudget=16;
-        const bool lightBand = altitude <= ceiling + lightExtent*.5f + 500.f;
+        const bool lightBand = regional || altitude<=localLimit;
+        // Track the viewed deck, rather than the eye swinging around it.
+        // Clamp the projection so shallow views cannot launch distant builds.
+        float anchor[4] = {eye[0],eye[1],eye[2],eye[3]};
+        if (regional) {
+            float deck = .5f*(p.layer[0]+p.layer[1]);
+            float travel = (altitude-deck)/fmaxf(.5f,-directionDot(eye,p.forward));
+            for (int i=0;i<3;i++) anchor[i]+=travel*p.forward[i];
+        }
+        // Prewarm during a hold. Hysteresis avoids toggling as the camera
+        // slows. Restore direct lighting on a stop or a lens change.
+        bool wasRegional=lights.regional && previous.lightInfo[3]>0;
+        float threshold=wasRegional ? 750.f : 1000.f;
+        bool rapid=regional && same && fixedLens &&
+            distanceSquared(p.camera,previous.camera)>threshold*threshold;
         bool lightFilling=false;
         if (!(experiment & 1) || !filter || p.orbit[0] >= 1.f || !lightBand) {
             next.bound=false; next.build=-1; next.slices=0;
         } else if (!single && !reuse) {
             bool skipped = !hadHistory || id != lastId + 1;
-            bool structural = memcmp(p.layer, next.layer, sizeof next.layer) != 0 ||
+            bool structural = regional!=next.regional || memcmp(p.layer, next.layer, sizeof next.layer) != 0 ||
                 p.options[3] != next.stormTop || p.style[0] != next.scale ||
                 p.camera[3] != next.radius || p.temporal[3] != next.earth ||
                 (p.effects[1] > 0.f) != next.bounce;
@@ -1284,7 +1307,7 @@ struct Renderer {
             } else if (next.bound) {
                 // Drop the active volume if its own weather/sun/anchor has
                 // drifted too far (never sample an hours-old volume in time warp).
-                bool activeBad = lightDrifted(p.camera, next.activeBasis, .38f*lightExtent) ||
+                bool activeBad = lightDrifted(anchor, next.activeBasis, .38f*lightExtent) ||
                     fabsf(p.style[2]-next.activePhase) > .035f ||
                     sunDist2(next.activeSun) > .01f ||
                     fabsf(p.orbit[1]-next.activeBlend) > .08f ||
@@ -1305,7 +1328,7 @@ struct Renderer {
             float blendLimit = next.build >= 0 ? .08f : .02f;
             double windLimit = next.build >= 0 ? 450.0 : 180.0;
             bool drifted = (next.bound || next.build >= 0) &&
-                lightDrifted(p.camera, refBasis, driftLimit);
+                lightDrifted(anchor, refBasis, driftLimit);
             bool stale = (next.bound || next.build >= 0) &&
                 (fabsf(p.style[2]-refPhase) > phaseLimit ||
                  sunDist2(refSun) > sunLimit ||
@@ -1316,12 +1339,18 @@ struct Renderer {
             float phaseRate = (!hardReset && hadHistory && id == lastId + 1)
                 ? fabsf(p.style[2] - previous.style[2]) : 0.f;
             bool extremeWarp = phaseRate > .005f || flightDeltaMag > 100.f;
-            bool restart = !extremeWarp && ((!next.bound && next.build < 0) || drifted || stale);
-            if (extremeWarp) {
+            // Avoid chasing a panning view or a slow translation when it
+            // will only use direct light. Start a replacement immediately
+            // when crossing the sun-map boundary changes ground bounce.
+            bool refresh = !regional || rapid || hardReset ||
+                (distanceSquared(p.camera,previous.camera)<2.25f &&
+                 distanceSquared(p.forward,previous.forward)<.000004f);
+            bool restart = refresh && !extremeWarp && ((!next.bound && next.build < 0) || drifted || stale);
+            if (extremeWarp || (!refresh && (drifted || stale))) {
                 next.bound = false; next.build = -1; next.slices = 0;
             } else if (restart) {
-                float anchor[4] = { p.camera[0], p.camera[1], p.camera[2], p.camera[3] };
-                if (!hardReset && hadHistory && id == lastId + 1) {
+                next.regional=regional;
+                if (!regional && !hardReset && hadHistory && id == lastId + 1) {
                     float dx = p.camera[0] - previous.camera[0];
                     float dy = p.camera[1] - previous.camera[1];
                     float dz = p.camera[2] - previous.camera[2];
@@ -1397,7 +1426,9 @@ struct Renderer {
         p.lightEast[3]=lightExtent;
         p.lightNorth[3]=next.activeBasis.span;
         p.lightUp[3]=0;
-        p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD; p.lightInfo[3]=next.bound ? 1.f : 0.f;
+        bool useLight=next.bound && (!regional || rapid);
+        p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD;
+        p.lightInfo[3]=useLight ? 1.f : 0.f;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
         if (lightMap && !reuse) {
             D3D11_VIEWPORT tile={0,0,256,256,0,1};
@@ -1414,7 +1445,7 @@ struct Renderer {
         if (!single && !reuse) {
             bool blendShells = !orbital && p.orbit[0] > 0.f && blendOrbit.p;
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
-            ID3D11ShaderResourceView* lightView=next.bound ? lightVolume[next.active].read.p : nullptr;
+            ID3D11ShaderResourceView* lightView=useLight ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
             ctx->PSSetShaderResources(20,1,&blueNoise.p);
             if (stride>1) {
