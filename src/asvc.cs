@@ -543,6 +543,9 @@ namespace asvc
             float reserved = replay ? (semanticMap ? 354 : 327) : 300;
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
+                string key=keys[i];
+                if (replay && (key=="base" || key=="top" || key=="stormTop" ||
+                               key=="wind" || key=="coverage")) continue;
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
                 values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));

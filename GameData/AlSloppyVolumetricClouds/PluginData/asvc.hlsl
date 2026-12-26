@@ -1365,7 +1365,8 @@ float3 earthOffset(float3 n) {
     return .61*(noise3(dir.zxy*(eye.w/217000)).abr-.5);
 }
 
-float4 earthWeather(float3 n) {
+float4 earthWeather(float3 n, out float4 profile) {
+    profile = 0;
     float3 gn = geographic(n);
     float4 layers,state;
 #ifdef ASVC_REPLAY
@@ -1403,7 +1404,11 @@ float4 earthWeather(float3 n) {
     float deepConv = saturate(sem.a*.85 + vert.b*.95 + smoothstep(.18,.55,state.y)*.55 + sWall);
     float stableR = saturate(max(w0*(1-state.y*1.6) + .42*(1-sem.a), (1-smoothstep(.28,.65,deepConv))*.82));
     float coverR = smoothstep(.038,.17,lowR)*saturate(.12+.64*supplyR+.18*stableR);
-    float baseR = lerp(-.14,.16,saturate(vert.r*1.15)) - .06*saturate(vert.b+sWall) + .04*bank;
+    // ASVR stores the low base in units of 3 km. Convert to the march
+    // coordinate only after decoding. Keep relief small on shallow decks.
+    float baseM = max(50,3000*vert.r + bank*min(160,.18*max(0,4500*vert.g-3000*vert.r)));
+    profile.x = max(220,4500*vert.g-baseM)/(layer.y-layer.x);
+    float baseR = (baseM-layer.x)/(layer.y-layer.x);
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
@@ -1425,12 +1430,20 @@ float4 earthWeather(float3 n) {
 }
 #endif
 
-float4 weather(float3 p) {
+// Interpolate vertical state at the same weather anchors as coverage.
+// Row 0 holds coverage, stability, base and mid coverage. Row 1 carries
+// normalized low thickness. Unused components compile out.
+typedef float2x4 FlightWeather;
+FlightWeather weather(float3 p) {
+    float4 profile = 0;
     float3 n = normalize(p);
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0) return earthWeather(n);
+    [branch] if (temporal.w>0) {
+        float4 column = earthWeather(n,profile);
+        return FlightWeather(column,profile);
+    }
 #endif
-    return weatherAt(n,fronts(n),style.z);
+    return FlightWeather(weatherAt(n,fronts(n),style.z),profile);
 }
 
 // Storm potential and growth phase are fixed at the cell centre.
@@ -1485,7 +1498,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_REPLAY
             trueCentre = flightUnadvectLow(centre);
 #endif
-            float4 localWeather = weather(trueCentre);
+            float4 localWeather = weather(trueCentre)[0];
             cell.base = localWeather.z;
             float potential = smoothstep(.36,.69,localWeather.x)*(1-.96*localWeather.y)*
                 (1-smoothstep(.68,.96,abs(normalize(trueCentre).y)))*(1-smoothstep(.115,.205,offset));
@@ -1597,7 +1610,8 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         smoothstep(.10,.38,energy)*(1-smoothstep(.09,.14,d2));
 }
 
-float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, float cone) {
+float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout Cell cell, float cone) {
+    float4 w = parcel[0];
     if (h>=shellHeight()) return 0;
 #ifdef ASVC_REPLAY
     // An anvil from a neighbouring cell cannot seed a clear column.
@@ -1615,10 +1629,14 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     // Mid noise is UNORM and the thickness never exceeds .195.
     float midCentre = 1.09-.12*w.y;
     hasMid = hasMid && abs(h-midCentre) < .341;
+#ifdef ASVC_REPLAY
+    hasLow = hasLow && hLow < 1.35*parcel[1].x;
+#else
     // moistRate >= 4.6, so moistRate-capRate >= 2+1.3*w.y.
     // The parcel noise is <= 1 and crown amplification is capped at 1.35.
     float maxExcess = lerp(3.62+4.58*smoothstep(.22,.81,w.x),6.49,w.y);
     hasLow = hasLow && hLow*(2+1.3*w.y) < .338*maxExcess;
+#endif
     if (!hasMid && !hasLow) return tower;
     float3 up = normalize(p);
     float3 pL = p;
@@ -1663,6 +1681,13 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     float organized = smoothstep(.23,.78,.47*group.b+.22*w.y+.43*w.x);
     float bankSize = .19+.65*organized;
     n.rg = lerp(n.rg,group.rg,bankSize);
+    float quiet = organized*smoothstep(.53,.89,w.x);
+#ifdef ASVC_REPLAY
+    // Use the same live, advected vertical field as the weather anchors.
+    // Scale the local relief to the diagnosed thickness, not the profile.
+    float thickness = parcel[1].x;
+    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*(1-.55*w.y),.62,1.35);
+#else
     // Approximate neutral buoyancy in the capping layer. A colder
     // saturated parcel cools faster. Stability lowers the environmental
     // lapse rate, so the parcel loses its thermal excess sooner.
@@ -1674,15 +1699,18 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     float capRate = lerp(2.6,1.3,w.y)+.83*(moistRate-4.6);
     float excess = lerp(3.62+4.58*smoothstep(.22,.81,w.x),4.56+1.93*n.b,w.y);
     float crown = .25*excess/(moistRate-capRate); // relative to a 4 km profile
-    float quiet = organized*smoothstep(.53,.89,w.x);
     // Stable caps suppress buoyancy. Vary the depth between
     // neighboring parcels to avoid clipping adjacent crowns together.
     crown *= (1-.17*quiet)*clamp(1+.62*(group.a-.5)+.39*(n.r-.48),.58,1.35);
+#endif
     crown = min(crown,min(1.16,1.44-w.z));
     // The condensation level rises in dry pockets and varies less
     // beneath stable sheets. Keep the lowest bases inside the profile.
     float dry = smoothstep(.19,.78,.51*n.a+.32*(1-n.g)+.17*(1-w.x));
     float bottom = (.012+.156*dry)*lerp(1,.52,w.y);
+#ifdef ASVC_REPLAY
+    bottom = min(bottom*.34,.12*crown);
+#endif
     if (h>=crown) return tower;
     // Break up the parallel condensation and sheet boundaries. Keep
     // this displacement identical for view, sunlight and shadow rays.
@@ -1698,7 +1726,11 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
 #endif
     [branch] if (needBase) {
         float4 baseNoise = noise3(q.zxy*3.83 + group.abr*.14);
-        bottom = max(.005,bottom + .066*(baseNoise.g-.5)+.034*(baseNoise.r-.5));
+        float perturbation = .066*(baseNoise.g-.5)+.034*(baseNoise.r-.5);
+#ifdef ASVC_REPLAY
+        perturbation *= min(.5,2*crown);
+#endif
+        bottom = max(.005,bottom + perturbation);
     }
 #ifdef ASVC_EARTH
     if (temporal.w>0) {
@@ -1711,6 +1743,9 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
 #endif
     if (h<=bottom || h>=crown || crown<=bottom+.025) return tower;
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
+#ifdef ASVC_REPLAY
+    taper = smoothstep(bottom,bottom+min(.083,.28*(crown-bottom)),h)*(1-smoothstep(lerp(bottom,crown,lerp(.33,.68,w.y)),crown,h));
+#endif
     float mass = n.r + .36*(n.g-.48) + .66*(w.x-.5) - .506;
     mass += .083*organized*(group.a-.5)+.028*quiet;
     mass += w.y*(.14+.18*(.5-n.r))*smoothstep(.16,.55,w.x);
@@ -1782,14 +1817,14 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
     return max(tower,bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3));
 }
 
-float density(float3 p, float h, float4 w, float fine, inout Cell cell) {
+float density(float3 p, float h, FlightWeather w, float fine, inout Cell cell) {
     return sampleDensity(p,h,w,fine,cell,0);
 }
 
 float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
-float2 optical(float3 p, float4 w, Cell cell, float lod, float phase, float jitterWeight) {
+float2 optical(float3 p, FlightWeather w, Cell cell, float lod, float phase, float jitterWeight) {
     // Space shadow probes more widely as the footprint grows. Retain
     // the full path budget for grazing rays and refresh weather sooner.
     float total=0, remote=0, dist=0, stride=lerp(57,141,lod)*style.x;
@@ -1890,13 +1925,16 @@ float4 Transmission(Raster r) : SV_Target {
     float rMid = length(p+sun.xyz*along);
     if (sunShellExit(along,rMid,0) < -1e9) return 1;
     float hBot = max(0.0, layer.x - .20*(layer.y-layer.x));
+#ifdef ASVC_REPLAY
+    hBot = 0;
+#endif
     float start = sunShellExit(along,rMid,hBot);
     float end = sunShellExit(along,rMid,ceiling());
     if (end <= start) return 1;
     float ds = (end-start)/24;
     float4 tau=0;
     Cell cell=emptyCell();
-    float4 w=0;
+    FlightWeather w=0;
     [loop] for(int i=0;i<24;i++) {
         float3 q = p+sun.xyz*(start+(i+.5)*ds);
         if ((i&3)==0) w=weather(q);
@@ -1938,6 +1976,9 @@ float shadowAt(float3 p) {
     float rMid = length(p+sun.xyz*along);
     float span = layer.y-layer.x;
     float hBot = max(0.0, layer.x - .20*span);
+#ifdef ASVC_REPLAY
+    hBot = 0;
+#endif
     float hTop = min(ceiling(), layer.y + .22*span);
     float tBot = max(0.0, sunShellExit(along,rMid,hBot));
     float tTop = max(tBot, sunShellExit(along,rMid,hTop));
@@ -1950,7 +1991,7 @@ float shadowAt(float3 p) {
     float dsHi = hiN>0 ? (tCeil-tTop)/hiN : 0;
     float aaCone = style.y>=128 ? 0 : smoothstep(450,2200,dsLow/style.x)*.045;
     Cell cell = emptyCell();
-    float4 wa = weather(p+sun.xyz*tBot), wb = wa;
+    FlightWeather wa = weather(p+sun.xyz*tBot), wb = wa;
     float ta = tBot, tb = tBot;
     float tau = 0;
     [loop] for (int i=0;i<totalN;i++) {
@@ -1968,7 +2009,7 @@ float shadowAt(float3 p) {
             }
         }
         float3 q = p + sun.xyz*dist;
-        float4 w = lerp(wa,wb,saturate((dist-ta)/max(1.0,tb-ta)));
+        FlightWeather w = lerp(wa,wb,saturate((dist-ta)/max(1.0,tb-ta)));
         // Physical solar-disk penumbra grows with distance along the sun ray,
         // plus step-spacing softening at low sun to prevent discrete shadow bands.
         float cone = clamp(.022 + dist*(.0000032/style.x) + (inLow ? aaCone : 0), .022, .11);
@@ -1992,7 +2033,7 @@ float4 LightSlice(Raster r) : SV_Target {
     float R = eye.w + alt;
     float z = sqrt(max(1.0, R*R - x*x - y*y));
     float3 p = lightEast.xyz * x + lightNorth.xyz * y + lightUp.xyz * z;
-    float4 w = weather(p);
+    FlightWeather w = weather(p);
     Cell cell = emptyCell();
     // Integer voxel hash avoids float32 sin() precision loss at Earth radius.
     uint3 v = uint3(uint2(r.pos.xy), uint(lightInfo.x));
@@ -2024,7 +2065,7 @@ float4 LightSlice(Raster r) : SV_Target {
     return float4(exp(-.65*path.x), exp(-path.y), cover, openUnder);
 }
 
-float3 lighting(float3 p, float h, float4 w, float mu, float distance, float geomDist, Cell cell, float sunPhase) {
+float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, float geomDist, Cell cell, float sunPhase) {
     float elev = dot(normalize(p),sun.xyz);
     float day = smoothstep(-.105,.10,elev);
     float warm = 1-smoothstep(.045,.30,elev);
@@ -2203,7 +2244,7 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     float4 broken = noise3(n*(eye.w/(72000*style.x)));
     q += (broken.abr-.5)*.09;
     float gaps = (broken.r-.5)*.45 + (broken.g-.5)*.40;
-    float4 w = weather(p);
+    float4 w = weather(p)[0];
     float sum = 0;
     [unroll] for(int i=0;i<9;i++) {
         float3 x = q + (a*(i%3-1) + b*(i/3-1))*min(.04,footprint/260000);
@@ -2905,6 +2946,9 @@ float shellAltitude(float u) {
     float hCeil = ceiling();
     float hTop = min(hCeil, layer.y + .22*(layer.y - layer.x));
     float hBot = max(0, layer.x - .06*(layer.y - layer.x));
+#ifdef ASVC_REPLAY
+    hBot = 0;
+#endif
     if (u <= .125) return lerp(hCeil, hTop, u * 8);
     if (u <= .875) return lerp(hTop, hBot, (u - .125) / .75);
     return lerp(hBot, 0, (u - .875) * 8);
@@ -2919,7 +2963,7 @@ float viewDetail(float t, float ds, float pixelAngle) {
            (1-.5*smoothstep(24,96,footprint)) * (1-smoothstep(96,320,footprint));
 }
 
-float4 intervalWeather(float4 a, float4 b, float4 curve, float u) {
+FlightWeather intervalWeather(FlightWeather a, FlightWeather b, FlightWeather curve, float u) {
     u = saturate(u);
     return lerp(a,b,u) + curve*(1-abs(2*u-1));
 }
@@ -3065,7 +3109,7 @@ Result Volume(Raster r) {
     float3 light = 0;
     // Bracket weather by world distance rather than a fixed 4-step cadence so
     // long grazing steps never interpolate across curved fronts (invariant to style.y).
-    float4 wa = weather(p+d*start), wb = wa;
+    FlightWeather wa = weather(p+d*start), wb = wa;
     float ta = start, tb = start;
     Cell cell = emptyCell();
     float visibility = 0, firstHit = -1, rangeSum = 0, range2Sum = 0;
@@ -3103,10 +3147,10 @@ Result Volume(Raster r) {
         if (t < alongRay && alongRay < next)
             hMin = min(hMin, (rMid - eye.w - layer.x) / (layer.y - layer.x));
         bool longWeather = (tb - ta) > 8000*style.x;
-        bool mayLow = (longWeather || max(wa.x, wb.x) >= .035) && hMax > min(wa.z, wb.z) + .005 && hMin < max(wa.z, wb.z) + 1.16;
+        bool mayLow = (longWeather || max(wa[0].x, wb[0].x) >= .035) && hMax > min(wa[0].z, wb[0].z) + .005 && hMin < max(wa[0].z, wb[0].z) + 1.16;
         // Mid-level envelope: level <= 1.09 + .29*.5 and thickness <= .195.
-        bool mayMid = hMin < 1.431 && hMax > .65 && (longWeather || max(wa.w, wb.w) > .54);
-        bool mayStorm = options.w > layer.y && hMin < (options.w - layer.x) / (layer.y - layer.x) && (longWeather || min(wa.y, wb.y) < .96);
+        bool mayMid = hMin < 1.431 && hMax > .65 && (longWeather || max(wa[0].w, wb[0].w) > .54);
+        bool mayStorm = options.w > layer.y && hMin < (options.w - layer.x) / (layer.y - layer.x) && (longWeather || min(wa[0].y, wb[0].y) < .96);
         // A cached inactive storm tile can be skipped only while the entire
         // ray segment stays inside it. At radius >= eye.w the normalized tile
         // coordinate moves by at most stride / tile pitch in any direction.
@@ -3145,7 +3189,7 @@ Result Volume(Raster r) {
         // Integrate a piecewise linear envelope through one shared midpoint.
         // Fade the correction in continuously as the span grows.
         float weatherBlend = longWeight*smoothstep(2500,6500,(tb-ta)/style.x);
-        float4 curve = 0;
+        FlightWeather curve = 0;
         [branch] if (weatherBlend>0)
             curve = weatherBlend*(weather(p+d*(.5*(ta+tb))) - .5*(wa+wb));
         float ds = stride/samples;
@@ -3159,7 +3203,7 @@ Result Volume(Raster r) {
             float sampleT = t+(j+offset)*ds;
             float cellEnd = t+(j+1)*ds;
             float3 q = p+d*sampleT;
-            float4 w = intervalWeather(wa,wb,curve,(sampleT-ta)*invSpan);
+            FlightWeather w = intervalWeather(wa,wb,curve,(sampleT-ta)*invSpan);
             float fineW = needFine ? viewDetail(sampleT,ds,pixelAngle) : 0;
             float rho = density(q,flightHeight(q,sampleT,slope,height),w,fineW,cell);
             bool entered = false;
@@ -3183,7 +3227,7 @@ Result Volume(Raster r) {
                     [loop] for (int k=0;k<count;k++) {
                         float pos = segStart + (k+jitterK)*sub;
                         float3 x = p+d*pos;
-                        float4 wk = backBracket ? intervalWeather(wa,wb,curve,(pos-ta)*invSpan) : w;
+                        FlightWeather wk = backBracket ? intervalWeather(wa,wb,curve,(pos-ta)*invSpan) : w;
                         float fineK = needFine ? viewDetail(pos,sub,pixelAngle) : 0;
                         float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
                         if (local>0) {
@@ -3227,7 +3271,7 @@ Result Volume(Raster r) {
             float litHit = litWeight>1e-7 ? litTravel/litWeight : hit;
             float3 ql = p+d*litHit;
             float hl = altitude(ql);
-            float4 wl = intervalWeather(wa,wb,curve,(litHit-ta)*invSpan);
+            FlightWeather wl = intervalWeather(wa,wb,curve,(litHit-ta)*invSpan);
             float airPath = airColumn(height, length(ql)-eye.w, litHit, alongRay, rMid);
             radiance = lighting(ql,hl,wl,mu,airPath,litHit,cell,sunPhase);
             float hitWeight = transmission*opacity;
@@ -3682,7 +3726,11 @@ float4 Resolve(Raster r) : SV_Target {
     float z = sceneZ(int2(r.pos.xy));
     [branch] if (z<128 && look.w==0 && style.w==0 && orbit.x==0) {
         float height = length(eye.xyz)-eye.w;
+#ifdef ASVC_REPLAY
+        if (height<-256 || height>ceiling()+256) return 0;
+#else
         if (height<layer.x-256 || height>ceiling()+256) return 0;
+#endif
         float3 d = rayAt(r.uv);
         float path = z/max(.01,dot(look.xyz,d));
         float3 mid = eye.xyz+d*(.5*path);

@@ -970,6 +970,19 @@ struct Renderer {
     }
 
     bool draw(Params p, UINT id,const EarthRequest* request) {
+        if (request && earth && earth->replayMode) {
+            // Fixed coordinates for the integrator and light volume, not
+            // cloud boundaries. Preserve their calibration on each planet.
+            // Weather supplies the actual local condensation level and depth.
+            bool small=p.camera[3]<1000000.f;
+            p.layer[0]=small ? 1550.f : 1350.f;
+            p.layer[1]=small ? 5550.f : 6900.f;
+            p.options[3]=small ? 8950.f : 12500.f;
+            p.layer[2]=0.f;
+            // SubmitWeather has already scaled UT by replaySpeed. All detail
+            // motion must stop with that clock, including the cell pulses.
+            p.style[2]=earth->replayV2 ? float(fmod(request->time,21600.)*(6.283185307179586/21600.)) : 0.f;
+        }
         bool paused=p.options[0]<0;
         if (paused) p.options[0]=-p.options[0];
         Ref<ID3D11RenderTargetView> screen;
