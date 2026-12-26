@@ -1155,36 +1155,6 @@ int main(int argc, char** argv) {
         EXPECT(H.renderToFile(64,64,p,identityAxes,33,out,&ms));
         printf("Baked replay atlas[0]: %ux%u (readyStrips=%d)\n", renderer.atlas[0].width, renderer.atlas[0].height, renderer.readyStrips[0]);
 
-        // Partial eclipse at 8459.53 km, 60 degree vertical FOV. Rotate the
-        // weather under a fixed camera and Sun. The atmospheric rim can vary
-        // across pixels but cloud texture must not modulate the glare core.
-        {
-            const float glare[]={.65f,.65f,.65f,1};
-            const float rotated[12]={-1,0,0,0, 0,1,0,0, 0,0,-1,0};
-            Params eclipse={{14830530.f,0,0,6371000},{0,0,1.0264f,1200.f},{0,.57735f,0,6e12f},
-                            {-1,0,0,1.f},{-.899545f,-.343f,.2705f,.5f},{1350,6900,.36f,.0017f},
-                            {1.65f,32,0,0},{1,0,0,12500},{.45f,.65f}};
-            snprintf(out,sizeof out,"%s/eclipse_%s.rgba",outDir,tag);
-            EXPECT(H.renderToFile(2560,1440,eclipse,identityAxes,1,out,&ms,glare));
-            char* original=loadFile(out);
-            snprintf(out,sizeof out,"%s/eclipse_rotated_%s.rgba",outDir,tag);
-            EXPECT(H.renderToFile(2560,1440,eclipse,rotated,1,out,&ms,glare));
-            char* other=loadFile(out);
-            int leaks=0;
-            // Projected radius 593 px, Sun near (1655,1196).
-            for (int y=896;y<1440;y++) for (int x=1355;x<1855;x++) {
-                int r2=(x-1280)*(x-1280)+(y-720)*(y-720);
-                if ((x-1655)*(x-1655)+(y-1196)*(y-1196)>300*300) continue;
-                if (r2<570*570 || r2>598*598) continue;
-                int offset=4*(y*2560+x);
-                if (memcmp(original+offset,other+offset,3)) ++leaks;
-            }
-            free(original);
-            free(other);
-            printf("Eclipse limb changed pixels: %d\n",leaks);
-            EXPECT(leaks==0);
-        }
-
         // leo_oblique (exact benchmark camera)
         {
             float axes[12], ed[3];

@@ -200,6 +200,13 @@ namespace asvc
         static readonly CameraEvent[] Stages = { CameraEvent.AfterForwardAlpha,
             CameraEvent.BeforeImageEffects, CameraEvent.AfterEverything, CameraEvent.AfterSkybox,
             CameraEvent.AfterForwardAlpha };
+        // Scatterer's scaled-space sunflare is a transparent mesh (queue 3100).
+        // Keep opaque planet depth, then let Unity draw the flare over the clouds.
+        static CameraEvent CloudStage(bool scaled, int configured)
+        {
+            return scaled && configured == 0 ? CameraEvent.BeforeForwardAlpha : Stages[configured];
+        }
+
         CameraEvent stage;
         readonly float[] frame = new float[36];
         readonly float[] axes = new float[12];
@@ -998,8 +1005,9 @@ namespace asvc
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
             SetWeather(time,scaled,hold);
+            CameraEvent drawStage = CloudStage(scaled, profile.stage);
             if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
-                + " units " + units + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
+                + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));
             bool newView = first || sequence == 0 || scaled != lastScaled;
             lastScaled = scaled;
@@ -1032,7 +1040,7 @@ namespace asvc
                 SubmitWeather(time,body.GetInstanceID());
             }
             else Native.Submit(sequence,frame);
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled,Stages[profile.stage]);
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage);
         }
 
         void SetWeather(double time,bool scaled,bool hold)
