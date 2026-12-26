@@ -15,6 +15,12 @@ from panels import panel
 SHADER = Path("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl")
 # Match exact sites and counts. A renderer change must not silently invalidate a probe.
 PROBES = {
+    # Keep a nonzero depth so the skylight and ground-return branches remain
+    # eligible even when the direct sun march is removed.
+    "optical": [
+        ("float2 direct = optical(p,w,cell,orbit.x,",
+         "float2 direct = true ? float2(1,0) : optical(p,w,cell,orbit.x,", 1),
+    ],
     "lighting": [
         ("radiance = lighting(ql,hl,wl,mu,airPath,litHit,cell,sunPhase);", "radiance = .75;", 1),
     ],

@@ -195,6 +195,7 @@ The script renders the unchanged shader first and last to expose timing drift.
 
 | Probe | Work removed or substituted |
 | --- | --- |
+| optical | Fixed optical depth of one and zero remote occlusion for direct light rays. The light volume bake, skylight and ground return remain enabled. |
 | lighting | Constant radiance in place of per-hit lighting, including direct optical rays |
 | refine | One density evaluation instead of additional entry and interior probes |
 | detail | Coarse density on the primary ray, including its refinement samples |
