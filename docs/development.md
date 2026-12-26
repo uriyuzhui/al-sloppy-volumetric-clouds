@@ -195,6 +195,8 @@ The script renders the unchanged shader first and last to expose timing drift.
 
 | Probe | Work removed or substituted |
 | --- | --- |
+| reuse | Keep the first four sun probes. Beyond 2 km at unit scale, reuse a suffix from the same camera ray only within 0.10 local optical depth and a distance limit that grows from 180 to 420 m over 8–24 km. The source path must have finished below the opacity cutoff. |
+| bound | Above both ordinary decks, skip replay shadow probes outside possible storm support or in a known inactive cell. Preserve the original odd probe's weather position for its paired even sample. |
 | optical | Fixed optical depth of one and zero remote occlusion for direct light rays. The light volume bake, skylight and ground return remain enabled. |
 | lighting | Constant radiance in place of per-hit lighting, including direct optical rays |
 | refine | One density evaluation instead of additional entry and interior probes |
@@ -202,7 +204,12 @@ The script renders the unchanged shader first and last to expose timing drift.
 | weather | Linear weather interpolation between ray endpoints, with no interior weather probes on the primary ray |
 | wind | Identity low and middle rotations in density and convection, leaving weather advection active |
 
-Read `profile.csv` alongside the labelled settled crops and raw timing logs.
+For P4b, run `--probes reuse bound` separately from the cheaper-lighting
+diagnostics. Compare `profile.csv` with the moving and settled 1:1 grids
+and the per-track `*_errors.csv` files. Errors use RGB units from 0 to 255.
+The repeat is an unchanged control for both timing and image drift. Check
+the bound for unexpected pixel changes and reuse for loss of shadow detail.
+The frames are endpoints, so inspect temporal sequences before shipping.
 Positive `march_saved_ms` means a lower mean march time than the initial
 reference over ticks 4–19. Compare the repeat row to judge run-to-run drift.
 These diagnostics change shader compilation and may change density, early
