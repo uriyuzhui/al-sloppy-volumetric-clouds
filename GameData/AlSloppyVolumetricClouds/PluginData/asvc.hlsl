@@ -2015,11 +2015,11 @@ float density(float3 p, float h, FlightWeather w, float fine, inout Cell cell) {
 float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
-float2 optical(float3 p, FlightWeather w, Cell cell, float lod, float phase, float jitterWeight) {
-    // Space shadow probes more widely as the footprint grows. Retain
-    // the full path budget for grazing rays and refresh weather sooner.
+float2 optical(float3 p, FlightWeather w, Cell cell, float lod, float phase, float jitterWeight, int probes) {
+    // Direct lighting may miss distant shadows at low sun with a short path.
+    // The shared light volume always traces the full 15 probes.
     float total=0, remote=0, dist=0, stride=lerp(57,141,lod)*style.x;
-    [loop] for (int i=0; i<15; ++i) {
+    [loop] for (int i=0; i<probes; ++i) {
         // Stagger the long shadow steps across pixels and history. Fixed
         // distances turn smooth cloud boundaries into nested contours.
         float offset = .5 + (frac(phase+i*.618034)-.5)*lerp(.34,.96,smoothstep(40,280,stride/style.x));
@@ -2232,7 +2232,7 @@ float4 LightSlice(Raster r) : SV_Target {
     hv = (hv ^ (hv >> 16)) * 2246822519u;
     hv = (hv ^ (hv >> 13)) * 3266489917u;
     float phase = (hv >> 8) / 16777216.0;
-    float2 path = optical(p, w, cell, orbit.x, phase, .3);
+    float2 path = optical(p, w, cell, orbit.x, phase, .3, 15);
     float cover = 0;
     float openUnder = 1;
     [branch] if (path.x > .10) {
@@ -2281,7 +2281,8 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     float2 path = -log(max(cached.rg, 1e-4)) * float2(1.0/.65, 1);
     [branch] if (fade < 1) {
         float2 direct = optical(p,w,cell,orbit.x,
-                                sunPhase,.3*smoothstep(1500,5500,geomDist/style.x));
+                                sunPhase,.3*smoothstep(1500,5500,geomDist/style.x),
+                                effects.z > 0 ? int(effects.z) : 8);
         float2 blendT = lerp(exp(-direct * float2(.65, 1)), cached.rg, fade);
         path = -log(max(blendT, 1e-4)) * float2(1.0/.65, 1);
     }
@@ -3224,7 +3225,7 @@ Result Volume(Raster r) {
             distant += air*(1-distant.a);
             o.light = ice + distant*(1-ice.a);
         } else {
-    float2 position = r.pos.xy + effects.zw; // Global pixel in a tiled reference render.
+    float2 position = r.pos.xy + foregroundFX.zw; // Global pixel in a tiled reference render.
     uint2 pixel = uint2(int2(floor(position)));
     // 64x64 RG8 void-and-cluster blue noise tile, paired with R2 temporal rotation below.
     float2 bn = blueNoise.Load(int3(pixel & 63u, 0));
@@ -3307,6 +3308,8 @@ Result Volume(Raster r) {
     stable *= 1-smoothstep(12000,30000,span/style.x);
     float t = start;
     float mu = dot(d,sun.xyz);
+    // Zero-filled frames from older clients use the profile defaults.
+    float cameraTermination = effects.w > 0 ? effects.w : .03;
     float transmission = 1;
     float3 light = 0;
     // Bracket weather by world distance rather than a fixed 4-step cadence so
@@ -3395,6 +3398,21 @@ Result Volume(Raster r) {
         [branch] if (weatherBlend>0)
             curve = weatherBlend*(weather(p+d*(.5*(ta+tb))) - .5*(wa+wb));
         float ds = stride/samples;
+#ifdef ASVC_REPLAY
+        // The midpoint correction is nonnegative in weight. Bound it separately
+        // so the clear test covers every subprobe, including the far end.
+        [branch] if (wa[0].x==0 && wb[0].x==0 && curve[0].x<=0 &&
+                     max(wa[0].w,wb[0].w)+max(0,curve[0].w)<.53999) {
+            float u = lerp(.5,phase,smoothstep(35,160,ds/style.x));
+            u = lerp(u,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
+            // Preserve the actual last probe for entry refinement, not the cell end.
+            prevT = t+((samples-1)+u)*ds;
+            prevEmpty = true;
+            t = next;
+            idx++;
+            continue;
+        }
+#endif
         float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
         bool needFine = transmission>.15;
         float stepEnd = next;
@@ -3456,7 +3474,7 @@ Result Volume(Raster r) {
                 }
                 prevEmpty = false;
             }
-            if (transmission*(1-opacity)<.012) break;
+            if (transmission*(1-opacity)<cameraTermination) break;
             if (j+1<samples && splits<2 && transmission>.22 && opacity>0 &&
                 (opacity>.96 || (entered && opacity>=.08) || opacity>=.38)) {
                 stepEnd = cellEnd;
@@ -3486,7 +3504,7 @@ Result Volume(Raster r) {
             float remote = smoothstep(95000,220000,airPath);
             visibility += transmission*opacity*(1-.87*remote*(1-high));
             transmission *= 1-opacity;
-            if (transmission < .012) break;
+            if (transmission < cameraTermination) break;
         }
     }
     float a = 1-transmission;
@@ -3497,7 +3515,13 @@ Result Volume(Raster r) {
         float var = max(0, range2Sum/a - meanOffset*meanOffset);
         o.guide.w = saturate(sqrt(var)/max(meanRange, 100));
     }
-        float3 c = light/max(a,1e-5);
+        // Estimate the unresolved opacity using the last lit interval.
+        // Fade out above the cutoff to avoid contours along thin boundaries.
+        float residual = saturate(1-.012/cameraTermination)*transmission;
+        float tailOpacity = residual*(1-smoothstep(cameraTermination,2*cameraTermination,transmission));
+        light += radiance*tailOpacity;
+        visibility += tailOpacity*(visibility/max(a,1e-5));
+        float3 c = light/max(a+tailOpacity,1e-5);
         float4 low = lerp(float4(display(c)*visibility,visibility),distant,farBlend);
         if (height < layer.x) low = air+low*(1-air.a);
         else low += air*(1-low.a);

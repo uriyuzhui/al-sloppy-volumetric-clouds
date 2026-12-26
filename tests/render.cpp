@@ -982,8 +982,6 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
                     Params tile=p;
                     tile.options[0]=1;
                     tile.style[1]=160;
-                    tile.effects[2]=float(tx*tw-2);
-                    tile.effects[3]=float(ty*th-2);
                     for(int k=0;k<3;k++) {
                         tile.forward[k]+=p.right[k]*((2*tx+1.f)/tiles-1)+p.up[k]*(1-(2*ty+1.f)/tiles);
                         tile.right[k]*=float(w)/(tw*tiles);
@@ -992,7 +990,13 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
                     ctx->ClearRenderTargetView(target.p,sky);
                     ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
                     const int id=ty*tiles+tx;
-                    SubmitFrame(id,(float*)&tile); drawEvent(id);
+                    SubmitFrame(id,(float*)&tile);
+                    // Test-only tile origin lives outside the submitted 36 floats.
+                    Params& queued=frames[id&31];
+                    queued.foreground[2]=float(tx*tw-2);
+                    queued.foreground[3]=float(ty*th-2);
+                    drawEvent(id);
+                    queued.foreground[2]=queued.foreground[3]=0;
                     if(!strstr(message,"Rendering 1924x1084 -> 1924x1084")) return false;
                     ctx->CopyResource(read.p,color.p);
                     D3D11_MAPPED_SUBRESOURCE map;

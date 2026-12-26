@@ -30,6 +30,15 @@ Merge `GameData` into your KSP folder. Check that `GameData/AlSloppyVolumetricCl
 
 The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS installs, the bundled ModuleManager patch selects the Earth profile.
 
+## Flight quality controls
+
+Edit the active profile or open **SLOP** and press **Reload config** after changing the values. Both settings apply in flight on Kerbin and Earth, including procedural weather.
+
+- `sunlightProbes` sets the maximum number of direct sunlight samples per lighting calculation (integer 1–15, default 8). Short paths can miss shadows from distant clouds near sunrise and sunset. The shared lighting volume keeps all 15 samples.
+- `cameraTermination` stops the camera ray when the fraction of light still passing through the cloud falls below this value (0.001–0.1, default 0.03 for 3%). Above 0.012 the renderer estimates the remaining contribution from the last lit sample. Higher settings can change the brightness of dense clouds.
+
+For the previous lighting and camera limits, set `sunlightProbes = 15` and `cameraTermination = 0.012`.
+
 ## Optional ERA5 replay
 
 Stock Kerbin and RSS Earth can share one ASVR v2 stream. Copy it to `GameData/AlSloppyVolumetricClouds/PluginData/earth.bin`, set `earthWeather = 1` in the active profile and restart KSP. The standard ZIP omits the stream. Kerbin automatically uses it when present and falls back to procedural clouds when absent. RSS uses `rss.cfg`, stock uses `home.cfg`.

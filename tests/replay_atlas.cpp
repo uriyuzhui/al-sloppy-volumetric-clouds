@@ -605,6 +605,16 @@ int main(int argc, char** argv) {
                    renderer.stillFrames, pausedMs, activeMs);
             EXPECT(renderer.stillFrames == 12);
             EXPECT(pausedMs < activeMs * 0.45);
+            // Reloading either flight setting while paused must invalidate
+            // the converged image and start a fresh history immediately.
+            pPause.effects[2]=15.f;
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.previous.effects[2]==15.f && !renderer.stillFrames && renderer.age==1);
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.age==2);
+            pPause.effects[3]=.012f;
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.previous.effects[3]==.012f && !renderer.stillFrames && renderer.age==1);
             puts("PASS: Steady 1x stride >= 2 and paused GPU reuse active!");
         }
 

@@ -76,7 +76,10 @@ namespace asvc
     internal sealed class Profile
     {
         public readonly float bottom, top, wind, cover, extinction, shadows, scale, divisor, steps, flip, diagnostics;
-        public readonly int stage;
+        public readonly int stage, sunlightProbes;
+        public readonly float cameraTermination;
+        public const int DefaultSunlightProbes = 8;
+        public const float DefaultCameraTermination = .03f;
         public readonly float haze, mapDivisor, stormTop, shafts, shine;
         public readonly bool earthWeather;
         public readonly float replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed, overcastClosure;
@@ -99,6 +102,10 @@ namespace asvc
             scale = Read(data,"scale",.1f,10);
             divisor = Mathf.Round(Read(data,"divisor",1,4));
             steps = Mathf.Round(Read(data,"steps",16,192));
+            sunlightProbes = data.HasValue("sunlightProbes") ?
+                (int)Read(data,"sunlightProbes",1,15) : DefaultSunlightProbes;
+            cameraTermination = data.HasValue("cameraTermination") ?
+                Read(data,"cameraTermination",.001f,.1f) : DefaultCameraTermination;
             flip = Mathf.Round(Read(data,"flipY",-1,1));
             haze = Read(data,"haze",0,1);
             shafts = data.HasValue("sunShafts") ? Read(data,"sunShafts",0,1) : .8f;
@@ -106,7 +113,7 @@ namespace asvc
             mapDivisor = Mathf.Round(Read(data,"mapDivisor",1,4));
             diagnostics = Read(data,"diagnostics",0,5);
             stage = (int)Read(data,"stage",0,4);
-            foreach (string key in new[]{"divisor","mapDivisor","steps","flipY","diagnostics","stage",
+            foreach (string key in new[]{"divisor","mapDivisor","steps","sunlightProbes","flipY","diagnostics","stage",
                 "earthWeather","menuClouds","restoreExhaust","reducePausedRendering"}) {
                 if (!data.HasValue(key)) continue;
                 float value=Read(data,key,-1,192);
@@ -441,7 +448,7 @@ namespace asvc
         Vector2 scroll;
         string notice = "";
         readonly string[] keys = {
-            "divisor","mapDivisor","steps",
+            "divisor","mapDivisor","steps","sunlightProbes","cameraTermination",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
             "earthWeather","overcastClosure"
@@ -456,7 +463,10 @@ namespace asvc
             for (int i=0;i<keys.Length;i++)
             {
                 string k=keys[i];
-                fields[i]=node.GetValue(k) ?? (k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
+                fields[i]=node.GetValue(k) ?? (
+                    k=="sunlightProbes" ? Profile.DefaultSunlightProbes.ToString(CultureInfo.InvariantCulture) :
+                    k=="cameraTermination" ? Profile.DefaultCameraTermination.ToString(CultureInfo.InvariantCulture) :
+                    k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
                     k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
             }
             original=fields;
@@ -1062,6 +1072,8 @@ namespace asvc
             frame[31] = profile.stormTop;
             frame[32] = profile.shafts;
             frame[33] = profile.shine;
+            frame[34] = profile.sunlightProbes;
+            frame[35] = profile.cameraTermination;
         }
 
         CommandBuffer flarePass;

@@ -47,11 +47,11 @@ static char message[4096] = "Waiting for camera";
 static int experiment = 1;
 struct Params {
     float camera[4], right[4], up[4], forward[4], sun[4], layer[4], style[4], options[4];
-    float effects[4]; // shaft strength, ground reflection, tile offset XY
+    float effects[4]; // shaft strength, ground reflection, direct sunlight probes, camera termination
     float target[4]; // filled on the render thread
     float oldCamera[4], oldRight[4], oldUp[4], oldForward[4], temporal[4];
     float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
-    float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair
+    float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair. zw: tiled test offset
     // Stored-field volumes, written on the render thread only (C# never submits these).
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
     float replayShells[4]; // low, middle and high deck altitudes in body metres
