@@ -116,6 +116,28 @@ test Unity's transparent pass ordering.
 
 ## Replay diagnostics
 
+### Isolating flight cloud types
+
+Run `python tests/isolated_clouds.py` to write two identical synthetic frames per
+case to `.build/runs/isolation`. This step uses only the CPU. To render, rebuild
+the replay harness as above and add `--render`. For a smaller comparison use
+`--render --case streets --case cumulus --body kerbin`. The default renders
+both planets at 1280 × 720. Each case starts a new process with the same
+camera sequence, sun, synthetic sky and ocean. Synthetic fields exercise
+the replay decoder and shader without sampling a real weather event.
+
+- Open cells, streets and cumulus share the same low fraction and heights.
+  Only their semantic weights change. The congestus case raises the low top
+  and increases the packed CAPE input.
+- The rain shield needs overlapping layers. Compare it to `dry-control`,
+  which differs only in precipitation. The towers-only shader keeps the
+  low input for convective energy and hides the supporting deck in both
+  density and lighting. Its shader source has a separate cache key.
+- Compare `closed-0`, `closed-0.6` and `closed-1` at the same pose.
+  `--closure` on the harness also works with ordinary replay morphology views.
+  `--measure-holds` measures 48 frames after warmup on the standard settled
+  poses. Keep GPU timing runs separate from visual captures.
+
 ### Comparing flight morphology
 
 Run the offscreen fixture once per body and variant. Keep the resolution,

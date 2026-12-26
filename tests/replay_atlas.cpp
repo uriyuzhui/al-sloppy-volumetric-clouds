@@ -47,6 +47,7 @@ struct Harness {
     Ref<ID3D11DeviceContext> ctx;
     Ref<ID3D11Query> disjoint, tBegin, tEnd;
     int frameId=0;
+    bool sky=false;
 
     bool init() {
         D3D_FEATURE_LEVEL lvl;
@@ -122,6 +123,10 @@ struct Harness {
                         cg = pow(fmax(0.0, fmin(1.0, 0.46 * halo)), 1.0 / 2.2);
                         cb = pow(fmax(0.0, fmin(1.0, 0.92 * halo)), 1.0 / 2.2);
                     }
+                }
+                if (sky && !(disc > 0 && -b - sqrt(disc) > 0)) {
+                    double nearHorizon=exp(-3.8*fmax(0.,b/(R+1500)));
+                    cr=.14+.51*nearHorizon; cg=.36+.43*nearHorizon; cb=.68+.24*nearHorizon;
                 }
                 size_t idx = ((size_t)y * w + x) * 4;
                 buf[idx+0] = (uint8_t)fmax(0.0, fmin(255.0, cr * 255.0));
@@ -217,7 +222,8 @@ int main(int argc, char** argv) {
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
-    bool measureHolds = false;
+    bool measureHolds = false, isolated = false, towersOnly = false;
+    float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
@@ -234,6 +240,15 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
+        else if (!strcmp(argv[ai], "--towers-only")) { morphology = isolated = towersOnly = true; }
+        else if (!strcmp(argv[ai], "--closure")) {
+            char* end=nullptr;
+            EXPECT(ai+1<argc);
+            closure=(float)strtod(argv[++ai],&end);
+            EXPECT(end!=argv[ai] && !*end && closure>=0 && closure<=1);
+            morphology=true;
+        }
         else if (!strcmp(argv[ai], "--storm-view")) { morphology = stormView = true; }
         else if (!strcmp(argv[ai], "--measure-holds")) { morphology = measureHolds = true; }
         else if (!strcmp(argv[ai], "--perturb-profile")) { perturbProfile = true; }
@@ -269,6 +284,7 @@ int main(int argc, char** argv) {
     bool fullSuite = !leoOnly && !atlasOnly;
 
     Harness H;
+    H.sky=isolated;
     EXPECT(H.init());
 
     // Create tiny anchor texture for SetupEarth
@@ -289,7 +305,8 @@ int main(int argc, char** argv) {
     char* shader = loadFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl", &shaderSz);
     size_t srcLen = (size_t)shaderSz + 64;
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s", shader);
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s",
+             towersOnly ? "#define ASVC_TOWER_FIXTURE 1\n" : "", shader);
 
     char* snap = nullptr;
     bool isV2 = AsvrStream::isV2File(snapPath);
@@ -350,6 +367,10 @@ int main(int argc, char** argv) {
             geoBasis(109.5f,18.5f,axes,eyeDir);
             ut=887*21600.0;
         }
+        if (isolated) {
+            geoBasis(0,0,axes,eyeDir);
+            ut=0;
+        }
         float radius=kerbin ? 600000 : 6371000;
         float y=.54f, x=y*fbW/fbH;
         auto pose=[&](float alt,float pitch,float yaw) {
@@ -361,6 +382,8 @@ int main(int argc, char** argv) {
                  kerbin?.45f:.36f,kerbin?.0026f:.0017f},
                 {kerbin?1.f:1.65f,fbSteps,float(fmod(ut,21600.)*(6.283185307/21600.)),0},
                 {fbDiv,0,kerbin?.85f:0.f,kerbin?8950.f:12500.f},{kerbin?.8f:.45f,.65f}};
+            if (isolated) p.options[2]=0;
+            if (closure>=0) p.layer[2]=-1-closure;
             if (perturbProfile) {
                 p.layer[0]=450; p.layer[1]=3600; p.layer[2]=.92f;
                 p.options[3]=7200; p.style[2]=2.7f;
@@ -370,6 +393,33 @@ int main(int argc, char** argv) {
         snprintf(out,sizeof out,"%s/warm.rgba",outDir);
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };
+        if (isolated) {
+            View isolatedViews[]={{"base",300,12,50,16},{"side",1900,1,150,16},
+                {"bank",4500,-15,50,16},{"summit",kerbin?6800.f:9000.f,-4,kerbin?80.f:150.f,16},
+                {"overhead",15000,-62,210,16},{"ice",3200,55,75,16}};
+            for (auto v:isolatedViews) {
+                snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
+                EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true));
+            }
+            if (towersOnly) {
+                // Move the rig through distinct body-fixed tiles. Changing
+                // only geoBasis would resample weather over identical cores.
+                for (int i=0;i<12;i++) {
+                    float a=(i-6)*(kerbin ? .13f : .024f);
+                    float c=cosf(a), s=sinf(a);
+                    Params cam=pose(kerbin ? 3100.f : 4500.f,1,150);
+                    float* vectors[]={cam.camera,cam.right,cam.up,cam.forward,cam.sun};
+                    for (float* v:vectors) {
+                        float x=v[0], z=v[2];
+                        v[0]=c*x-s*z;
+                        v[2]=s*x+c*z;
+                    }
+                    snprintf(out,sizeof out,"%s/cell%02d.rgba",outDir,i);
+                    EXPECT(H.renderToFileAt(fbW,fbH,cam,axes,ut,16,out,&ms,nullptr,true));
+                }
+            }
+            return 0;
+        }
         View views[]={{"below",300,12,0,16},{"inside",1800,0,0,16},
             {"above",7400,-25,0,16},{"turn",7400,-25,8,0},{"return",7400,-25,0,0},
             {"held",7400,-25,0,16},{"transition",kerbin?52000.f:181000.f,-35,0,16},
