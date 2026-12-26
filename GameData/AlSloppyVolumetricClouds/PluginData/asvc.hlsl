@@ -2454,9 +2454,21 @@ int2 updateOffset(int stride) {
 
 // Scaled-space glare is already in the camera color. Unlit clouds
 // otherwise stencil their opacity into it over the dark planet.
-// Keep off-disk silhouettes and restore full opacity before twilight.
+// Restore full opacity before twilight away from the solar glare.
 float nightOpacity(float elevation, float surface) {
     return look.w > 0 && surface < 1e9 ? smoothstep(-.22, -.15, elevation) : 1;
+}
+
+// At partial eclipse the near shell reaches twilight just inside the limb.
+// Fade all decks together across the tangent, including rays missing ground.
+// Restrict this to scaled views with the Sun behind or grazing the planet.
+float eclipseVisibility(float3 p, float3 d) {
+    float along = -dot(p, sun.xyz);
+    if (look.w <= 0 || along <= 0) return 1;
+    float impact = length(p + along * sun.xyz) / eye.w;
+    float eclipse = 1 - smoothstep(1.03, 1.10, impact);
+    // Angular distance from the Sun, full protection to 14 degrees, fade to 24.
+    return 1 - eclipse * smoothstep(.913545, .970296, dot(d, sun.xyz));
 }
 
 Result Orbit(Raster r) {
@@ -2478,6 +2490,7 @@ Result Orbit(Raster r) {
     float iceT = upper.x>0 ? upper.x : upper.y;
     if (iceT<=0) return o;
     float surface = surfaceDistance(p,d,z);
+    float visibility = eclipseVisibility(p,d);
     // Base the cheap representation on the display pixel. A change
     // of internal resolution must not switch the underlying weather.
     float pixel = 2*length(dy.xyz)/target.y;
@@ -2530,7 +2543,7 @@ Result Orbit(Raster r) {
                 } else {
                     aS = saturate(rawA * lerp(1.0, .86, grazingS)) * limbFade;
                 }
-                aS *= nightOpacity(eS, surface);
+                aS *= visibility * nightOpacity(eS, surface);
                 if (aS > .003) {
                     float hKmBase = sh == 0 ? 2.8 : (sh == 1 ? 9.5 : 16.0);
                     float hKmSpan = sh == 0 ? 1.0 : 2.5;
@@ -2720,7 +2733,7 @@ Result Orbit(Raster r) {
             float tau = coverage*coverage*layer.w*(layer.y-layer.x)*.34;
             if (decks==2) tau *= .61+.78*bank.y;
             float opacity = (1-exp(-tau*path))*(.60+.32*coverage);
-            opacity *= nightOpacity(e, surface);
+            opacity *= visibility * nightOpacity(e, surface);
             float3 tint = lerp(float3(1,.34,.14),float3(1,.97,.96),smoothstep(-.08,.26,e));
             float3 c = tint*(.25+.73*saturate(1.55*e))*(.60+.42*coverage);
             float daylight = smoothstep(-.065,.085,e);
@@ -2826,7 +2839,7 @@ Result Orbit(Raster r) {
         }
         float e = dot(n,sun.xyz);
         float3 c = lerp(float3(1,.32,.14),float3(.85,.92,1),smoothstep(-.08,.29,e));
-        alpha *= nightOpacity(e, surface);
+        alpha *= visibility * nightOpacity(e, surface);
         float iceLight = smoothstep(-.15,.07,e);
 #ifdef ASVC_EARTH
         if (temporal.w>0) iceLight = smoothstep(-.015,.085,e+sqrt(2*iceHeight()/eye.w));
