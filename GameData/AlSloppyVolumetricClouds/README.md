@@ -34,7 +34,7 @@ The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS 
 
 Stock Kerbin and RSS Earth can share one ASVR v2 stream. Copy it to `GameData/AlSloppyVolumetricClouds/PluginData/earth.bin`, set `earthWeather = 1` in the active profile and restart KSP. The standard ZIP omits the stream. Kerbin automatically uses it when present and falls back to procedural clouds when absent. RSS uses `rss.cfg`, stock uses `home.cfg`.
 
-The replay projects Earth weather onto Kerbin. It does not simulate Kerbin’s coastlines. `weatherLongitude` adds degrees east to the sampled longitude (Kerbin +174, Earth 0). `replaySpeed` sets replay seconds per game second (1 by default, 0 freezes the weather clock). `replayLow`, `replayMid` and `replayHigh` specify increasing orbital deck heights in metres. Flight retains the local profile’s layer settings. These five settings can be edited in the profile and applied with **Reload config**.
+The replay projects Earth weather onto Kerbin. It does not simulate Kerbin’s coastlines. `weatherLongitude` adds degrees east to the sampled longitude (Kerbin +174, Earth 0). `replaySpeed` sets replay seconds per game second (1 by default, 0 freezes the weather clock). `replayLow`, `replayMid` and `replayHigh` specify increasing orbital deck heights in metres. Flight uses the packed low cloud base and top estimates. The procedural base, top, stormTop, wind and coverage controls are hidden during replay. The renderer still uses planet-specific integration bounds and a storm ceiling. Replay settings can be edited in the profile and applied with **Reload config**.
 
 ## Further reading
 
