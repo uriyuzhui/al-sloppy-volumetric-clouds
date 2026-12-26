@@ -162,7 +162,9 @@ def build(args):
                'tools/weather/climate.py','tools/weather/synoptic.py','tools/weather/synoptic.hlsl',
                'tools/weather/calibrate.py','tools/weather/spectrum.py','tests/climate.py',
                'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py','tests/check_sequence.py',
-               'tests/check_sampling.py','docs/development.md',
+               'tests/check_sampling.py','tests/replay_atlas.cpp','tests/check_consistency.py',
+               'tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
+               'tests/check_advection.py','tests/panels.py','tests/compare_cape.py','docs/development.md',
                'notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
                'GameData/AlSloppyVolumetricClouds/PluginData/home.cfg']

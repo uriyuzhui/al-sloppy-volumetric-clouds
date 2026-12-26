@@ -26,6 +26,26 @@ BUILD = ROOT / '.build'
 _PRINT_LOCK = threading.Lock()
 
 
+def replay_budget(log: Path) -> list[str]:
+    """Rank expensive views first. Several saved ticks share one timing window."""
+    timings = {}
+    for line in log.read_text(encoding='utf-8').splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        name, mean, p95, grid = fields[:4]
+        if not (grid.startswith('grid_changes=') or
+                (len(fields) >= 5 and grid.count('/') == 3 and fields[4].startswith('t'))):
+            continue
+        timings[name] = float(mean), float(p95)
+    rows = []
+    for name, (mean, p95) in sorted(timings.items(), key=lambda item: -max(item[1])):
+        worst = max(mean, p95)
+        priority = 'PRIORITY' if worst > 16 else 'TRADE' if worst < 10 else 'WATCH'
+        rows.append(f'{priority:8s} {name:21s} mean {mean:6.2f} ms   p95 {p95:6.2f} ms')
+    return rows
+
+
 def run_step(name: str, cmd: list[str], log_path: Path | None = None) -> tuple[str, int, float]:
     t0 = time.perf_counter()
     with _PRINT_LOCK:
@@ -89,7 +109,9 @@ def main() -> int:
     ap.add_argument('--tag', default='latest', help='Output tag under .build/runs/<tag>/ (default: latest).')
     ap.add_argument('--keep-captures', action='store_true',
                     help='Keep disposable raw .rgba/.png captures after checks finish (default: auto-prune).')
-    ap.add_argument('--snapshot', default='.build/replay/earth.bin', help='ASVR replay snapshot path.')
+    annual = BUILD / 'replay' / 'earth_1962_1963.asvr'
+    ap.add_argument('--snapshot', default=annual if annual.is_file() else BUILD / 'replay' / 'earth.bin',
+                    help='Replay path (prefers the local 1962-63 annual stream, then earth.bin).')
     ap.add_argument('--baseline-bench', type=Path, default=None,
                     help='Optional baseline bench.log for delta comparison summary.')
     ap.add_argument('--qa', action='store_true',
@@ -283,7 +305,13 @@ def main() -> int:
                 ]
                 if not args.with_ref160:
                     cmd.append('--no-ref')
-                run_gpu('replay', cmd, 'replay.log')
+                if run_gpu('replay', cmd, 'replay.log') == 0:
+                    rows = replay_budget(out_dir / 'replay.log')
+                    print('Replay GPU time by scene (60 FPS gives the whole frame 16.67 ms)')
+                    print(*rows, sep='\n')
+                    (out_dir / 'budget.txt').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+                    if not any('cape_turn ' in row for row in rows):
+                        print('WARNING: missing fast pan. Rebuild tests/replay_atlas.cpp.')
 
     if args.qa:
         panel_dir = out_dir / 'panel'

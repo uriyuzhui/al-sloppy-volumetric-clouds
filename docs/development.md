@@ -61,11 +61,77 @@ python tools/run_tests.py
 ```
 
 Common flags:
-- `--divisor 2 --steps 32` (defaults) — override resolution divisor or step budget (comma-separated lists supported).
-- `--skip-replay` — skip replay checks when `.build/replay/earth.bin` is not present.
-- `--snapshot <path>` — specify an alternate replay snapshot path.
-- `--keep-captures` — retain raw `.rgba`/`.png` captures under `.build/` after checks finish.
-- `--workers <N>` — control Phase 1 CPU worker count (`1` for sequential). Phase 2 timing benchmarks always run sequentially on an idle GPU.
+- `--divisor 2 --steps 32` (defaults) â€” override resolution divisor or step budget (comma-separated lists supported).
+- `--skip-replay` â€” skip replay checks when no replay stream or snapshot is available.
+- `--snapshot <path>` â€” specify an alternate replay snapshot path.
+- `--keep-captures` â€” retain raw `.rgba`/`.png` captures under `.build/` after checks finish.
+- `--workers <N>` â€” control Phase 1 CPU worker count (`1` for sequential). Phase 2 timing benchmarks always run sequentially on an idle GPU.
+
+The runner prefers the local 1962-63 annual ASVR stream and falls back to
+.build/replay/earth.bin. An explicit --snapshot takes precedence. The replay
+--all pass uses the warm atlas at UT 0 for four short motion checks. A 1.5 degree
+per frame pan guards against both full refresh stalls and excessive history
+reuse. One speed sweep crosses 59/61 and 99/101 m per frame and checks both
+directions of the 3x3 to 2x2 switch. Two additional tracks orbit a ground
+target with a 110 km arm at 2 and 6 degrees of azimuth per frame. The eye
+travels 3.26 and 9.76 km per frame respectively. Both must stay at stride 2,
+including the faster track where history resets. These checks reuse the tracks
+below without capturing a second set of reference frames.
+
+Read budget.txt beside the replay log. Each timed window appears once even if
+multiple poses were saved. Prioritize scenes above 16 ms in mean or p95. A
+scene below 10 ms in both can trade some performance for a larger improvement
+in a slow view. Timing is advisory. A 60 FPS game has 16.67 ms for all work.
+
+## High-altitude replay motion
+
+Run the offscreen flight harness with an annual ASVR v2 stream and a warm shader cache.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr cape --cape-motion --res 2560x1440 --steps 32 --divisor 2 --shader-cache .build/shader_cache
+```
+
+The Cape proxy advances by 25 ms of simulated time per frame, independent of
+GPU speed. This January 7 afternoon scene has heavier cloud than the short
+UT 0 checks. Use it for performance decisions. The first track includes 56
+negative warmup ticks to cover atlas work and convergence. The first 32 extra frames
+hold the initial time fixed to preserve the integrated wind path.
+For steady timing use ticks 4 through 19. Columns show the refresh
+stride and GPU milliseconds for the full frame, setup including live weather,
+atlas work, light preparation, march, history and resolve. Initial setup may
+include device idle time. These timings exclude KSP and frame readback.
+
+Each track saves the moving endpoint and a 32-frame settled view at the same
+pose and weather time under `.build/runs/cape/replay/`. Compare 2560 by 1440
+RGBA8 images at full scale and check the mean and p99 RGB errors on the
+`lag` lines. The default configuration checks the old 60 and 100 m/frame
+boundaries, a speed sweep across the 3x3 and 2x2 grids in both directions,
+and the close-range full refresh. The pan and turn tracks isolate rotation.
+The arc and spin tracks combine rotation with translation, then check the
+first stopped frame and a skipped frame ID. Compare down_set.rgba with
+down_map.rgba for the same 149.81 km view, UT and wind in both modes.
+A change in coverage can alter workload. Compare each moving image to its own
+settled reference. Keep a separate same-weather run for performance attribution.
+The final rollover line measures only the atlas stage during a 900 second
+epoch change at normal speed. It checks that the incomplete map stays hidden.
+
+Above the ice veil the renderer estimates the physical width of a trace pixel
+at a conservative cloud range. It uses the narrower lens and shorter range
+of the two frames and different limits for entering and leaving a grid.
+The original translation limits remain the minimum. Cuts, fast turns, wind,
+zoom and the transition to orbital shells retain their separate safeguards.
+This changes refresh frequency only. The same volume and lighting functions
+evaluate every fresh sample.
+
+To label matched 1440p comparisons, retain two full --cape-motion runs and
+pass the directories containing the raw frames to the comparison script.
+
+    python tests/compare_cape.py .build/runs/before/replay .build/runs/after/replay .build/runs/comparison
+
+The grids show 1:1 crops of the 320 x 180 block with the largest remaining
+mean RGB error relative to the candidate's settled frame. Each row uses
+identical coordinates across all three columns. Include titles, row and
+column labels and explain units and amplification on all new comparisons.
 
 ## Sampling diagnostics
 
@@ -78,7 +144,7 @@ python tests/check_sampling.py
 
 The three procedural scenes cover an oblique deck, a high-altitude zoom and a pitch
 sweep across the horizon. The two fixed-pitch cameras hold the same lens through
-frames 6–10. Frame 8 skips a submission ID to reset history. Each mode writes 17
+frames 6â€“10. Frame 8 skips a submission ID to reset history. Each mode writes 17
 central 1280×720 RGBA crops from a 2560×1440 target into `.build/sample_*.rgba`.
 The log records GPU stage times, refresh stride and history age capped at 9.
 

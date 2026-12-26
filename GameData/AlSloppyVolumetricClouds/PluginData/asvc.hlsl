@@ -1367,6 +1367,14 @@ float4 earthWeather(float3 n) {
     float sWall = hasStorm*exp(-pow((rho0-1.65)/.62,2))*smoothstep(18.0,30.0,stormCore[0].w);
     float lowR = saturate((layers.r+(1-layers.r)*sWall)*(1-sEye*.96));
     float midR = saturate((layers.g+(1-layers.g)*sWall)*(1-sEye*.96));
+    // Filter regional optical support in the same moving layer frames as
+    // orbit. Retain live local humidity, stability and convective detail.
+    [branch] if (orbit.w>0) {
+        float lowMask = replayAtlasRaw(gn, 12000, 0).r;
+        float midMask = replayAtlasRaw(gn, 12000, 1).g;
+        lowR = sqrt(lowMask)*(.65+.35*lowR);
+        midR = sqrt(midMask)*(.65+.35*midR);
+    }
     float supplyR = lowR + lowR*(1-lowR)*1.65*mod;
     // Gate deep cumulonimbus (convection()) by real ERA5 convective connectivity, conv_mid,
     // CAPE and storm eyewalls so fair-weather trade cumulus never spawns stray anvils.
@@ -3290,7 +3298,9 @@ Result Accumulate(Raster r) {
     Result o;
     o.light = current;
     o.guide = guide;
-    if (temporal.x==0) return o;
+    // A sparse spin can cross the camera cut. Fill missing pixels from
+    // this frame alone before returning, without reading invalid history.
+    if (temporal.x==0 && fresh) return o;
     float4 estimate=0;
     float2 guides=0;
     float spreadSum=0;
@@ -3358,11 +3368,12 @@ Result Accumulate(Raster r) {
             guide.z = rangeWeight>.0001 ? guides.y/rangeWeight : 0;
             spread = rangeWeight>.0001 ? spreadSum/rangeWeight : 0;
         }
-        if (sun.w>0)
+        if (sun.w>0 && temporal.x>0)
             guide.y = previousShadow(r.uv,size,guide.x,guide.y);
         o.guide = guide;
     }
     o.light = current;
+    if (temporal.x==0) return o;
     // Above the shell and in the flight/orbit blend, the ice veil and distant
     // deck can be visible even where the volume has no density hit.
     // Reproject them at the near shell, including clear observations

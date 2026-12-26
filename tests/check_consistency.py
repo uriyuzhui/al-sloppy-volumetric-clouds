@@ -393,7 +393,7 @@ def metrics(live, truth):
 def inspect_dir(capture, sheet_dir=None):
     capture = Path(capture)
     if sheet_dir:
-        from PIL import Image
+        from panels import panel
         sheet_dir = Path(sheet_dir)
         sheet_dir.mkdir(parents=True, exist_ok=True)
     print(f'{"case":13s} | {"vs_ref_mae":>10s} {"p99":>6s} {"blotch":>7s} {"ecorr":>6s} | {"step_warp":>9s} {"warp_p99":>8s} | {"extra":s}')
@@ -496,8 +496,10 @@ def inspect_dir(capture, sheet_dir=None):
                 a = live[REFS[ri]][::2, ::2].astype(np.uint8)
                 b = ref[ri][::2, ::2].astype(np.uint8)
                 d = np.clip(np.abs(live[REFS[ri]] - ref[ri]) * 6, 0, 255).astype(np.uint8)[::2, ::2]
-                rows.append(np.concatenate([a, b, d], axis=1))
-            Image.fromarray(np.concatenate(rows, axis=0)).save(sheet_dir / f'{name}.png')
+                rows.append((f"Frame {REFS[ri]}", [a, b, d]))
+            panel(sheet_dir / f'{name}.png', "Consistency   /   " + name.replace("_", " ").title(),
+                  "Half-size crops at matching camera poses   |   Brighter difference pixels indicate larger errors",
+                  ["Live", "160-step reference", "Absolute difference x6"], rows)
     return gate('consistency', found, GATES)
 
 

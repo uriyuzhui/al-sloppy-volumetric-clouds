@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from panels import panel
 
 
 def load_rgba(path: Path, w: int, h: int) -> np.ndarray:
@@ -68,22 +68,10 @@ def ncc_shift(a: np.ndarray, b: np.ndarray, max_dx: int = 64, max_dy: int = 64,
     return dx_sub, dy_sub, c0, float(cc[0, 0])
 
 
-def save_strip(imgs: list[tuple[str, np.ndarray]], out_path: Path, cols: int | None = None) -> None:
-    if not imgs:
-        return
-    h, w = imgs[0][1].shape[:2]
-    n = len(imgs)
-    cols = cols or n
-    rows = (n + cols - 1) // cols
-    sheet = Image.new("RGB", (w * cols, h * rows), (0, 0, 0))
-    draw = ImageDraw.Draw(sheet)
-    for k, (lbl, im) in enumerate(imgs):
-        r, c = divmod(k, cols)
-        sheet.paste(Image.fromarray(im), (c * w, r * h))
-        draw.rectangle([c * w, r * h, c * w + 150, r * h + 22], fill=(0, 0, 0))
-        draw.text((c * w + 6, r * h + 4), lbl, fill=(255, 255, 0))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out_path, quality=92)
+def save_strip(imgs, out_path, view, region):
+    panel(out_path, f"Cloud motion   /   {view}",
+          "1:1 frames in chronological order   |   Elapsed simulation time in seconds",
+          [t for t, _ in imgs], [(region, [im for _, im in imgs])])
 
 
 def main() -> int:
@@ -117,14 +105,23 @@ def main() -> int:
             maes.append(float(d.mean()))
             p99s.append(float(np.percentile(d, 99)))
             vis = np.clip(d[..., None] * 12.0, 0, 255).astype(np.uint8).repeat(3, axis=2)
-            diff_vis.append((f"{bnd_imgs[i-1][0]}->{bnd_imgs[i][0]}", vis))
+            diff_vis.append(vis)
         med_p99 = float(np.median(p99s))
         max_p99 = float(np.max(p99s))
         ratio = max_p99 / max(med_p99, 1e-3)
         print(f"ORBIT 900s BOUNDARY ({len(bnd_files)} frames): med_p99={med_p99:.2f} max_p99={max_p99:.2f} ratio={ratio:.2f}x")
         for i in range(len(maes)):
             print(f"  {bnd_imgs[i][0]} -> {bnd_imgs[i+1][0]}: MAE={maes[i]:.3f} p99={p99s[i]:.2f}")
-        save_strip(diff_vis, panels / "orbit_epoch_boundary_diffs.jpg", cols=5)
+        rows = []
+        for i in range(0, len(diff_vis), 2):
+            # Each row starts where the previous pair ended.
+            cells = diff_vis[i:i+2]
+            if len(cells) == 1:
+                cells.append(np.full_like(cells[0], (16, 27, 44)))
+            rows.append(("\n".join(t for t, _ in bnd_imgs[i:i+3]), cells))
+        panel(panels / "orbit_epoch_boundary_diffs.jpg", "Orbit   /   900 s atlas change",
+              "Row times in seconds   |   Mean absolute RGB difference x12   |   Brighter pixels changed more",
+              ["First to second time", "Second to third time"], rows)
         if ratio > 2.5 and max_p99 > 2.5:
             print("FAIL: Orbit epoch boundary snap/wipe detected!")
             failed = True
@@ -136,7 +133,8 @@ def main() -> int:
         files = sorted(out_dir.glob(f"adv_orb_{vname}_*.rgba"))
         if len(files) >= 3:
             imgs = [(p.stem.split("_")[-1] + "s", load_rgba(p, 512, 512)) for p in files]
-            save_strip(imgs, panels / f"orbit_advect_{vname}.jpg", cols=len(imgs))
+            save_strip(imgs, panels / f"orbit_advect_{vname}.jpg", "Orbit",
+                       "North Atlantic" if vname == "natl" else "Levant")
             a = gray(imgs[0][1])[80:432, 80:432]
             b = gray(imgs[1][1])[80:432, 80:432]  # 0 -> 1800s (30 min)
             c = gray(imgs[2][1])[80:432, 80:432]  # 0 -> 3600s (1 hr)
@@ -177,7 +175,8 @@ def main() -> int:
         files = sorted(out_dir.glob(f"adv_fl_{vname}_*.rgba"))
         if len(files) >= 3:
             imgs = [(p.stem.split("_")[-1] + "s", load_rgba(p, 640, 360)) for p in files]
-            save_strip(imgs, panels / f"flight_advect_{vname}.jpg", cols=len(imgs))
+            save_strip(imgs, panels / f"flight_advect_{vname}.jpg", "Flight",
+                       "North Atlantic" if vname == "natl" else "Cape Canaveral")
             # Row-demeaned NCC strips the static vertical sky-to-horizon gradient.
             a = gray(imgs[0][1])[16:190, 24:616]
             b = gray(imgs[1][1])[16:190, 24:616]  # 0 -> 75s

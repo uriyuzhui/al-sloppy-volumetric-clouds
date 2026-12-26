@@ -1,5 +1,6 @@
 // Offscreen D3D11 verification harness for the static ERA5 replay global cloud atlas.
 // Exercises the production native/renderer.cpp + native/earth.h + asvc.hlsl pipeline.
+#define ASVC_PROFILE
 #include "../native/renderer.cpp"
 
 #define EXPECT(test) do { if (!(test)) { fprintf(stderr,"Replay atlas check failed at %d: %s\n",__LINE__,#test); return 1; } } while(0)
@@ -221,7 +222,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false;
-    bool runBench = false;
+    bool runBench = false, capeMotion = false;
     bool runAtlas = true;
     bool runTemporal = false;
     bool skipRef = false;
@@ -236,6 +237,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
@@ -432,13 +434,14 @@ int main(int argc, char** argv) {
             printf("Steady 1x flight stride = %.0f (active_ms = %.2f ms)\n", steadyStride, activeMs);
             EXPECT(steadyStride >= 2.f);
 
-            // Pause at constant UT with negative divisor (-2) for 16 frames -> must converge stillFrames==12 & reuse!
+            // Pause during a partial bake. Finish the pair before reusing the image.
             Params pPause = pSteady;
             pPause.options[0] = -2.f;
             double pauseUT = 3600.6;
             pPause.style[2] = (float)(fmod(pauseUT, 21600.0) * (2.0*3.141592653589793/21600.0));
             double pausedMs = 0.0;
-            for (int k=0; k<16; k++) stepFrame(pPause, pauseUT, k==15 ? &pausedMs : nullptr);
+            for (int k=0; k<32; k++) stepFrame(pPause, pauseUT, k==31 ? &pausedMs : nullptr);
+            EXPECT(renderer.nxtMix==1.f);
             printf("Paused flight stillFrames = %u (paused_ms = %.3f ms vs active %.2f ms)\n",
                    renderer.stillFrames, pausedMs, activeMs);
             EXPECT(renderer.stillFrames == 12);
@@ -456,7 +459,7 @@ int main(int argc, char** argv) {
                          {1.65f,48,0,0},{1.f,0,0,12500},{.45f,.65f}};
             // Prime double-buffered 8192x4096 atlases starting at t=800s, then step continuously by 15s (zero reset!)
             H.frameId += 10;
-            for (int k=0; k<20; k++) {
+            for (int k=0; k<40; k++) {
                 double t = 800.0;
                 snprintf(out, sizeof out, "%s/_orb_prime.rgba", outDir);
                 H.renderToFileAt(64, 64, pOrb, axesAtl, t, 0, out, nullptr, nullptr, true);
@@ -475,7 +478,7 @@ int main(int argc, char** argv) {
                 const char* vname = view == 0 ? "natl" : "levant";
                 const float* vax = view == 0 ? axesAtl : axesLev;
                 double t0 = 0.0;
-                for (int k = 0; k < 24; k++) {
+                for (int k = 0; k < 32; k++) {
                     snprintf(out, sizeof out, "%s/_orb_prime.rgba", outDir);
                     H.renderToFileAt(64, 64, pOrbAdv, vax, t0, 0, out, nullptr, nullptr, true);
                 }
@@ -563,8 +566,13 @@ int main(int argc, char** argv) {
         const int RW = fbW, RH = fbH;
         const char* dir = outDir;
 
+        double benchUT = capeMotion ? 6*86400 + 14*3600 + 37*60 + 10 : 0;
+        if (capeMotion) {
+            D3D11_QUERY_DESC q={D3D11_QUERY_TIMESTAMP,0};
+            for (auto& t:stamps) EXPECT(SUCCEEDED(H.device->CreateQuery(&q,&t.p)));
+        }
         // Pre-bake the global replay atlas so bakeStrip never contaminates flight timings.
-        {
+        if (!capeMotion) {
             Params wp={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                        {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                        {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
@@ -610,13 +618,14 @@ int main(int argc, char** argv) {
         EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(depth.p,nullptr,&dsv.p)));
         const float bg[]={.06f,.16f,.30f,1.f};
 
+        double parts[6]={};
         auto renderFrame = [&](const Params& p, const float axes[12], double* outMs) {
             H.ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
             if (outMs) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
             H.ctx->ClearRenderTargetView(rtv.p,bg);
             H.ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++H.frameId;
-            SubmitEarth(H.frameId,(float*)&p,0.0,73129,17,axes);
+            SubmitEarth(H.frameId,(float*)&p,benchUT,73129,17,axes);
             drawEvent(H.frameId);
             if (outMs) {
                 H.ctx->End(H.tEnd.p); H.ctx->End(H.disjoint.p);
@@ -626,6 +635,18 @@ int main(int argc, char** argv) {
                 while (H.ctx->GetData(H.tBegin.p,&a,sizeof a,0)==S_FALSE) Sleep(1);
                 while (H.ctx->GetData(H.tEnd.p,&b,sizeof b,0)==S_FALSE) Sleep(1);
                 *outMs = (!freq.Disjoint && freq.Frequency) ? 1000.0*double(b-a)/double(freq.Frequency) : -1.0;
+                if (capeMotion && *outMs>=0) {
+                    const int order[]={7,0,1,2,3,4};
+                    for (int i=0;i<6;i++) {
+                        UINT64 t=0;
+                        if (H.ctx->GetData(stamps[order[i]].p,&t,sizeof t,0)!=S_OK || t<a || t>b) {
+                            *outMs=-1;
+                            break;
+                        }
+                        parts[i]=1000.0*double(t-a)/double(freq.Frequency);
+                        a=t;
+                    }
+                }
             }
         };
         auto readFrame = [&](uint8_t** outBuf) -> bool {
@@ -664,6 +685,154 @@ int main(int argc, char** argv) {
             p99=0;
             for (int i=0;i<256;i++) { acc+=hist[i]; if (acc>=thresh) { p99=(double)i; break; } }
         };
+
+        // --all reuses the warm atlas at UT 0. Only --cape-motion runs the
+        // full advancing-clock profile, including cold atlas frames.
+        if (capeMotion || runAtlas) {
+            const bool official=RW==2560 && RH==1440 && fbDiv==2 && fbSteps==32;
+            float axes[12], eyeDir[3];
+            geoBasis(-80.657f,28.549f,axes,eyeDir);
+            struct Track { const char* name; float metres, yaw, pitch, height; };
+            const Track tracks[]={
+                {"still",0,0,-34,82710}, {"move59",59,0,-34,82710}, {"move61",61,0,-34,82710},
+                {"move99",99,0,-34,82710}, {"move101",101,0,-34,82710}, {"move150",150,0,-34,82710},
+                {"move300",300,0,-34,82710}, {"move450",450,0,-34,82710}, {"move600",600,0,-34,82710},
+                {"pan",0,.25f,-34,82710}, {"turn",0,1.5f,-34,82710},
+                // KSP swings the eye around a distant vessel. Exercise both
+                // sides of the history cut with the same 110 km camera arm.
+                {"arc",0,2,-32,0}, {"spin",0,6,-32,0},
+                {"sweep",0,0,-34,82710}, {"grazing",150,0,-12,82710}, {"down",150,0,-89,149810}, {"low",101,0,-8,5600},
+                {"grazing450",450,0,-12,82710}, {"grazing800",800,0,-12,82710}
+            };
+            const float halfY=.57735027f, halfX=halfY*RW/RH;
+            if (capeMotion) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
+            for (const auto& sc:tracks) {
+                const bool sweep=!strcmp(sc.name,"sweep"), turn=!strcmp(sc.name,"turn");
+                const bool pivot=!strcmp(sc.name,"arc") || !strcmp(sc.name,"spin");
+                if (!capeMotion && !sweep && !turn && !pivot) continue;
+                auto pose=[&](int tick) {
+                    float yaw=sc.yaw*(tick-19)*.017453293f, pitch=sc.pitch*.017453293f;
+                    float sy=sinf(yaw),cy=cosf(yaw),sp=sinf(pitch),cp=cosf(pitch);
+                    // Cross the 3x3/2x2 boundary in both directions, with a
+                    // small oscillation inside the hysteresis band each way.
+                    float z=(tick-19)*sc.metres;
+                    if (sweep) {
+                        const int delta[]={0,59,61,99,101,350,340,360,390,410,
+                                           360,340,330,350,300,310,330,260,150,0};
+                        for (int j=tick+1;j<20;j++) z-=delta[j];
+                    }
+                    float arm=pivot ? 110000.f : 0.f;
+                    return Params{{6371000+sc.height-arm*sp,-arm*cp*cy,z-arm*cp*sy,6371000},
+                        {0,-sy*halfX,cy*halfX,.1f},{cp*halfY,-sp*cy*halfY,-sp*sy*halfY,3000000},
+                        {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
+                        {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),0},
+                        {fbDiv,0,0,12500},{.45f,.5f}};
+                };
+                H.frameId+=10;
+                int changes=0, lastStride=0;
+                double times[16]={};
+                // Keep the trajectory clock identical across cold bake budgets.
+                const int warmup=!capeMotion ? 12 : &sc==tracks ? 56 : 24;
+                for (int i=-warmup;i<20;i++) {
+                    // Hold the first instant while priming the longer bake.
+                    // Starting earlier would alter integrated wind.
+                    if (capeMotion && (i==-warmup || i>-24)) benchUT+=.025;
+                    double ms=0;
+                    renderFrame(pose(i<0 ? 0 : i),axes,&ms);
+                    EXPECT(ms>=0 && renderer.lastId==H.frameId);
+                    if (i>=4) times[i-4]=ms;
+                    if (i>=0 || &sc==tracks) {
+                        int stride=(int)fmax(1,renderer.previous.orbit[2]);
+                        if (i>1 && i<19 && lastStride!=stride) ++changes;
+                        lastStride=stride;
+                        if (i>0 && i<19 && official) {
+                            if (sc.metres>=59 && sc.metres<=300 && sc.height>80000) EXPECT(stride>=3);
+                            if (!strcmp(sc.name,"low")) EXPECT(stride==1);
+                            // Full refresh stalls and 3x3 raises fast-pan lag.
+                            if (turn || pivot) EXPECT(stride==2);
+                            if (pivot) EXPECT((renderer.age==1)==(sc.yaw==6));
+                            if (sweep) {
+                                EXPECT(stride==2 || stride==3);
+                                if (i<=4) EXPECT(stride==3);
+                            }
+                        }
+                        if (!capeMotion) continue;
+                        printf("%s %d %d %.4f",sc.name,i,stride,ms);
+                        for (double t:parts) printf(" %.4f",t);
+                        puts("");
+                    }
+                }
+                if (sweep && official) EXPECT(changes==2);
+                if (pivot && official) EXPECT(changes==0 && lastStride==2);
+                if (!capeMotion) {
+                    // Nearest-rank p95 is the maximum of 16 timed frames.
+                    double sum=0, peak=0;
+                    for (double t:times) { sum+=t; peak=fmax(peak,t); }
+                    printf("cape_%s %.2f %.2f grid_changes=%d\n",sc.name,sum/16,peak,changes);
+                    continue;
+                }
+                uint8_t *live=nullptr,*settled=nullptr;
+                EXPECT(readFrame(&live));
+                if (pivot && official) {
+                    // Stopping after a reset must not trigger a full-cost frame.
+                    renderFrame(pose(19),axes,nullptr);
+                    EXPECT(renderer.previous.orbit[2]>=2);
+                    // A skipped frame ID must still invalidate the whole grid.
+                    H.frameId+=10;
+                    renderFrame(pose(18),axes,nullptr);
+                    EXPECT(renderer.age==1 && renderer.previous.orbit[2]==0);
+                }
+                H.frameId+=10;
+                for (int i=0;i<32;i++) renderFrame(pose(19),axes,nullptr);
+                EXPECT(renderer.lastId==H.frameId);
+                EXPECT(readFrame(&settled));
+                double mae,p99;
+                compareBuf(live,settled,mae,p99);
+                printf("lag %s %.4f %.0f\n",sc.name,mae,p99);
+                // Catch lingering preview clouds after full maps take over.
+                if (official && isV2 && &sc==tracks) EXPECT(p99<30);
+                fflush(stdout);
+                char file[96];
+                snprintf(file,sizeof file,"%s_live.rgba",sc.name); saveBuf(file,live);
+                snprintf(file,sizeof file,"%s_set.rgba",sc.name); saveBuf(file,settled);
+                free(live); free(settled);
+                if (!strcmp(sc.name,"down")) {
+                    // Reuse the settled pose, UT, wind and atlas. Change only
+                    // the camera mode and the configured map divisor.
+                    Params map=pose(19);
+                    map.forward[3]=1;
+                    map.options[0]=1;
+                    renderFrame(map,axes,nullptr);
+                    EXPECT(strstr(message,"mode orbit")!=nullptr);
+                    uint8_t* orbital=nullptr;
+                    EXPECT(readFrame(&orbital));
+                    saveBuf("down_map.rgba",orbital);
+                    free(orbital);
+                }
+            }
+            if (capeMotion && isV2) {
+                // Start just before rollover with a finished pair. Check the
+                // next map stays hidden through the last partial viewport.
+                Params view=renderer.previous;
+                benchUT=(floor(benchUT/900.)+1.)*900.-.0125;
+                renderFrame(view,axes,nullptr);
+                double total=0,peak=0;
+                for (int i=0;i<256;++i) {
+                    benchUT+=.025;
+                    double ms=0;
+                    renderFrame(view,axes,&ms);
+                    EXPECT(ms>=0 && renderer.lastId==H.frameId);
+                    EXPECT((renderer.previous.orbit[1]>0)==(i==255));
+                    total+=parts[1];
+                    peak=fmax(peak,parts[1]);
+                }
+                printf("rollover atlas_mean_ms=%.4f atlas_peak_ms=%.4f\n",total/256,peak);
+            }
+            if (capeMotion) {
+                free(src); free(snap); free(shader); free(noise);
+                return 0;
+            }
+        }
 
         struct BenchSc {
             const char* name;

@@ -28,7 +28,7 @@ template<class T> struct Ref {
 
 // Only the offscreen harness records pass boundaries. No runtime queries.
 #ifdef ASVC_PROFILE
-static Ref<ID3D11Query> stamps[7];
+static Ref<ID3D11Query> stamps[8];
 #define ASVC_STAMP(i) do { if (stamps[i].p) ctx->End(stamps[i].p); } while(0)
 #else
 #define ASVC_STAMP(i) ((void)0)
@@ -64,6 +64,21 @@ static float directionDot(const float* a,const float* b) {
     float aa=a[0]*a[0]+a[1]*a[1]+a[2]*a[2], bb=b[0]*b[0]+b[1]*b[1]+b[2]*b[2];
     if (aa<1e-12f || bb<1e-12f) return -1.f;
     return (a[0]*b[0]+a[1]*b[1]+a[2]*b[2])/sqrtf(aa*bb);
+}
+// Bound the distance to the closest possible cloud across the viewport.
+// A ray is normalize(forward + u*right + v*up), where |u|,|v| <= 1.
+// Its inward radial component cannot exceed the sum below. Curvature
+// only moves the shell farther away than its tangent plane. Cap the
+// increase at 2x near the limb, even if the whole view misses the shell.
+static float cloudRangeBound(const Params& p,float ice) {
+    float r=sqrtf(p.camera[0]*p.camera[0]+p.camera[1]*p.camera[1]+p.camera[2]*p.camera[2]);
+    float gap=r-p.camera[3]-ice;
+    if (gap<=0) return 0;
+    auto radial=[&](const float* v) {
+        return (p.camera[0]*v[0]+p.camera[1]*v[1]+p.camera[2]*v[2])/r;
+    };
+    float inward=-radial(p.forward)+fabsf(radial(p.right))+fabsf(radial(p.up));
+    return gap/fminf(1.f,fmaxf(.5f,inward));
 }
 struct Target {
     Ref<ID3D11RenderTargetView> write;
@@ -359,6 +374,7 @@ struct Renderer {
     int64_t previewEpoch=INT64_MIN;
     int64_t nxtMixTick=INT64_MIN;
     float nxtMix=0.f;
+    UINT mapRefresh=0;
     int dynAtlasSize=4096;
     float atlasKey[3]={};
     double windQuatLow[4]={0,0,0,1}, windQuatMid[4]={0,0,0,1};
@@ -379,6 +395,7 @@ struct Renderer {
         previewEpoch=INT64_MIN;
         nxtMixTick=INT64_MIN;
         nxtMix=0.f;
+        mapRefresh=0;
         stillFrames=0;
         lights=LightState{};
         windQuatLow[0]=windQuatLow[1]=windQuatLow[2]=0.0; windQuatLow[3]=1.0;
@@ -451,6 +468,7 @@ struct Renderer {
         previewEpoch=INT64_MIN;
         nxtMixTick=INT64_MIN;
         nxtMix=0.f;
+        mapRefresh=0;
         age=0;
         lights=LightState{};
         return true;
@@ -532,25 +550,39 @@ struct Renderer {
         return true;
     }
 
-    bool continues(const Params& p) const {
-        // Reject cuts, time warp, relighting and changes to cloud geometry.
-        // Scale the translation cutoff above the cloud deck so high-altitude
-        // zoom steps (small screen shift) retain 2-frame temporal anti-aliasing.
+    bool sameScene(const Params& p) const {
+        // Camera motion is tested separately from lighting, time and geometry.
         const Params& q=previous;
         float dt=p.style[2]-q.style[2];
-        float alt=sqrtf(p.camera[0]*p.camera[0]+p.camera[1]*p.camera[1]+p.camera[2]*p.camera[2])-p.camera[3];
-        float cut=1000.f + .10f*fmaxf(0.f, alt - p.layer[1]);
-        return p.camera[3]==q.camera[3] && distanceSquared(p.camera,q.camera)<cut*cut
-            && distanceSquared(p.forward,q.forward)<.05f && distanceSquared(p.sun,q.sun)<.0001f
+        return p.camera[3]==q.camera[3] && distanceSquared(p.sun,q.sun)<.0001f
             && dt>-.002f && dt<.002f && p.style[0]==q.style[0] && p.style[1]==q.style[1]
             && !memcmp(p.effects,q.effects,sizeof p.effects)
             && !memcmp(p.options,q.options,sizeof p.options) && !memcmp(p.layer,q.layer,sizeof p.layer)
             && !memcmp(p.target,q.target,sizeof p.target);
     }
 
+    // During a KSP camera orbit the eye moves opposite to the change
+    // in view direction. A long camera arm can cross the history cut
+    // every frame. Recognize the motion without relaxing that cut.
+    bool distantSpin(const Params& p,float ice) const {
+        const Params& q=previous;
+        if (p.orbit[0]!=0 || q.orbit[0]!=0 ||
+            cloudRangeBound(p,ice)<10000 || cloudRangeBound(q,ice)<10000) return false;
+        float travel[3], turn[3];
+        for (int i=0;i<3;++i) {
+            travel[i]=q.camera[i]-p.camera[i];
+            turn[i]=p.forward[i]-q.forward[i];
+        }
+        float angle2=distanceSquared(p.forward,q.forward);
+        if (angle2<1e-8f || angle2>.12f) return false;
+        float travel2=distanceSquared(p.camera,q.camera);
+        return travel2<100.f*100.f || (travel2<angle2*300000.f*300000.f &&
+            directionDot(travel,turn)>.95f);
+    }
+
     // Render one horizontal strip into the final texture. Only expose
     // completed maps to the camera, including after a shader reload.
-    bool bakeStrip(Params& p, Target& map, int size, int strip, int count, float phase) {
+    bool bakeStrip(Params& p, Target& map, int size, int strip, int count, float phase, int span=1) {
         if (!map.write.p || map.width!=UINT(2*size) || map.height!=UINT(size)) {
             map.clear();
             if (!map.create(device.p,2*size,size,DXGI_FORMAT_R8G8B8A8_UNORM,true)) return false;
@@ -559,13 +591,13 @@ struct Renderer {
         p.orbit[3]=(float)size;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
         float rows=(float)size/count;
-        D3D11_VIEWPORT tile={0,strip*rows,2.f*size,rows,0,1};
+        D3D11_VIEWPORT tile={0,strip*rows,2.f*size,span*rows,0,1};
         ctx->RSSetViewports(1,&tile);
         ctx->OMSetRenderTargets(1,&map.write.p,nullptr);
         ctx->PSSetShader(bake.p,nullptr,0);
         ctx->Draw(3,0);
         ctx->OMSetRenderTargets(0,nullptr,nullptr);
-        if (strip+1==count) ctx->GenerateMips(map.read.p);
+        if (strip+span==count) ctx->GenerateMips(map.read.p);
         return true;
     }
 
@@ -578,7 +610,9 @@ struct Renderer {
         if (earth->replayV2) {
             const double epochSec = 900.0;
             int dynSize = dynAtlasSize;
-            int strips = dynSize >= 4096 ? 16 : 8;
+            // Count fixed fractions of an epoch so the budget can change
+            // mid-bake. Each batch is one viewport with integer row bounds.
+            constexpr int strips=256;
             int64_t tick0 = (int64_t)floor(time / epochSec);
             int64_t tick1 = tick0 + 1;
             float alpha = (float)((time - (double)tick0 * epochSec) / epochSec);
@@ -599,25 +633,28 @@ struct Renderer {
                 float adv[4] = { (float)tMod, (float)tMod, (float)epochSec, 0.f };
                 if (!earth->bindReplayEpoch(ctx.p, bakeUT, axes, adv)) return false;
                 Params bp = p;
-                for (int k = 0; k < maxStrips && readyStrips[slot] < strips; k++) {
-                    if (!bakeStrip(bp, atlas[slot], dynSize, readyStrips[slot], strips, 0.f)) {
-                        if (dynSize > 2048 && readyStrips[slot] == 0) {
-                            atlas[slot].clear();
-                            dynAtlasSize = dynSize = 2048;
-                            strips = 8;
-                            if (!bakeStrip(bp, atlas[slot], dynSize, 0, strips, 0.f)) return false;
-                        } else return false;
-                    }
-                    ++readyStrips[slot];
+                int span=strips-readyStrips[slot];
+                if (span>maxStrips) span=maxStrips;
+                if (!bakeStrip(bp, atlas[slot], dynSize, readyStrips[slot], strips, 0.f, span)) {
+                    if (dynSize<=2048 || readyStrips[slot]!=0) return false;
+                    atlas[slot].clear();
+                    dynAtlasSize = dynSize = 2048;
+                    if (!bakeStrip(bp, atlas[slot], dynSize, 0, strips, 0.f, span)) return false;
                 }
+                readyStrips[slot]+=span;
                 return true;
             };
 
+            // Spread cold preparation across 16 frames per map. Near a
+            // normal epoch boundary the future map has almost zero weight,
+            // so budget just 16 rows/frame. Catch up during time warp.
+            bool warp=earth->schedule.initialized && fabs(time-earth->schedule.previous)>=1.;
             if (!curReady) {
-                bakeEpochInto(cur, tick0, 4);
+                bakeEpochInto(cur, tick0, warp && epoch[cur]==tick0 ? 64 : 16);
                 curReady = (epoch[cur] == tick0 && readyStrips[cur] >= strips);
             } else if (!nxtReady) {
-                bakeEpochInto(nxt, tick1, 2);
+                bool early=alpha<.02f && time>earth->schedule.previous;
+                bakeEpochInto(nxt, tick1, warp ? 32 : early ? 1 : 16);
                 nxtReady = (epoch[nxt] == tick1 && readyStrips[nxt] >= strips);
             }
 
@@ -1016,7 +1053,11 @@ struct Renderer {
             }
         }
         bool hadHistory = age > 0;
-        bool historyReset = !filter || !age || id!=lastId+1 || !continues(p) || flightDeltaMag>120.f;
+        bool same=filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
+        // Keep the original, altitude-scaled history rejection distance.
+        float cut=1000.f + .10f*fmaxf(0.f, altitude - p.layer[1]);
+        bool historyReset = !same || distanceSquared(p.camera,previous.camera)>=cut*cut ||
+            distanceSquared(p.forward,previous.forward)>=.05f;
         if (historyReset) age=0;
         if (age) {
             memcpy(p.oldCamera,previous.camera,sizeof p.oldCamera);
@@ -1032,7 +1073,7 @@ struct Renderer {
         }
         // In steady flight render a rotating sub-grid, then reconstruct
         // the normal history resolution. Keep full updates on cuts, warp,
-        // rapid motion and diagnostic views. Bake passes borrow orbit.z,
+        // nearby rapid motion and diagnostic views. Bake passes borrow orbit.z,
         // so always set it again before tracing the blended flight image.
         UINT stride=1;
         bool slow=request ? ((earth->replayMode && !earth->replayV2) || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5 && flightDeltaMag<4.f)) :
@@ -1053,39 +1094,56 @@ struct Renderer {
         bool zoomColumns = fovChange && age>=3 && slow && !(experiment & 4) &&
             upOld<=upNow*1.24f && (altitude<=ceiling || directionDot(eye,p.forward)<-.32f);
         if (zoomColumns) stride=2;
-        if (!fovChange && !(experiment & 4) && slow && filter && age>=2 &&
-            distanceSquared(p.camera,previous.camera)<10000 &&
-            distanceSquared(p.forward,previous.forward)<.0025f &&
-            distanceSquared(p.up,previous.up)<.0025f &&
-            distanceSquared(p.right,previous.right)<.0025f) {
-            // Reproject smooth climbs at every target size. Keep the denser grid for
-            // fast pans and the transition between volume and shells.
-            stride=age>=6 && p.orbit[0]==0 &&
-                distanceSquared(p.camera,previous.camera)<3600 &&
-                distanceSquared(p.forward,previous.forward)<.0004f &&
-                distanceSquared(p.up,previous.up)<.0004f &&
-                distanceSquared(p.right,previous.right)<.0004f ? 3 : 2;
+        float ice=fmaxf(ceiling+200.f,p.layer[1]+3600.f*p.style[0]);
+        bool fixedLens=upNow>0 && fabsf(upNow-upOld)<.001f*upNow;
+        if (!fovChange && !(experiment & 4) && slow && filter &&
+            (age>=2 || (age==1 && previous.orbit[2]==2))) {
+            float travel2=distanceSquared(p.camera,previous.camera);
+            float turn2=fmaxf(distanceSquared(p.forward,previous.forward),
+                fmaxf(distanceSquared(p.up,previous.up),distanceSquared(p.right,previous.right)));
+            // Above all layers, translation in metres overestimates parallax.
+            // Bound the gap to the ice veil from below for both eyes. Convert
+            // central trace pixels to metres using the narrower vertical FOV.
+            // Never relax the cut, warp, lens change or shell transition gates.
+            float pixel=0.f;
+            if (p.orbit[0]==0 && previous.orbit[0]==0 && fixedLens) {
+                float gap=fminf(cloudRangeBound(p,ice),cloudRangeBound(previous,ice));
+                pixel=2.f*sqrtf(fminf(upNow,upOld))*gap/rh;
+            }
+            // Use a smaller entry than exit budget to avoid rapid switching
+            // when frame time fluctuates. 2.5 is the separate zoom layout.
+            float last=previous.orbit[2];
+            float two=fmaxf(100.f,pixel*(last>=2 && last!=2.5f ? 7.f : 6.f));
+            float three=fmaxf(60.f,pixel*(last>=3 ? 3.3f : 2.85f));
+            if (travel2<two*two && turn2<.0025f) {
+                bool gentle=turn2<.0004f;
+                stride=age>=6 && p.orbit[0]==0 && travel2<three*three && gentle ? 3 : 2;
+            }
+            // Keep the full 16-frame cycle for settled shots only.
+            if (stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
+                travel2<2.25f && turn2<.000004f) stride=4;
         }
-        // On settled views with enough spatial support, spread a refresh
-        // over 16 frames (<1.5 m/frame, <7 deg/s). Keep denser updates on
-        // motion and while settling the paused image (pause cache waits 12 frames).
-        if (!fovChange && !(experiment & 4) && stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
-            distanceSquared(p.camera,previous.camera)<2.25f &&
-            distanceSquared(p.forward,previous.forward)<.000004f &&
-            distanceSquared(p.up,previous.up)<.000004f &&
-            distanceSquared(p.right,previous.right)<.000004f)
-            stride=4;
+        // The cost of tracing every ray during a spin can itself enlarge
+        // the next camera step. Decouple the sampling grid from history
+        // validity. On a cut Accumulate uses only current-frame neighbours.
+        if (stride==1 && same && fixedLens && !(experiment & 4) &&
+            (slow || (request && earth->replayV2 && !previewEarth &&
+             fabs(request->time-earth->schedule.previous)<.25 && flightDeltaMag<32.f)) &&
+            distantSpin(p,ice)) stride=2;
         // 2.5 selects the 2x1 layout in updatePitch and updateOffset.
         p.orbit[2]=zoomColumns ? 2.5f : stride>1 ? float(stride) : 0.f;
         // Pause still renders the game and its UI. Reuse a converged
         // cloud image only for an unchanged local view and weather.
         // Re-read scene depth and resolve every frame for foreground FX.
-        bool still=paused && filter && age &&
+        // Do not freeze a preview while the two full maps are still filling.
+        bool still=paused && filter && age && (!request || !earth->replayV2 || nxtMix==1.f) &&
             !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
             (!request || (!previewEarth && request->time==earth->schedule.previous &&
                           (earth->replayMode || p.orbit[1]==previous.orbit[1]) && flightDeltaMag==0.f));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
         bool reuse=stillFrames==12;
+        float priorMix=nxtMix;
+        ASVC_STAMP(7); // Live weather ready, before replay atlas updates.
         // Ensure the replay atlas is baked/bound for both orbit and distantDeck() in flight (skip on paused reuse).
         if (request && earth->replayMode) {
             if (!reuse) {
@@ -1097,6 +1155,21 @@ struct Renderer {
                 p.orbit[3]=previous.orbit[3];
             }
         }
+        // A preview replacement or delayed second epoch can move clouds
+        // under a stationary eye. Limit stale history for four 2x2 cycles.
+        // Normal rollovers publish at very low weight without a mix ramp.
+        if (request && earth->replayV2 && filter && age && !reuse) {
+            bool ramp=nxtMix>priorMix && (priorMix>0 || nxtMix<1);
+            if (p.orbit[3]!=previous.orbit[3] || ramp) mapRefresh=16;
+            if (mapRefresh) {
+                if (stride>2) {
+                    stride=2;
+                    p.orbit[2]=2;
+                }
+                p.temporal[0]=fminf(1.f,p.temporal[0]);
+                --mapRefresh;
+            }
+        } else mapRefresh=0;
         // Lighting volume: a 128x128x96 tangent-radial grid evaluated once per
         // voxel (LightSlice) instead of a 15-probe sun march per lit sample.
         // Horizontal axes lie in the local tangent plane and Z spans [0, ceiling],
