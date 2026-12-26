@@ -83,6 +83,20 @@ multiple poses were saved. Prioritize scenes above 16 ms in mean or p95. A
 scene below 10 ms in both can trade some performance for a larger improvement
 in a slow view. Timing is advisory. A 60 FPS game has 16.67 ms for all work.
 
+## Scaled-space solar glare
+
+With `stage = 0`, map view and the tracking station composite clouds at
+`BeforeForwardAlpha`. Opaque depth is available and Scatterer's transparent
+sunflare (queue 3100) draws afterward. Local flight stays at
+`AfterForwardAlpha`. Use stage 4 to reproduce the old map ordering.
+
+Check the selected camera and stage in KSP.log. With RSSVE and Scatterer,
+compare stages 0 and 4 at a fixed partial eclipse near 8,500 km and 60° FOV.
+Watch the lower limb as the Sun emerges. The halo should remain smooth over
+cloud detail. Check a sunlit globe for haze, orbit lines and labels, then
+return to flight. A flat bright background in the native renderer cannot
+test Unity's transparent pass ordering.
+
 ## Replay diagnostics
 
 Use the annual stream and the same shader cache as the Cape tests. Both
@@ -239,17 +253,3 @@ measures the 99th percentile change in residual after reprojection to the previo
 camera, excluding newly visible pixels. Frame zero has no predecessor.
 These are diagnostic proxies. Inspect matched crops for edge displacement,
 blur and noise before interpreting a lower score as an improvement.
-
-## Scaled-space solar glare
-
-With `stage = 0`, map view and the tracking station composite clouds at
-`BeforeForwardAlpha`. Opaque depth is available and Scatterer's transparent
-sunflare (queue 3100) draws afterward. Local flight stays at
-`AfterForwardAlpha`. Use stage 4 to reproduce the old map ordering.
-
-Check the selected camera and stage in KSP.log. With RSSVE and Scatterer,
-compare stages 0 and 4 at a fixed partial eclipse near 8,500 km and 60° FOV.
-Watch the lower limb as the Sun emerges. The halo should remain smooth over
-cloud detail. Check a sunlit globe for haze, orbit lines and labels, then
-return to flight. A flat bright background in the native renderer cannot
-test Unity's transparent pass ordering.
