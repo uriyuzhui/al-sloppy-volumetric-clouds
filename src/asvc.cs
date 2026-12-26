@@ -195,7 +195,7 @@ namespace asvc
         CameraEvent stage;
         readonly float[] frame = new float[36];
         readonly float[] axes = new float[12];
-        bool earthReady, earthReplay;
+        bool earthReady, earthReplay, earthReplayV2;
         readonly float[] menuAxes = new float[12];
         bool menuAxesReady;
         string generatorPath;
@@ -302,6 +302,7 @@ namespace asvc
                     if (Native.SetupEarthFile == null)
                         throw new InvalidOperationException("Native plugin lacks SetupEarthFile for ASVR v2");
                     earthReplay = true;
+                    earthReplayV2 = true;
                     render = Native.SetupEarthFile(anchor, noise, EarthSource(), path);
                     if (render == IntPtr.Zero)
                         throw new InvalidOperationException(Native.Report());
@@ -314,6 +315,7 @@ namespace asvc
                 if (!isReplay && atlas.Length != 240*120*4*24)
                     throw new InvalidDataException("Invalid Earth atlas size");
                 earthReplay = isReplay;
+                earthReplayV2 = false;
                 render = Native.SetupEarth(anchor,noise,EarthSource(),atlas,atlas.Length);
                 if (render == IntPtr.Zero)
                     throw new InvalidOperationException(Native.Report());
@@ -323,6 +325,7 @@ namespace asvc
             catch (Exception ex)
             {
                 earthReplay = false;
+                earthReplayV2 = false;
                 Debug.LogWarning(Prefix + "Using procedural weather. Earth provider unavailable. " + ex.Message);
             }
         }
@@ -959,7 +962,7 @@ namespace asvc
             frame[20] = profile.bottom; frame[21] = profile.top;
             frame[22] = profile.cover; frame[23] = profile.extinction;
             frame[24] = profile.scale; frame[25] = profile.steps;
-            bool staticReplay = earthReady && earthReplay && profile.earthWeather && rss;
+            bool staticReplay = earthReady && earthReplay && !earthReplayV2 && profile.earthWeather && rss;
             frame[26] = (profile.wind == 0 || staticReplay) ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
             frame[27] = profile.diagnostics;
             // A negative divisor requests paused image reuse.

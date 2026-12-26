@@ -126,8 +126,69 @@ struct LightState {
     LightBasis activeBasis, buildBasis;
     float activePhase = 0, activeBlend = 0, activeSun[3] = {};
     float buildPhase = 0, buildBlend = 0, buildSun[3] = {};
+    double activeWindAccum = 0, buildWindAccum = 0;
     float layer[4] = {}, stormTop = 0, scale = 0, radius = 0, earth = 0;
 };
+
+static void quatFromAxisAngleD(const double ax[3], double ang, double q[4]) {
+    double half = 0.5 * ang, s = sin(half);
+    q[0] = ax[0] * s; q[1] = ax[1] * s; q[2] = ax[2] * s; q[3] = cos(half);
+}
+static void quatMulD(const double a[4], const double b[4], double out[4]) {
+    double x = a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1];
+    double y = a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0];
+    double z = a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3];
+    double w = a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2];
+    double l = sqrt(x*x + y*y + z*z + w*w);
+    if (l > 1e-12) { out[0]=x/l; out[1]=y/l; out[2]=z/l; out[3]=w/l; }
+    else { out[0]=out[1]=out[2]=0.0; out[3]=1.0; }
+}
+static void quatToMat3D(const double q[4], double R[3][3]) {
+    double x=q[0], y=q[1], z=q[2], w=q[3];
+    R[0][0]=1.0-2.0*(y*y+z*z); R[0][1]=2.0*(x*y-z*w);     R[0][2]=2.0*(x*z+y*w);
+    R[1][0]=2.0*(x*y+z*w);     R[1][1]=1.0-2.0*(x*x+z*z); R[1][2]=2.0*(y*z-x*w);
+    R[2][0]=2.0*(x*z-y*w);     R[2][1]=2.0*(y*z+x*w);     R[2][2]=1.0-2.0*(x*x+y*y);
+}
+static void geoRotToBody3x4(const double qGeo[4], const float axes[3][4], float out[3][4]) {
+    double Rg[3][3], tmp[3][3];
+    quatToMat3D(qGeo, Rg);
+    for (int i=0;i<3;i++) for (int j=0;j<3;j++) {
+        double s=0.0;
+        for (int k=0;k<3;k++) s += Rg[i][k] * (double)axes[k][j];
+        tmp[i][j] = s;
+    }
+    for (int i=0;i<3;i++) {
+        for (int j=0;j<3;j++) {
+            double s=0.0;
+            for (int k=0;k<3;k++) s += (double)axes[k][i] * tmp[k][j];
+            out[i][j] = (float)s;
+        }
+        out[i][3] = 0.f;
+    }
+}
+static void stepWindQuatD(const double camGn[3], const double gE[3], const double gN[3],
+                          double uMs, double vMs, double dtSim, double q[4], double* outSpeed) {
+    double vx = gE[0]*uMs + gN[0]*vMs;
+    double vy = gE[1]*uMs + gN[1]*vMs;
+    double vz = gE[2]*uMs + gN[2]*vMs;
+    double spd = sqrt(vx*vx + vy*vy + vz*vz);
+    if (outSpeed) *outSpeed = spd;
+    if (spd < 1e-4 || fabs(dtSim) < 1e-9) return;
+    double ux = vx/spd, uy = vy/spd, uz = vz/spd;
+    double ax[3] = {
+        camGn[1]*uz - camGn[2]*uy,
+        camGn[2]*ux - camGn[0]*uz,
+        camGn[0]*uy - camGn[1]*ux
+    };
+    double al = sqrt(ax[0]*ax[0] + ax[1]*ax[1] + ax[2]*ax[2]);
+    if (al < 1e-6) return;
+    ax[0]/=al; ax[1]/=al; ax[2]/=al;
+    double ang = -(spd * dtSim) / 6371000.0;
+    double qInc[4], qNext[4];
+    quatFromAxisAngleD(ax, ang, qInc);
+    quatMulD(qInc, q, qNext);
+    for (int i=0;i<4;i++) q[i] = qNext[i];
+}
 static LightBasis makeLightBasis(const float* cam, float span) {
     LightBasis b;
     float r = sqrtf(cam[0]*cam[0] + cam[1]*cam[1] + cam[2]*cam[2]);
@@ -290,13 +351,21 @@ struct Renderer {
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
     Ref<ID3D11PixelShader> transmission, march, accumulate, resolve, flare, lightFill;
-    Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas;
+    Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
     Target atlas[2], preview;
     int readyStrips[2]={};
     int64_t epoch[2]={INT64_MIN,INT64_MIN};
     int64_t readyBucket=INT64_MIN;
+    int64_t previewEpoch=INT64_MIN;
+    int64_t nxtMixTick=INT64_MIN;
+    float nxtMix=0.f;
+    int dynAtlasSize=4096;
     float atlasKey[3]={};
+    double windQuatLow[4]={0,0,0,1}, windQuatMid[4]={0,0,0,1};
+    double lastWindUT=NAN, flightWindAccum=0.0;
+    int lastWindBody=0;
     Target sunlight, color, meta, history[2], ranges[2];
+    Target blendColor, blendMeta, shellColor, shellMeta;
     Volume lightVolume[2];
     LightState lights;
     UINT width=0, height=0, head=0, age=0, lastId=0, stillFrames=0;
@@ -307,8 +376,14 @@ struct Renderer {
         age=0;
         epoch[0]=epoch[1]=INT64_MIN;
         readyBucket=INT64_MIN;
+        previewEpoch=INT64_MIN;
+        nxtMixTick=INT64_MIN;
+        nxtMix=0.f;
         stillFrames=0;
         lights=LightState{};
+        windQuatLow[0]=windQuatLow[1]=windQuatLow[2]=0.0; windQuatLow[3]=1.0;
+        windQuatMid[0]=windQuatMid[1]=windQuatMid[2]=0.0; windQuatMid[3]=1.0;
+        lastWindUT=NAN; flightWindAccum=0.0; lastWindBody=0;
     }
 
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
@@ -328,13 +403,14 @@ struct Renderer {
             CHECK(device->CreatePixelShader(bh->GetBufferPointer(),bh->GetBufferSize(),nullptr,&bHi.p));
             CHECK(device->CreatePixelShader(bl->GetBufferPointer(),bl->GetBufferSize(),nullptr,&bLo.p));
         }
-        Ref<ID3DBlob> v, m, a, r, t, b, o, d, f, l;
+        Ref<ID3DBlob> v, m, bo, a, r, t, b, o, d, f, l;
         if (!compile(src,"Triangle","vs_5_0",v,rep)
             || !compile(src,"BakeWeather","ps_5_0",b,rep)
             || !compile(src,"Orbit","ps_5_0",o,rep)
             || !compile(src,"DirectOrbit","ps_5_0",d,rep)) return false;
 #ifndef ASVC_FAST_ORBIT
         if (!compile(src,"March","ps_5_0",m,rep)
+            || !compile(src,"BlendOrbit","ps_5_0",bo,rep)
             || !compile(src,"Transmission","ps_5_0",t,rep)
             || !compile(src,"Accumulate","ps_5_0",a,rep)
             || !compile(src,"Flare","ps_5_0",f,rep)
@@ -342,7 +418,7 @@ struct Renderer {
             || !compile(src,"Resolve","ps_5_0",r,rep)) return false;
 #endif
         Ref<ID3D11VertexShader> vs;
-        Ref<ID3D11PixelShader> ps, ts, rs, light, bs, os, ds, fs, ls;
+        Ref<ID3D11PixelShader> ps, bos, ts, rs, light, bs, os, ds, fs, ls;
         CHECK(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs.p));
         CHECK(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&bs.p));
         CHECK(device->CreatePixelShader(o->GetBufferPointer(),o->GetBufferSize(),nullptr,&os.p));
@@ -351,11 +427,12 @@ struct Renderer {
         CHECK(device->CreatePixelShader(f->GetBufferPointer(),f->GetBufferSize(),nullptr,&fs.p));
         CHECK(device->CreatePixelShader(t->GetBufferPointer(),t->GetBufferSize(),nullptr,&light.p));
         CHECK(device->CreatePixelShader(m->GetBufferPointer(),m->GetBufferSize(),nullptr,&ps.p));
+        CHECK(device->CreatePixelShader(bo->GetBufferPointer(),bo->GetBufferSize(),nullptr,&bos.p));
         CHECK(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ts.p));
         CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
         CHECK(device->CreatePixelShader(l->GetBufferPointer(),l->GetBufferSize(),nullptr,&ls.p));
 #endif
-        transmission.take(light); vertex.take(vs); march.take(ps); accumulate.take(ts); resolve.take(rs);
+        transmission.take(light); vertex.take(vs); march.take(ps); blendOrbit.take(bos); accumulate.take(ts); resolve.take(rs);
         flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
         globalAtlas.take(gAtlas);
         if (provider) {
@@ -364,11 +441,16 @@ struct Renderer {
             provider->blendLo.take(bLo);
             provider->blendedK0=provider->blendedK1=UINT32_MAX;
             provider->blendedT=-1.f;
+            provider->bakeK0=provider->bakeK1=UINT32_MAX;
+            provider->bakeT=-1.f;
             provider->schedule={};
             provider->detailReady=false;
         }
         epoch[0]=epoch[1]=INT64_MIN;
         readyBucket=INT64_MIN;
+        previewEpoch=INT64_MIN;
+        nxtMixTick=INT64_MIN;
+        nxtMix=0.f;
         age=0;
         lights=LightState{};
         return true;
@@ -487,40 +569,129 @@ struct Renderer {
         return true;
     }
 
-    // Bake and permanently cache a native 16384x8192 dual Lambert equal-area 3-layer
-    // global cloud atlas (R=low, G=mid, B=high, A=relief; ~1.55-2.35 km/texel globally!)
-    // for static ERA5 replay, with automatic fallback to 8192x4096 on lower-VRAM GPUs.
-    // Bakes 2 strips/frame (32 frames total); serves an instant 2048x1024 preview on frame 1.
+    // Bake and cache either a single 16384x8192 atlas (static ASVR v1) or a
+    // double-buffered 8192x4096 flow-warped atlas pair (dynamic ASVR v2).
+    // Never writes into a slot currently bound for display, and pins BlendReplay
+    // to each epoch's exact UT so strips 0..N-1 never skew across time.
     int replayAtlasSize = 8192;
-    bool prepareReplayAtlas(Params& p, double time) {
-        int replaySize = replayAtlasSize;
-        int replayStrips = replaySize >= 8192 ? 64 : 32;
-        int64_t targetEpoch = earth->replayV2 ? (int64_t)floor(time / 900.0) : 0x5245504C41590002LL;
-        bool epochChanged = (epoch[0] != targetEpoch);
-        bool fastJump = earth->replayV2 && epochChanged && readyBucket != INT64_MIN && llabs(targetEpoch - readyBucket) > 4;
-        if (epochChanged) {
-            epoch[0] = targetEpoch;
-            readyStrips[0] = 0;
-            epoch[1] = INT64_MIN; // preview not yet baked
-            if (fastJump) readyBucket = INT64_MIN;
-        }
-        if (fastJump) {
-            if (!bakeStrip(p,preview,1024,0,1,0.f)) return false;
-            epoch[1] = targetEpoch;
-            ID3D11ShaderResourceView* maps[2]={preview.read.p,preview.read.p};
-            p.orbit[1]=0.f;
-            p.orbit[3]=1024.f/1536.f;
-            ctx->PSSetShaderResources(8,2,maps);
+    bool prepareReplayAtlas(Params& p, double time, const float axes[3][4], GeographyBuffer& liveGb) {
+        if (earth->replayV2) {
+            const double epochSec = 900.0;
+            int dynSize = dynAtlasSize;
+            int strips = dynSize >= 4096 ? 16 : 8;
+            int64_t tick0 = (int64_t)floor(time / epochSec);
+            int64_t tick1 = tick0 + 1;
+            float alpha = (float)((time - (double)tick0 * epochSec) / epochSec);
+            if (alpha < 0.f) alpha = 0.f;
+            if (alpha > 1.f) alpha = 1.f;
+            int cur = (int)(tick0 & 1), nxt = 1 - cur;
+            bool curReady = (epoch[cur] == tick0 && readyStrips[cur] >= strips);
+            bool nxtReady = (epoch[nxt] == tick1 && readyStrips[nxt] >= strips);
+
+            auto bakeEpochInto = [&](int slot, int64_t tick, int maxStrips) -> bool {
+                if (epoch[slot] != tick) {
+                    epoch[slot] = tick;
+                    readyStrips[slot] = 0;
+                }
+                double bakeUT = (double)tick * epochSec;
+                double tMod = fmod(bakeUT, 86400.0);
+                if (tMod < 0.0) tMod += 86400.0;
+                float adv[4] = { (float)tMod, (float)tMod, (float)epochSec, 0.f };
+                if (!earth->bindReplayEpoch(ctx.p, bakeUT, axes, adv)) return false;
+                Params bp = p;
+                for (int k = 0; k < maxStrips && readyStrips[slot] < strips; k++) {
+                    if (!bakeStrip(bp, atlas[slot], dynSize, readyStrips[slot], strips, 0.f)) {
+                        if (dynSize > 2048 && readyStrips[slot] == 0) {
+                            atlas[slot].clear();
+                            dynAtlasSize = dynSize = 2048;
+                            strips = 8;
+                            if (!bakeStrip(bp, atlas[slot], dynSize, 0, strips, 0.f)) return false;
+                        } else return false;
+                    }
+                    ++readyStrips[slot];
+                }
+                return true;
+            };
+
+            if (!curReady) {
+                bakeEpochInto(cur, tick0, 4);
+                curReady = (epoch[cur] == tick0 && readyStrips[cur] >= strips);
+            } else if (!nxtReady) {
+                bakeEpochInto(nxt, tick1, 2);
+                nxtReady = (epoch[nxt] == tick1 && readyStrips[nxt] >= strips);
+            }
+
+            double liveMod = fmod(time, 86400.0);
+            if (liveMod < 0.0) liveMod += 86400.0;
+            ID3D11ShaderResourceView* maps[2];
+            if (curReady && nxtReady) {
+                if (nxtMixTick != tick1) {
+                    nxtMixTick = tick1;
+                    nxtMix = (alpha < 0.02f) ? 1.f : 0.125f;
+                } else if (nxtMix < 1.f) {
+                    nxtMix = fminf(1.f, nxtMix + 0.125f);
+                }
+                maps[0] = atlas[cur].read.p;
+                maps[1] = atlas[nxt].read.p;
+                liveGb.replayAdvect[0] = (float)liveMod;
+                liveGb.replayAdvect[1] = (float)liveMod;
+                liveGb.replayAdvect[2] = (float)epochSec;
+                liveGb.replayAdvect[3] = alpha;
+                p.orbit[1] = alpha * nxtMix;
+                p.orbit[3] = (float)dynSize / 1536.f;
+            } else if (curReady) {
+                nxtMix = 0.f;
+                nxtMixTick = INT64_MIN;
+                maps[0] = maps[1] = atlas[cur].read.p;
+                liveGb.replayAdvect[0] = (float)liveMod;
+                liveGb.replayAdvect[1] = (float)liveMod;
+                liveGb.replayAdvect[2] = -(float)epochSec;
+                liveGb.replayAdvect[3] = alpha;
+                p.orbit[1] = 0.f;
+                p.orbit[3] = (float)dynSize / 1536.f;
+            } else {
+                nxtMix = 0.f;
+                nxtMixTick = INT64_MIN;
+                if (previewEpoch != tick0) {
+                    double bakeUT = (double)tick0 * epochSec;
+                    double tMod = fmod(bakeUT, 86400.0);
+                    if (tMod < 0.0) tMod += 86400.0;
+                    float adv[4] = { (float)tMod, (float)tMod, (float)epochSec, 0.f };
+                    if (earth->bindReplayEpoch(ctx.p, bakeUT, axes, adv)) {
+                        Params bp = p;
+                        if (bakeStrip(bp, preview, 1024, 0, 1, 0.f)) previewEpoch = tick0;
+                    }
+                }
+                maps[0] = maps[1] = preview.read.p;
+                liveGb.replayAdvect[0] = (float)liveMod;
+                liveGb.replayAdvect[1] = (float)liveMod;
+                liveGb.replayAdvect[2] = -(float)epochSec;
+                liveGb.replayAdvect[3] = alpha;
+                p.orbit[1] = 0.f;
+                p.orbit[3] = 1024.f / 1536.f;
+            }
+            earth->bindLiveReplay(ctx.p, liveGb);
+            ctx->PSSetShaderResources(8, 2, maps);
             return true;
         }
+
+        int replaySize = replayAtlasSize;
+        int replayStrips = replaySize >= 8192 ? 64 : 32;
+        int64_t targetEpoch = 0x5245504C41590002LL;
+        if (epoch[0] != targetEpoch) {
+            epoch[0] = targetEpoch;
+            readyStrips[0] = 0;
+            previewEpoch = INT64_MIN;
+        }
+        Params bp = p;
         if (readyStrips[0] < replayStrips) {
             for (int k=0; k<2 && readyStrips[0]<replayStrips; k++) {
-                if (!bakeStrip(p,atlas[0],replaySize,readyStrips[0],replayStrips,0.f)) {
+                if (!bakeStrip(bp,atlas[0],replaySize,readyStrips[0],replayStrips,0.f)) {
                     if (replaySize > 4096 && readyStrips[0] == 0) {
                         atlas[0].clear();
                         replayAtlasSize = replaySize = 4096;
                         replayStrips = 32;
-                        if (!bakeStrip(p,atlas[0],replaySize,0,replayStrips,0.f)) return false;
+                        if (!bakeStrip(bp,atlas[0],replaySize,0,replayStrips,0.f)) return false;
                     } else return false;
                 }
                 ++readyStrips[0];
@@ -528,11 +699,10 @@ struct Renderer {
             if (readyStrips[0] >= replayStrips) readyBucket = targetEpoch;
         }
         ID3D11ShaderResourceView* maps[2];
-        bool haveComplete = (readyStrips[0] >= replayStrips) || (earth->replayV2 && readyBucket != INT64_MIN);
-        if (!haveComplete) {
-            if (epoch[1] != targetEpoch) {
-                if (!bakeStrip(p,preview,1024,0,1,0.f)) return false;
-                epoch[1] = targetEpoch;
+        if (readyStrips[0] < replayStrips) {
+            if (previewEpoch != targetEpoch) {
+                if (!bakeStrip(bp,preview,1024,0,1,0.f)) return false;
+                previewEpoch = targetEpoch;
             }
             maps[0]=maps[1]=preview.read.p;
             p.orbit[1]=0.f;
@@ -542,6 +712,8 @@ struct Renderer {
             p.orbit[1]=0.f;
             p.orbit[3]=(float)replaySize/1536.f;
         }
+        liveGb.replayAdvect[0]=liveGb.replayAdvect[1]=liveGb.replayAdvect[2]=liveGb.replayAdvect[3]=0.f;
+        earth->bindLiveReplay(ctx.p, liveGb);
         ctx->PSSetShaderResources(8,2,maps);
         return true;
     }
@@ -736,6 +908,7 @@ struct Renderer {
             }
             if (!color.create(device.p,rw,rh,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
                 !meta.create(device.p,rw,rh,filter ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32_FLOAT)) return false;
+            blendColor.clear(); blendMeta.clear(); shellColor.clear(); shellMeta.clear();
             temporal=filter;
             width=rw; height=rh;
         }
@@ -775,17 +948,75 @@ struct Renderer {
             if (!(request && earth && earth->replayMode)) {
                 epoch[0]=epoch[1]=INT64_MIN;
                 readyBucket=INT64_MIN;
+                previewEpoch=INT64_MIN;
             }
         }
+        GeographyBuffer liveGb={};
+        float flightDeltaMag=0.f;
+        double nextWindQ[2][4]={{windQuatLow[0],windQuatLow[1],windQuatLow[2],windQuatLow[3]},
+                                {windQuatMid[0],windQuatMid[1],windQuatMid[2],windQuatMid[3]}};
+        double nextWindUT=lastWindUT, nextWindAccum=flightWindAccum;
+        int nextWindBody=lastWindBody;
         if (request) {
             p.temporal[3]=earth->replayMode ? float(earth->replayH) : (previewEarth ? 90.f : 360.f);
             p.orbit[1]=step.blend;
-            // Ensure the replay atlas is baked/bound for both orbit and distantDeck() in flight.
-            if (earth->replayMode)
-                prepareReplayAtlas(p, request->time);
+            liveGb=earth->lastGb;
+            if (earth->replayV2) {
+                double camR=sqrt((double)p.camera[0]*p.camera[0]+(double)p.camera[1]*p.camera[1]+(double)p.camera[2]*p.camera[2]);
+                double nb[3]={camR>1.0?p.camera[0]/camR:1.0, camR>1.0?p.camera[1]/camR:0.0, camR>1.0?p.camera[2]/camR:0.0};
+                double camGn[3]={
+                    request->axes[0][0]*nb[0]+request->axes[0][1]*nb[1]+request->axes[0][2]*nb[2],
+                    request->axes[1][0]*nb[0]+request->axes[1][1]*nb[1]+request->axes[1][2]*nb[2],
+                    request->axes[2][0]*nb[0]+request->axes[2][1]*nb[1]+request->axes[2][2]*nb[2]
+                };
+                double latDeg=asin(fmax(-1.0,fmin(1.0,camGn[1])))*(180.0/3.141592653589793);
+                double lonDeg=atan2(camGn[2],camGn[0])*(180.0/3.141592653589793);
+                double dtSim=isfinite(lastWindUT) ? (request->time - lastWindUT) : 0.0;
+                bool resetWind=!isfinite(lastWindUT) || lastWindBody!=request->body || fabs(dtSim)>3600.0;
+                if (resetWind) {
+                    nextWindQ[0][0]=nextWindQ[0][1]=nextWindQ[0][2]=0.0; nextWindQ[0][3]=1.0;
+                    nextWindQ[1][0]=nextWindQ[1][1]=nextWindQ[1][2]=0.0; nextWindQ[1][3]=1.0;
+                    nextWindAccum=0.0;
+                } else if (dtSim!=0.0) {
+                    float atm[8]={};
+                    if (earth->sampleAtmosphereSmoothed(latDeg,lonDeg,atm)) {
+                        double gE[3]={-camGn[2], 0.0, camGn[0]};
+                        double el=sqrt(gE[0]*gE[0]+gE[2]*gE[2]);
+                        if (el>1e-4) { gE[0]/=el; gE[2]/=el; }
+                        else { gE[0]=0.0; gE[1]=0.0; gE[2]=1.0; }
+                        double gN[3]={
+                            gE[1]*camGn[2]-gE[2]*camGn[1],
+                            gE[2]*camGn[0]-gE[0]*camGn[2],
+                            gE[0]*camGn[1]-gE[1]*camGn[0]
+                        };
+                        double uL=atm[0], vL=atm[1];
+                        double uM=0.45*atm[0]+0.55*atm[2], vM=0.45*atm[1]+0.55*atm[3];
+                        double sL=0.0;
+                        stepWindQuatD(camGn,gE,gN,uL,vL,dtSim,nextWindQ[0],&sL);
+                        stepWindQuatD(camGn,gE,gN,uM,vM,dtSim,nextWindQ[1],nullptr);
+                        nextWindAccum += sL * fabs(dtSim);
+                        double vg[3]={
+                            (gE[0]*uL+gN[0]*vL)*dtSim,
+                            (gE[1]*uL+gN[1]*vL)*dtSim,
+                            (gE[2]*uL+gN[2]*vL)*dtSim
+                        };
+                        liveGb.flightDelta[0]=(float)(request->axes[0][0]*vg[0]+request->axes[1][0]*vg[1]+request->axes[2][0]*vg[2]);
+                        liveGb.flightDelta[1]=(float)(request->axes[0][1]*vg[0]+request->axes[1][1]*vg[1]+request->axes[2][1]*vg[2]);
+                        liveGb.flightDelta[2]=(float)(request->axes[0][2]*vg[0]+request->axes[1][2]*vg[1]+request->axes[2][2]*vg[2]);
+                        flightDeltaMag=(float)(sL * fabs(dtSim));
+                        liveGb.flightDelta[3]=flightDeltaMag;
+                    }
+                }
+                nextWindUT=request->time;
+                nextWindBody=request->body;
+                geoRotToBody3x4(nextWindQ[0],request->axes,liveGb.flightRotLow);
+                liveGb.flightRotLow[0][3]=1.f;
+                geoRotToBody3x4(nextWindQ[1],request->axes,liveGb.flightRotMid);
+                earth->bindLiveReplay(ctx.p, liveGb);
+            }
         }
         bool hadHistory = age > 0;
-        bool historyReset = !filter || !age || id!=lastId+1 || !continues(p);
+        bool historyReset = !filter || !age || id!=lastId+1 || !continues(p) || flightDeltaMag>120.f;
         if (historyReset) age=0;
         if (age) {
             memcpy(p.oldCamera,previous.camera,sizeof p.oldCamera);
@@ -804,7 +1035,7 @@ struct Renderer {
         // rapid motion and diagnostic views. Bake passes borrow orbit.z,
         // so always set it again before tracing the blended flight image.
         UINT stride=1;
-        bool slow=request ? ((earth->replayMode && !earth->replayV2) || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5)) :
+        bool slow=request ? ((earth->replayMode && !earth->replayV2) || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5 && flightDeltaMag<4.f)) :
             fabsf(p.style[2]-previous.style[2])<.00015f;
         // A pure FOV zoom keeps the eye and forward axis fixed while the view
         // basis scales. The sparse sub-grid then mixes observations from older
@@ -852,9 +1083,20 @@ struct Renderer {
         bool still=paused && filter && age &&
             !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
             (!request || (!previewEarth && request->time==earth->schedule.previous &&
-                          p.orbit[1]==previous.orbit[1]));
+                          (earth->replayMode || p.orbit[1]==previous.orbit[1]) && flightDeltaMag==0.f));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
         bool reuse=stillFrames==12;
+        // Ensure the replay atlas is baked/bound for both orbit and distantDeck() in flight (skip on paused reuse).
+        if (request && earth->replayMode) {
+            if (!reuse) {
+                prepareReplayAtlas(p, request->time, request->axes, liveGb);
+                // Reset pause convergence if the background atlas bake just swapped buffers or finished.
+                if (still && (p.orbit[1]!=previous.orbit[1] || p.orbit[3]!=previous.orbit[3])) stillFrames=0;
+            } else {
+                p.orbit[1]=previous.orbit[1];
+                p.orbit[3]=previous.orbit[3];
+            }
+        }
         // Lighting volume: a 128x128x96 tangent-radial grid evaluated once per
         // voxel (LightSlice) instead of a 15-probe sun march per lit sample.
         // Horizontal axes lie in the local tangent plane and Z spans [0, ceiling],
@@ -888,12 +1130,14 @@ struct Renderer {
                 bool activeBad = lightDrifted(p.camera, next.activeBasis, .38f*lightExtent) ||
                     fabsf(p.style[2]-next.activePhase) > .035f ||
                     sunDist2(next.activeSun) > .01f ||
-                    fabsf(p.orbit[1]-next.activeBlend) > .08f;
+                    fabsf(p.orbit[1]-next.activeBlend) > .08f ||
+                    fabs(nextWindAccum-next.activeWindAccum) > 600.0;
                 if (activeBad) next.bound=false;
             }
             const LightBasis& refBasis = next.build >= 0 ? next.buildBasis : next.activeBasis;
             float refPhase = next.build >= 0 ? next.buildPhase : next.activePhase;
             float refBlend = next.build >= 0 ? next.buildBlend : next.activeBlend;
+            double refWindAccum = next.build >= 0 ? next.buildWindAccum : next.activeWindAccum;
             const float* refSun = next.build >= 0 ? next.buildSun : next.activeSun;
             // Relax thresholds while a 6-frame rebuild is already in flight so
             // steady cruise or time warp finishes fresh volumes instead of
@@ -902,17 +1146,19 @@ struct Renderer {
             float phaseLimit = next.build >= 0 ? .06f : .015f;
             float sunLimit   = next.build >= 0 ? .01f : 1e-4f;
             float blendLimit = next.build >= 0 ? .08f : .02f;
+            double windLimit = next.build >= 0 ? 450.0 : 180.0;
             bool drifted = (next.bound || next.build >= 0) &&
                 lightDrifted(p.camera, refBasis, driftLimit);
             bool stale = (next.bound || next.build >= 0) &&
                 (fabsf(p.style[2]-refPhase) > phaseLimit ||
                  sunDist2(refSun) > sunLimit ||
-                 fabsf(p.orbit[1]-refBlend) > blendLimit);
+                 fabsf(p.orbit[1]-refBlend) > blendLimit ||
+                 fabs(nextWindAccum-refWindAccum) > windLimit);
             // During extreme time warp (>0.004 phase/frame -> >0.024 across 6 frames),
             // avoid burning build work on a volume that will already be stale on publish.
             float phaseRate = (!hardReset && hadHistory && id == lastId + 1)
                 ? fabsf(p.style[2] - previous.style[2]) : 0.f;
-            bool extremeWarp = phaseRate > .005f;
+            bool extremeWarp = phaseRate > .005f || flightDeltaMag > 100.f;
             bool restart = !extremeWarp && ((!next.bound && next.build < 0) || drifted || stale);
             if (extremeWarp) {
                 next.bound = false; next.build = -1; next.slices = 0;
@@ -932,6 +1178,7 @@ struct Renderer {
                 }
                 next.buildBasis = makeLightBasis(anchor, lightSpan);
                 next.buildPhase=p.style[2]; next.buildBlend=p.orbit[1];
+                next.buildWindAccum=nextWindAccum;
                 next.buildSun[0]=p.sun[0]; next.buildSun[1]=p.sun[1]; next.buildSun[2]=p.sun[2];
                 memcpy(next.layer, p.layer, sizeof next.layer);
                 next.stormTop=p.options[3]; next.scale=p.style[0];
@@ -979,6 +1226,7 @@ struct Renderer {
                 next.activeBasis=next.buildBasis;
                 next.activePhase=next.buildPhase;
                 next.activeBlend=next.buildBlend;
+                next.activeWindAccum=next.buildWindAccum;
                 for (int i=0;i<3;i++) next.activeSun[i]=next.buildSun[i];
                 next.bound=true; next.build=-1; next.slices=0;
             }
@@ -1000,14 +1248,14 @@ struct Renderer {
             ctx->OMSetRenderTargets(1,&sunlight.write.p,nullptr);
             ctx->PSSetShader(transmission.p,nullptr,0);
             ctx->Draw(3,0);
+            ctx->OMSetRenderTargets(0,nullptr,nullptr);
         }
         D3D11_VIEWPORT viewport={0,0,(float)rw,(float)rh,0,1};
         ASVC_STAMP(1);
         ctx->RSSetViewports(1,&viewport);
         UINT output=reuse ? head : 1-head;
         if (!single && !reuse) {
-            ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
-            ctx->OMSetRenderTargets(2,targets,nullptr);
+            bool blendShells = !orbital && p.orbit[0] > 0.f && blendOrbit.p;
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
             ID3D11ShaderResourceView* lightView=next.bound ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
@@ -1017,8 +1265,34 @@ struct Renderer {
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float(rows),0,1};
                 ctx->RSSetViewports(1,&compact);
             }
-            ctx->PSSetShader(orbital ? orbit.p : march.p,nullptr,0);
-            ctx->Draw(3,0);
+            if (blendShells) {
+                DXGI_FORMAT metaFmt = filter ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32_FLOAT;
+                if ((!blendColor.write.p && !blendColor.create(device.p,rw,rh,DXGI_FORMAT_R16G16B16A16_FLOAT)) ||
+                    (!blendMeta.write.p  && !blendMeta.create(device.p,rw,rh,metaFmt)) ||
+                    (!shellColor.write.p && !shellColor.create(device.p,rw,rh,DXGI_FORMAT_R16G16B16A16_FLOAT)) ||
+                    (!shellMeta.write.p  && !shellMeta.create(device.p,rw,rh,metaFmt))) return false;
+                ID3D11RenderTargetView* bTargets[]={blendColor.write.p,blendMeta.write.p};
+                ctx->OMSetRenderTargets(2,bTargets,nullptr);
+                ctx->PSSetShader(march.p,nullptr,0);
+                ctx->Draw(3,0);
+                ID3D11RenderTargetView* sTargets[]={shellColor.write.p,shellMeta.write.p};
+                ctx->OMSetRenderTargets(2,sTargets,nullptr);
+                ctx->PSSetShader(orbit.p,nullptr,0);
+                ctx->Draw(3,0);
+                ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
+                ctx->OMSetRenderTargets(2,targets,nullptr);
+                ID3D11ShaderResourceView* bInputs[]={blendColor.read.p,blendMeta.read.p,shellColor.read.p,shellMeta.read.p};
+                ctx->PSSetShaderResources(3,4,bInputs);
+                ctx->PSSetShader(blendOrbit.p,nullptr,0);
+                ctx->Draw(3,0);
+                ID3D11ShaderResourceView* nulls[4]={};
+                ctx->PSSetShaderResources(3,4,nulls);
+            } else {
+                ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
+                ctx->OMSetRenderTargets(2,targets,nullptr);
+                ctx->PSSetShader(orbital ? orbit.p : march.p,nullptr,0);
+                ctx->Draw(3,0);
+            }
             ASVC_STAMP(2);
             if (filter) {
                 if (stride>1) ctx->RSSetViewports(1,&viewport);
@@ -1052,6 +1326,10 @@ struct Renderer {
         usingEarth=request!=nullptr;
         coarse=previewEarth;
         lights=next;
+        if (request && earth && earth->replayV2) {
+            for (int i=0;i<4;i++) { windQuatLow[i]=nextWindQ[0][i]; windQuatMid[i]=nextWindQ[1][i]; }
+            lastWindUT=nextWindUT; flightWindAccum=nextWindAccum; lastWindBody=nextWindBody;
+        }
         if (earth) {
             earth->schedule=request ? pending : asvc_weather::Schedule{};
             if (request) {
@@ -1210,8 +1488,9 @@ API void Status(char* dst, int capacity) {
     snprintf(dst,capacity,"%s",message);
 }
 API int Validate(const char* src) {
-    Ref<ID3DBlob> a,b,c,d,e,f,g,h,i,j,k;
+    Ref<ID3DBlob> a,b,bo,c,d,e,f,g,h,i,j,k;
     bool ok = compile(src,"Triangle","vs_5_0",a) && compile(src,"March","ps_5_0",b) &&
+              compile(src,"BlendOrbit","ps_5_0",bo) &&
               compile(src,"Accumulate","ps_5_0",d) &&
               compile(src,"Transmission","ps_5_0",e) &&
               compile(src,"BakeWeather","ps_5_0",f) &&
