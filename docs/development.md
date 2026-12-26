@@ -153,6 +153,40 @@ the replay decoder and shader without sampling a real weather event.
   `--measure-holds` measures 48 frames after warmup on the standard settled
   poses. Keep GPU timing runs separate from visual captures.
 
+### One fair-weather cumulus
+
+Run `python tests/isolated_clouds.py --case single-cu --render --body kerbin`
+after rebuilding the harness. The test appends `tests/single_cumulus.hlsl`
+to the shader for this case alone. One fixed cluster of thermals replaces
+the flight density shape on camera, lighting and shadow rays. The base
+is fixed at 900 m. Add `--case single-cu-flat --case single-cu-cone` for
+two smaller thermals. The standard, flat and cone cases have nominal
+layer depths of 1550, 420 and 810 m and liquid paths of 32, 10 and
+18 g/m² respectively. The depth drives growth and the width of the
+crown relative to the base. These fixtures do not model occurrence.
+
+Compare `single-cu` (calm) with `single-cu-east` (14 m/s throughout),
+`single-cu-east-shear` (14 to 19 m/s east) and `single-cu-north-shear`
+(14 to 19 m/s north). The low wind stretches the footprint by up to
+14% along the wind with reciprocal crosswind scaling. The difference
+between the synthetic winds shifts the crown by up to 27% of layer
+depth, increasing quadratically with height. These are visual controls.
+The hybrid annual replay stores winds at 850 and 250 hPa. Its upper
+wind cannot stand in for a shallow cloud's top wind.
+
+Add `--edge-strength 0 --edge-strength 0.5 --edge-strength 1` to compare
+the same cloud at three rim strengths. The default of zero preserves soft
+edges. Strength changes the density ramp, relative rim opacity and fine
+erosion. Each value compiles separately and writes an `edge-*` subfolder.
+The adjustable rim and diffuse skylight approximation are fixture-only.
+
+The six 1536 × 960 views include both profiles and use a fixed sun,
+140 steps and full resolution.
+For the flight budget, run the harness on the resulting `single-cu.asvr`
+with `--kerbin --single-cu --res 1536x960 --steps 32 --divisor 2` and a
+separate `--out-dir`. Check for horizontal streaks near the base and
+light leaking into the shaded side in profile.
+
 ### Comparing flight morphology
 
 Run the offscreen fixture once per body and variant. Keep the resolution,

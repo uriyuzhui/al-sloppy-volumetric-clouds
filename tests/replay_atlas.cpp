@@ -223,6 +223,8 @@ int main(int argc, char** argv) {
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
+    bool singleCu = false;
+    float edgeStrength = -1;
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool capeDetail = false, fullGrid = false;
@@ -241,6 +243,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
+        else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
+        else if (!strcmp(argv[ai], "--edge-strength")) {
+            char* end=nullptr;
+            EXPECT(ai+1<argc);
+            edgeStrength=(float)strtod(argv[++ai],&end);
+            EXPECT(end!=argv[ai] && !*end && edgeStrength>=0 && edgeStrength<=1);
+        }
         else if (!strcmp(argv[ai], "--towers-only")) { morphology = isolated = towersOnly = true; }
         else if (!strcmp(argv[ai], "--closure")) {
             char* end=nullptr;
@@ -284,6 +293,7 @@ int main(int argc, char** argv) {
     bool fullSuite = !leoOnly && !atlasOnly;
 
     Harness H;
+    EXPECT(edgeStrength<0 || singleCu);
     H.sky=isolated;
     EXPECT(H.init());
 
@@ -303,10 +313,19 @@ int main(int argc, char** argv) {
     }
     EXPECT(noiseSz == 128*128*128*4);
     char* shader = loadFile("GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl", &shaderSz);
-    size_t srcLen = (size_t)shaderSz + 64;
+    char* fixture = singleCu ? loadFile("tests/single_cumulus.hlsl") : nullptr;
+    char singleDefines[112]={};
+    if (singleCu) {
+        snprintf(singleDefines,sizeof singleDefines,
+                 "#define ASVC_SINGLE_CUMULUS 1\n#define ASVC_CU_EDGE %.9g\n",
+                 edgeStrength<0 ? 0.f : edgeStrength);
+    }
+    size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 64 + (fixture ? strlen(fixture) : 0);
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s",
-             towersOnly ? "#define ASVC_TOWER_FIXTURE 1\n" : "", shader);
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s",
+             singleCu ? singleDefines :
+             towersOnly ? "#define ASVC_TOWER_FIXTURE 1\n" : "", shader, fixture ? fixture : "");
+    free(fixture);
 
     char* snap = nullptr;
     bool isV2 = AsvrStream::isV2File(snapPath);
@@ -393,6 +412,26 @@ int main(int argc, char** argv) {
         snprintf(out,sizeof out,"%s/warm.rgba",outDir);
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };
+        if (singleCu) {
+            // All poses orbit the same thermal. Keep the light fixed in body space.
+            View views[]={{"front",300,22,0,24},{"quarter",550,20,40,24},
+                          {"profile",1370,5,90,24},{"back",480,18,170,24},
+                          {"reverse",1370,5,-90,24},{"top",4300,-38,15,24}};
+            for (auto v:views) {
+                Params cam=pose(v.height,v.pitch,v.yaw);
+                float a=v.yaw*.017453293f;
+                cam.camera[1]=3550*(1-cosf(a));
+                cam.camera[2]=-3550*sinf(a);
+                for (int j=0;j<3;j++) {
+                    cam.right[j]*=.435f/y;
+                    cam.up[j]*=.435f/y;
+                }
+                cam.sun[0]=.80f; cam.sun[1]=-.20f; cam.sun[2]=.5656854f;
+                snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
+                EXPECT(H.renderToFileAt(fbW,fbH,cam,axes,ut,v.settle,out,&ms,nullptr,true));
+            }
+            return 0;
+        }
         if (isolated) {
             View isolatedViews[]={{"base",300,12,50,16},{"side",1900,1,150,16},
                 {"bank",4500,-15,50,16},{"summit",kerbin?6800.f:9000.f,-4,kerbin?80.f:150.f,16},

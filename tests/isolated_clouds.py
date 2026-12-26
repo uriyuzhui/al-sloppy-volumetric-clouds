@@ -13,7 +13,7 @@ OUT = ROOT / ".build/runs/isolation"
 # Water paths are grid means in g/m². ASVR stores square roots in kg/m².
 # Cumulus is the residual low weight, including in mixed scenes.
 def column(low=0, mid=0, high=0, *, closed=0, open_cell=0, street=0,
-           base=900, top=1800, cape=0, connected=0, rain=0, wind=9,
+           base=900, top=1800, cape=0, connected=0, rain=0, wind=(9, 0), upper=(28, 9),
            liquid=0, ice=0):
     if min(closed, open_cell, street) < 0 or closed + open_cell + street > 1:
         raise ValueError("Invalid low regime mixture")
@@ -21,12 +21,18 @@ def column(low=0, mid=0, high=0, *, closed=0, open_cell=0, street=0,
         raise ValueError("Water path exceeds ASVR range")
     return {
         "layers": (low, mid, high, (liquid/1000)**.5),
-        "state": ((ice/1000)**.5, cape, .5+wind/64, .5),
+        "state": ((ice/1000)**.5, cape, .5+wind[0]/64, .5+wind[1]/64),
         "sem": (closed, open_cell, street, connected),
         "vert": (base/3000, top/4500, connected, int(high > 0)),
-        "aux": (.78, .59, .92, rain),
+        "aux": (.5+upper[0]/100, .5+upper[1]/100, .92, rain),
         "thermo": (.66, .67, .55, .5),
     }
+
+
+def thermal(top=2450, liquid=32, wind=(0, 0), upper=(0, 0)):
+    # Controlled base and crown velocities in m/s, east then north.
+    return column(.36, top=top, cape=.12 if top == 2450 else 0, liquid=liquid,
+                  wind=wind, upper=upper)
 
 
 CASES = {
@@ -40,6 +46,12 @@ CASES = {
     "cu-sparse": column(.27, liquid=16),
     "cu-mixed": column(.54, closed=.13, open_cell=.15, street=.06, liquid=27),
     "cu-developing": column(.36, top=2450, cape=.12, liquid=32),
+    "single-cu": thermal(),
+    "single-cu-flat": thermal(1320, 10),
+    "single-cu-cone": thermal(1710, 18),
+    "single-cu-east": thermal(wind=(14, 0), upper=(14, 0)),
+    "single-cu-east-shear": thermal(wind=(14, 0), upper=(19, 0)),
+    "single-cu-north-shear": thermal(wind=(0, 14), upper=(0, 19)),
     "congestus": column(.54, top=4000, cape=.16, liquid=65),
     "altocumulus": column(mid=.44, liquid=31, ice=6),
     "altostratus": column(mid=.94, liquid=50, ice=28),
@@ -61,13 +73,23 @@ def write_scene(name, values):
     return path
 
 
-def render(exe, path, body, closure):
+def render(exe, path, body, closure, edge_strength=None):
     name = path.stem
     folder = OUT / body / (name if closure is None else f"{name}-{closure:g}")
     folder.mkdir(exist_ok=True, parents=True)
-    cmd = [exe, path, name, "--towers-only" if name == "towers" else "--isolated",
+    single = name.startswith("single-cu")
+    if single and edge_strength is not None:
+        folder = folder / f"edge-{edge_strength:g}"
+        folder.mkdir(exist_ok=True)
+    mode = "--single-cu" if single else "--towers-only" if name == "towers" else "--isolated"
+    size = (1536, 960) if single else (1280, 720)
+    cmd = [exe, path, name, mode,
            "--shader-cache", ROOT / ".build/shader_cache", "--out-dir", folder,
-           "--res", "1280x720"]
+           "--res", "%dx%d" % size]
+    if single:
+        cmd.extend(["--steps", "140", "--divisor", "1"])
+        if edge_strength is not None:
+            cmd.extend(["--edge-strength", str(edge_strength)])
     if body == "kerbin":
         cmd.append("--kerbin")
     if closure is not None:
@@ -76,11 +98,13 @@ def render(exe, path, body, closure):
         subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
     from PIL import Image
     poses = ["base", "side", "bank", "summit", "overhead", "ice"]
+    if single:
+        poses = ["front", "quarter", "profile", "back", "reverse", "top"]
     if name == "towers":
         poses.extend(f"cell{i:02d}" for i in range(12))
     for pose in poses:
         raw = (folder / (pose + ".rgba")).read_bytes()
-        Image.frombytes("RGBA", (1280, 720), raw).convert("RGB").save(folder / (pose + ".png"))
+        Image.frombytes("RGBA", size, raw).convert("RGB").save(folder / (pose + ".png"))
 
 
 if __name__ == "__main__":
@@ -90,7 +114,14 @@ if __name__ == "__main__":
     parser.add_argument("--body", choices=["kerbin", "rss", "both"], default="both")
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("--edge-strength", type=float, action="append",
+                        help="single-cu rim strength from 0 (soft) to 1 (sharp), repeat to compare")
     args = parser.parse_args()
+    if args.edge_strength:
+        if not args.render or not args.case or not all(x.startswith("single-cu") for x in args.case):
+            parser.error("--edge-strength requires --render and single-cu cases")
+        if any(not 0 <= x <= 1 for x in args.edge_strength):
+            parser.error("--edge-strength must be between 0 and 1")
     OUT = args.output.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     for name in args.case or CASES:
@@ -99,4 +130,5 @@ if __name__ == "__main__":
         if args.render:
             for body in (["kerbin", "rss"] if args.body == "both" else [args.body]):
                 for strength in ([0, .6, 1] if name == "closed" else [None]):
-                    render(args.exe, path, body, strength)
+                    for edge in args.edge_strength or [None]:
+                        render(args.exe, path, body, strength, edge)

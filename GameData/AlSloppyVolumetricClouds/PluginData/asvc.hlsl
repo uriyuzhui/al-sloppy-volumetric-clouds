@@ -1754,7 +1754,14 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         smoothstep(.10,.38,energy)*(1-smoothstep(.09,.14,d2));
 }
 
+#ifdef ASVC_SINGLE_CUMULUS
+float singleCumulus(float3 p, float depthKm, float fine, float cone);
+float3 singleCumulusLight(float3 c, float height, float sky, float tau, float day);
+#endif
 float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout Cell cell, float cone) {
+#ifdef ASVC_SINGLE_CUMULUS
+    return singleCumulus(p,parcel[1].x*(layer.y-layer.x)*.001,fine,cone)*parcel[2].x;
+#endif
     float4 w = parcel[0];
     if (h>=shellHeight()) return 0;
 #ifdef ASVC_REPLAY
@@ -2347,6 +2354,9 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     // A separate bank in the light path also dims that broad source.
     float3 c = ambient*sky*(1-.28*cast) + sunlight*scattering*(.34+.38*saturate(2*elev))*(1-.64*cast);
     c += float3(.087,.070,.048)*smoothstep(.14,.95,h)*exp(-.36*tau)*(1-warm);
+#ifdef ASVC_SINGLE_CUMULUS
+    c = singleCumulusLight(c,length(p)-eye.w,sky,tau,day);
+#endif
     // Diffuse return from a mixed land/ocean surface. Exposed bases
     // see the ground, while intervening cloud absorbs the return path.
     if (effects.y>0 && elev>0 && h>0 && h<.69 && tau>.14) {
@@ -3219,7 +3229,7 @@ Result Volume(Raster r) {
         // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
         // cloud models mid-zoom.
         float refFootprint = start * .00075;
-#ifndef ASVC_TOWER_FIXTURE
+#if !defined(ASVC_TOWER_FIXTURE) && !defined(ASVC_SINGLE_CUMULUS)
         farBlend = smoothstep(320000,1200000,start/style.x);
 #endif
         float4 distant = 0;

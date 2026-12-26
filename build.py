@@ -195,7 +195,7 @@ def build(args):
                'tests/check_sampling.py','tests/replay_atlas.cpp','tests/check_consistency.py',
                'tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
                'tests/check_advection.py','tests/check_semantics.py','tests/panels.py','tests/compare_cape.py',
-               'tests/profile_cape.py','tests/morphology.py','tests/isolated_clouds.py',
+               'tests/profile_cape.py','tests/morphology.py','tests/isolated_clouds.py','tests/single_cumulus.hlsl',
                'tools/asvr_pack.py','docs/development.md',
                'notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
