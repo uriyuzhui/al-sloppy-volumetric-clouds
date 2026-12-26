@@ -134,6 +134,12 @@ both planets at 1280 × 720. Each case starts a new process with the same
 camera sequence, sun, synthetic sky and ocean. Synthetic fields exercise
 the replay decoder and shader without sampling a real weather event.
 
+For CPU rendering, rebuild the harness and run
+`python tests/isolated_clouds.py --software --case cumulus --body kerbin`.
+This selects the D3D11 WARP software driver for both camera passes.
+It can take several minutes to compile and render. Use these frames for
+visual checks only. The harness rejects software benchmark runs.
+
 - Open cells, streets and cumulus share the same low fraction and heights.
   Only their semantic weights change. Compare `cu-mixed` against these to see
   66% cumulus with 13% closed, 15% open and 6% streets. Use `--output DIR`
@@ -169,6 +175,26 @@ Each centre supports two broad lobes with continuously varying rise,
 spread and offset. Indirect daylight softens shaded sides, with less
 fill at the base, in cast shadows and on bright surfaces. This is an
 approximation using the existing optical depth and sky probes.
+
+Replay weather modulation uses a physical length scale on Kerbin.
+Using the Earth angular frequency on the smaller body produces 60 m
+noise texels between weather anchors hundreds of metres apart. Changing the
+anchor positions from ray to ray can then stripe the cloud bases.
+
+To reproduce this issue, compare `sparse.rgba` and `mixed.rgba` from
+the following first-frame views before and after a sampling change.
+The harness also writes `scattered.rgba` and `mixed-flight.rgba`.
+The files contain raw RGBA8 pixels. Omit `--software` for hardware.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr cu --kerbin --cu-replay --software --steps 32 --divisor 1 --res 960x540 --out-dir .build/runs/cu-replay --shader-cache .build/shader_cache
+python tests/check_sampling.py --cu-replay .build/runs/cu-replay
+```
+
+The second command exports PNGs and measures vertical brightness
+reversals in the sparse underside crop. Use `--reference DIR` with the
+previous captures to compare both runs. Inspect the PNGs and the
+reported cloud footprint because losing a cloud can also reduce banding.
 
 Run `python tests/isolated_clouds.py --render --body kerbin --case cu-sparse --case cumulus --case cu-developing`.
 Alongside the usual views, these cases produce three vertical views

@@ -1,4 +1,4 @@
-"""Compare render.exe --sampling crops against a fixed 160-step, same-divisor run."""
+"""Compare render.exe --sampling sequences or replay_atlas.exe --cu-replay views."""
 from pathlib import Path
 import argparse
 import sys
@@ -47,11 +47,37 @@ def previous_pixels(scene, tick):
     return np.broadcast_arrays(359.5-(s+v*c)*focal, 639.5+u*focal)
 
 
+def cumulus_rows(folder):
+    # At this fixed camera, the red channel separates cloud from blue sky.
+    # Pool across 12 pixels, then measure vertical reversals over six rows.
+    # A smooth ramp contributes zero, even across a strong silhouette.
+    from PIL import Image
+    for name in ('sparse', 'scattered', 'mixed', 'mixed-flight'):
+        data = np.fromfile(folder / (name + '.rgba'), dtype='u1').reshape(540, 960, 4)
+        Image.fromarray(data[:, :, :3]).save(folder / (name + '.png'))
+        if name == 'sparse':
+            red = data[235:330, 222:738, 0]
+            rows = red.reshape(len(red), -1, 12).mean(2)
+            left = rows[3:-3] - rows[:-6]
+            right = rows[6:] - rows[3:-3]
+            reversal = (abs(left) + abs(right) - abs(left + right)) * .5
+            # Report occupied area too. A missing cloud would score perfectly.
+            print(folder, 'p95 %.2f p99 %.2f footprint %.1f%%' %
+                  (*np.percentile(reversal, [95, 99]), 100 * (red > 120).mean()))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('captures', type=Path, nargs='?', default=Path('.build'))
     ap.add_argument('--reference', type=Path, help='baseline capture directory')
+    ap.add_argument('--cu-replay', action='store_true',
+                    help='save 960x540 replay PNGs and measure stripes under the sparse cloud')
     args = ap.parse_args()
+    if args.cu_replay:
+        if args.reference:
+            cumulus_rows(args.reference)
+        cumulus_rows(args.captures)
+        return
     print('scene mode frame mae bias band99 contour95 edge temporal99')
     for scene in ('zoom_mid', 'fov_high', 'rotate_pitch'):
         truth = frames(args.reference or args.captures, scene, 'ref')

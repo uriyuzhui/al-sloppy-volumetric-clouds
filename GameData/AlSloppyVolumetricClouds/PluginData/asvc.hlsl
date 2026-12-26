@@ -1378,7 +1378,10 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics) {
 #ifdef ASVC_REPLAY
     earthSample(gn,orbit.y,layers,state);
     float3 gnAdv = geographic(flightAdvectLow(n));
-    float3 q = gnAdv*(6371.0/82.0);
+    // Weather anchors are hundreds of metres apart on both bodies.
+    // Keep their modulation in metres too. Using Earth's angular scale
+    // on Kerbin folds sub-step pockets into horizontal stripes.
+    float3 q = gnAdv*(min(eye.w,6371000.0)/82000.0);
     float4 field0 = noise3(q);
     float bank = field0.a-.5;
     float pockets = noise3(q.zxy*2.31+.14*(field0.abr-.5)).b-.5;
@@ -2067,7 +2070,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     mass = max(lobe,foundation)+.0225*overlap*overlap;
     if (mass < -.14) {
 #ifdef ASVC_REPLAY
-        return max(tower,solid*slab);
+        return max(tower,solid*slab*(1-weight));
 #else
         return tower;
 #endif

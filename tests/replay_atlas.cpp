@@ -50,9 +50,10 @@ struct Harness {
     int frameId=0;
     bool sky=false;
 
-    bool init() {
+    bool init(bool software) {
         D3D_FEATURE_LEVEL lvl;
-        CHECK(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
+        auto driver = software ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+        CHECK(D3D11CreateDevice(nullptr,driver,nullptr,0,nullptr,0,D3D11_SDK_VERSION,
                                 &device.p,&lvl,&ctx.p));
         D3D11_QUERY_DESC q={D3D11_QUERY_TIMESTAMP_DISJOINT,0};
         CHECK(device->CreateQuery(&q,&disjoint.p));
@@ -328,7 +329,7 @@ int main(int argc, char** argv) {
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
-    bool singleCu = false, cuField = false;
+    bool singleCu = false, cuField = false, cuReplay = false, software = false;
     uint32_t cuSeed=0;
     float cuLobes=0, cuDensity=0;
     float edgeStrength = -1;
@@ -352,6 +353,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
         else if (!strcmp(argv[ai], "--cu-field")) { morphology = isolated = cuField = true; }
+        else if (!strcmp(argv[ai], "--cu-replay")) { morphology = cuReplay = true; }
+        else if (!strcmp(argv[ai], "--software")) { software = true; }
         else if (!strcmp(argv[ai], "--cu-seed")) {
             char* end=nullptr;
             EXPECT(ai+1<argc);
@@ -425,8 +428,11 @@ int main(int argc, char** argv) {
     EXPECT(edgeStrength<0 || singleCu);
     EXPECT(!cuField || (!singleCu && !towersOnly));
     EXPECT(singleCu || (!cuSeed && !cuLobes && !cuDensity));
-    H.sky=isolated;
-    EXPECT(H.init());
+    EXPECT(!cuReplay || (kerbin && !isolated && !stormView));
+    EXPECT(!software || (morphology && !measureHolds && !runBench));
+    H.sky=isolated || cuReplay;
+    if (software) puts("CPU software rendering (WARP). Disregard frame timings.");
+    EXPECT(H.init(software));
 
     // Create tiny anchor texture for SetupEarth
     D3D11_TEXTURE2D_DESC td={};
@@ -543,7 +549,7 @@ int main(int argc, char** argv) {
         snprintf(out,sizeof out,"%s/warm.rgba",outDir);
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };
-        if (cuField) {
+        if (cuField || cuReplay) {
             // A single window can fall entirely inside an opening. Keep the
             // same synthetic weather and vary only the geographic frame.
             struct FieldView { const char* name; float lon,lat,height,pitch,yaw; };
@@ -551,7 +557,17 @@ int main(int argc, char** argv) {
                 {"over",0,0,12400,-90,0},{"north",42,38,12400,-90,0},
                 {"south",73,-41,12400,-90,0},{"road",0,0,110,15,65},
                 {"elevated",0,0,3100,-13,25}};
-            for (const auto& v:fieldViews) {
+            // First frame of earth_1962_1963.asvr. Keep the camera low to
+            // expose horizontal bands across the bottom edge of the bank.
+            const FieldView replayViews[]={
+                {"sparse",142.5f,16.5f,150,14,150},
+                {"scattered",110.5f,-16.5f,150,14,150},
+                {"mixed",9.5f,-28.5f,150,14,150},
+                {"mixed-flight",9.5f,-28.5f,2300,-8,150}};
+            auto views=cuReplay ? replayViews : fieldViews;
+            size_t count=(cuReplay ? sizeof replayViews : sizeof fieldViews)/sizeof(FieldView);
+            for (size_t i=0;i<count;i++) {
+                const auto& v=views[i];
                 // A geographic teleport can leave the camera pose identical.
                 // Signal a cut so no history or light volume crosses sites.
                 H.frameId += 10;
