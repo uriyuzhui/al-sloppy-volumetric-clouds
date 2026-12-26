@@ -3131,7 +3131,12 @@ Result Volume(Raster r) {
         // ray segment stays inside it. At radius >= eye.w the normalized tile
         // coordinate moves by at most stride / tile pitch in any direction.
         [branch] if (!mayLow && !mayMid && mayStorm && cell.energy>=0 && cell.energy<.10) {
-            float3 tilePos = normalize(p+d*(t+.5*stride))*(eye.w/(19500*style.x));
+            float3 midpoint = p+d*(t+.5*stride);
+#ifdef ASVC_REPLAY
+            // Match convection's tile frame. The rotation preserves arc length.
+            midpoint = flightAdvectLow(midpoint);
+#endif
+            float3 tilePos = normalize(midpoint)*(eye.w/(19500*style.x));
             float3 delta = abs(tilePos+float3(.39,.62,.12)-.5-cell.tile);
             mayStorm = max(delta.x,max(delta.y,delta.z)) + .5*stride/(19500*style.x) >= .499;
         }
