@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false;
-    bool runBench = false, capeMotion = false, warpBench = false, semantics = false;
+    bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool runAtlas = true;
     bool runTemporal = false;
     bool skipRef = false;
@@ -240,6 +240,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--cape-range")) { capeRange = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
@@ -673,7 +674,10 @@ int main(int argc, char** argv) {
             char path[256];
             snprintf(path, sizeof path, "%s/%s", dir, name);
             FILE* f=fopen(path,"wb");
-            if (f) { fwrite(buf,1,(size_t)RW*RH*4,f); fclose(f); }
+            if (!f) return false;
+            size_t bytes=(size_t)RW*RH*4;
+            size_t written=fwrite(buf,1,bytes,f);
+            return fclose(f)==0 && written==bytes;
         };
         auto compareBuf = [&](const uint8_t* a, const uint8_t* b, double& mae, double& p99) {
             static uint32_t hist[256];
@@ -792,12 +796,13 @@ int main(int argc, char** argv) {
                 {"grazing450",450,0,-12,82710}, {"grazing800",800,0,-12,82710}
             };
             const float halfY=.57735027f, halfX=halfY*RW/RH;
-            if (capeMotion) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
+            if (capeMotion && !capeRange) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
             for (const auto& sc:tracks) {
+                if (capeRange && strcmp(sc.name,"spin")) continue;
                 const bool sweep=!strcmp(sc.name,"sweep"), turn=!strcmp(sc.name,"turn");
                 const bool pivot=!strcmp(sc.name,"arc") || !strcmp(sc.name,"spin");
                 if (!capeMotion && !sweep && !turn && !pivot) continue;
-                auto pose=[&](int tick) {
+                auto pose=[&](int tick, float pivotArm=110000.f) {
                     float yaw=sc.yaw*(tick-19)*.017453293f, pitch=sc.pitch*.017453293f;
                     float sy=sinf(yaw),cy=cosf(yaw),sp=sinf(pitch),cp=cosf(pitch);
                     // Cross the 3x3/2x2 boundary in both directions, with a
@@ -808,7 +813,7 @@ int main(int argc, char** argv) {
                                            360,340,330,350,300,310,330,260,150,0};
                         for (int j=tick+1;j<20;j++) z-=delta[j];
                     }
-                    float arm=pivot ? 110000.f : 0.f;
+                    float arm=pivot ? pivotArm : 0.f;
                     return Params{{6371000+sc.height-arm*sp,-arm*cp*cy,z-arm*cp*sy,6371000},
                         {0,-sy*halfX,cy*halfX,.1f},{cp*halfY,-sp*cy*halfY,-sp*sy*halfY,3000000},
                         {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
@@ -816,6 +821,26 @@ int main(int argc, char** argv) {
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
                 H.frameId+=10;
+                if (capeRange) {
+                    // Hold UT, FOV and aim fixed. Traverse 25 to 185 km and
+                    // back, then hold for history recovery. Capture every pose
+                    // for matched shader comparisons, separate from profiling.
+                    for (int i=-56;i<=40;i++) {
+                        int step=i<0 || i>32 ? 0 : 16-abs(i-16);
+                        int km=25+10*step;
+                        renderFrame(pose(19,km*1000.f),axes,nullptr);
+                        EXPECT(renderer.lastId==H.frameId);
+                        if (i<0) continue;
+                        uint8_t* pixels=nullptr;
+                        EXPECT(readFrame(&pixels));
+                        char file[64];
+                        snprintf(file,sizeof file,"range_%02d_%03dkm.rgba",i,km);
+                        EXPECT(saveBuf(file,pixels));
+                        free(pixels);
+                    }
+                    free(src); free(snap); free(shader); free(noise);
+                    return 0;
+                }
                 int changes=0, lastStride=0;
                 double times[16]={};
                 // Keep the trajectory clock identical across cold bake budgets.

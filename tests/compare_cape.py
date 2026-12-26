@@ -1,5 +1,6 @@
-"""Make a labeled, native-scale comparison from two --cape-motion capture directories."""
+"""Compare two 1440p Cape motion or range captures at native scale."""
 import argparse
+import csv
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +72,44 @@ def worst_tile(delta):
     return np.s_[i*180:(i+1)*180, j*320:(j+1)*320]
 
 
+def compare_range(before, after, output):
+    """Find large local errors and changes in those errors during the same camera move."""
+    output.mkdir(parents=True, exist_ok=True)
+    previous = None
+    scores = []
+    with (output / "range.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["tick", "arm_km", "mae", "peak", "pixels_over_8", "tile_mae", "temporal_mae"])
+        for tick in range(41):
+            km = 25 + 10 * max(0, 16 - abs(tick - 16))
+            track, state = f"range_{tick:02}", f"{km:03}km"
+            a, b = read(before, track, state), read(after, track, state)
+            delta = np.subtract(b, a, dtype=np.int16)
+            diff = np.abs(delta)
+            tile = worst_tile(diff)
+            score = diff[tile].mean()
+            # Subtract the control's own motion before measuring frame-to-frame error.
+            change = np.abs(delta - previous) if previous is not None else np.zeros_like(delta)
+            temporal = change.mean()
+            previous = delta
+            writer.writerow([tick, km, diff.mean(), diff.max(), (diff.max(axis=2) > 8).sum(), score, temporal])
+            scores.append((score, temporal, tick, km, tile, worst_tile(change)))
+    rows = []
+    for label, frames in [("Out", scores[:17]), ("Back", scores[17:33]), ("Hold", scores[33:])]:
+        _, _, tick, km, tile, _ = max(frames, key=lambda row: row[0])
+        rows.append((label, tick, km, tile))
+    _, _, tick, km, _, tile = max(scores[1:], key=lambda row: row[1])
+    rows += [("Change", tick-1, scores[tick-1][3], tile), ("Change", tick, km, tile)]
+    crops = []
+    for label, tick, km, tile in rows:
+        a, b = [read(folder, f"range_{tick:02}", f"{km:03}km")[tile].copy() for folder in (before, after)]
+        diff = np.minimum(255, 4*np.abs(np.subtract(a, b, dtype=np.int16))).astype(np.uint8)
+        crops.append((f"{label}  /  {tick}\n{km} km", [a, b, diff]))
+    panel(output / "range.png", "Cape   /   Camera distance and reversal",
+          "1440p   |   1:1 worst tiles per leg, then peak change pair   |   frame and camera arm length",
+          ["Control", "Candidate", "Absolute RGB difference  /  4x"], crops)
+
+
 def report(before, after, logs, output):
     old, new = (timings(path, show_passes=True) for path in logs)
     if old.keys() != new.keys():
@@ -128,9 +167,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("before", "after", "output"):
         ap.add_argument(name, type=Path)
-    ap.add_argument("--logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
-                    help="also compare two complete --cape-motion logs")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                      help="also compare two complete --cape-motion logs")
+    mode.add_argument("--cape-range", action="store_true", help="compare two --cape-range captures")
     args = ap.parse_args()
+    if args.cape_range:
+        compare_range(args.before, args.after, args.output)
+        raise SystemExit(0)
     if args.logs:
         report(args.before, args.after, args.logs, args.output)
     compare(args.before, args.after, args.output / "above_deck.png", [

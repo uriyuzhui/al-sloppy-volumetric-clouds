@@ -193,6 +193,21 @@ differ, `settled_changes.png` shows the four most affected tracks with
 for local changes even when the whole-frame average is small. Repeat on
 an idle GPU before interpreting small timing differences.
 
+To check distance transitions, run the following capture with each shader,
+changing the tag from `before` to `after` for the second run.
+
+    .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr before --cape-range --res 2560x1440 --steps 32 --divisor 2 --shader-cache .build/shader_cache
+    python tests/compare_cape.py .build/runs/before/replay .build/runs/after/replay .build/runs/comparison --cape-range
+
+The camera arm travels from 25 to 185 km and back in 10 km steps with
+fixed aim, FOV and simulation time. Eight held frames follow. Each run
+writes 41 RGBA frames (about 577 MiB). Use `--cape-motion` for timings,
+since this sweep reads back every frame. In `range.csv`, temporal MAE
+measures the change in signed candidate-minus-control RGB error between
+successive frames. It includes differences in moving detail. Check the
+paired crops in `range.png` for visible jumps and inspect the full frames
+when the worst region moves.
+
 ### Isolating the cost of fresh rays
 
 Run the optional Cape probes on an idle GPU with the annual replay, noise
