@@ -54,7 +54,7 @@ struct Params {
     float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair
     // Stored-field volumes, written on the render thread only (C# never submits these).
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
-    float fieldInfo[4];  // reserved for future field passes
+    float replayShells[4]; // low, middle and high deck altitudes in body metres
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -565,7 +565,8 @@ struct Renderer {
             && dt>-.002f && dt<.002f && p.style[0]==q.style[0] && p.style[1]==q.style[1]
             && !memcmp(p.effects,q.effects,sizeof p.effects)
             && !memcmp(p.options,q.options,sizeof p.options) && !memcmp(p.layer,q.layer,sizeof p.layer)
-            && !memcmp(p.target,q.target,sizeof p.target);
+            && !memcmp(p.target,q.target,sizeof p.target)
+            && !memcmp(p.replayShells,q.replayShells,sizeof p.replayShells);
     }
 
     // During a KSP camera orbit the eye moves opposite to the change
@@ -1047,6 +1048,15 @@ struct Renderer {
             pending=earth->schedule;
             if (!earth->record(ctx.p,*request,pending,step)) request=nullptr;
         } else request=nullptr;
+        // SubmitEarth has three unused row padding values. Legacy clients
+        // supply zeros. Keep the public frame prefix and matrix layout intact.
+        if (request && earth->replayMode) {
+            const auto& a=request->axes;
+            bool custom=a[0][3]>0 && a[0][3]<a[1][3] && a[1][3]<a[2][3] && a[2][3]<=50000;
+            p.replayShells[0]=custom ? a[0][3] : 3000.f;
+            p.replayShells[1]=custom ? a[1][3] : 11500.f;
+            p.replayShells[2]=custom ? a[2][3] : 22000.f;
+        }
         bool previewEarth=request && step.first==asvc_weather::Schedule::preview;
         bool earthReset = usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse;
         if (earthReset) {
@@ -1101,16 +1111,20 @@ struct Renderer {
                         double sL=0.0;
                         stepWindQuatD(camGn,gE,gN,uL,vL,dtSim,nextWindQ[0],&sL);
                         stepWindQuatD(camGn,gE,gN,uM,vM,dtSim,nextWindQ[1],nullptr);
-                        nextWindAccum += sL * fabs(dtSim);
+                        // Angular advection follows the source Earth grid. Reprojection
+                        // and light-field invalidation use metres on the target body.
+                        double metres = p.camera[3]/6371000.0;
+                        nextWindAccum += sL * fabs(dtSim) * metres;
                         double vg[3]={
                             (gE[0]*uL+gN[0]*vL)*dtSim,
                             (gE[1]*uL+gN[1]*vL)*dtSim,
                             (gE[2]*uL+gN[2]*vL)*dtSim
                         };
+                        for (double& v : vg) v *= metres;
                         liveGb.flightDelta[0]=(float)(request->axes[0][0]*vg[0]+request->axes[1][0]*vg[1]+request->axes[2][0]*vg[2]);
                         liveGb.flightDelta[1]=(float)(request->axes[0][1]*vg[0]+request->axes[1][1]*vg[1]+request->axes[2][1]*vg[2]);
                         liveGb.flightDelta[2]=(float)(request->axes[0][2]*vg[0]+request->axes[1][2]*vg[1]+request->axes[2][2]*vg[2]);
-                        flightDeltaMag=(float)(sL * fabs(dtSim));
+                        flightDeltaMag=(float)(sL * fabs(dtSim) * metres);
                         liveGb.flightDelta[3]=flightDeltaMag;
                     }
                 }

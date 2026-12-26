@@ -294,6 +294,8 @@ def main() -> int:
                 print(f'ERROR: replay snapshot not found: {snap}', file=sys.stderr)
                 results.append(('replay', 1, 0.0))
             else:
+                run_gpu('kerbin', [replay_exe, str(snap), args.tag, '--kerbin',
+                                   '--out-dir', str(out_dir / 'replay'), *cache_flags], 'kerbin.log')
                 replay_out = out_dir / 'replay'
                 cmd = [
                     replay_exe, str(snap), args.tag, '--all',

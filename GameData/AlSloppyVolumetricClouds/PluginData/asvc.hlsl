@@ -3,6 +3,7 @@ cbuffer Frame : register(b0) {
     float4 eye, dx, dy, look, sun, layer, style, options, effects, target;
     float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit, foregroundFX;
     float4 lightEast, lightNorth, lightUp, lightInfo; // tangent-radial lighting volume
+    float4 replayShells; // configured low, middle, high shell altitudes (m)
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -1238,7 +1239,7 @@ float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4
     float cosV = max(.28, abs(dot(n, d)));
     float3 vTan = d - n * dot(d, n);
     float spanKm = min(dispKm / cosV, 26.0);
-    float3 vStep = geographic(vTan) * (spanKm / (6371.0 * 4.0));
+    float3 vStep = geographic(vTan) * (spanKm / ((eye.w / 1000.0) * 4.0));
     float3 cur = gn - vStep * 4.0;
     float prevH = 0, prevZ = 1.0, hitT = 1.0;
     bool hit = false;
@@ -1274,10 +1275,9 @@ float3 rayleighTrans(float hKm, float e, out float earthVis) {
         M_a = exp(-hKm * (1.0 / 2.2)) * min(am, 18.0);
         earthVis = 1.0;
     } else {
-        float zMin = hKm - 3185.5 * e * e; // exact h - 0.5 * R_earth * e^2 (km)
-        // Earth's effective opaque tropospheric cloud/haze horizon; upper edge 2.6 km < hKmL (2.8 km)
-        // guarantees C0 continuity earthVis(0-) == 1.0 == earthVis(0+) for all 3 shells!
-        earthVis = smoothstep(0.4, 2.6, zMin);
+        float zMin = hKm - (eye.w / 2000.0) * e * e; // tangent altitude in body kilometres
+        // Keep the effective horizon below the low deck on smaller bodies.
+        earthVis = smoothstep(min(.4, .2*hKm), min(2.6, hKm), zMin);
         float zC = max(0.4, zMin);
         M_R = max(0.0, 2.0 * exp(-zC * (1.0 / 8.4)) - exp(-hKm * (1.0 / 8.4))) * 34.5;
         M_a = max(0.0, 2.0 * exp(-zC * (1.0 / 2.2)) - exp(-hKm * (1.0 / 2.2))) * 18.0;
@@ -1311,7 +1311,7 @@ void replayReliefLight(float3 gn, float3 sunGeo, float e, float foot, float reli
     float3 gE = normalize(cross(gn, float3(0, 1, 0)) + float3(0, 0, 1e-5));
     float3 gN = cross(gE, gn);
     float dM = clamp(foot * 1.05, 650.0, 12000.0);
-    float dA = dM / 6371000.0;
+    float dA = dM / eye.w;
     float hC = replaySmoothHeight(gn, foot, chW, layerIdx);
     float hE = replaySmoothHeight(normalize(gn + gE * dA), foot, chW, layerIdx);
     float hN = replaySmoothHeight(normalize(gn + gN * dA), foot, chW, layerIdx);
@@ -1328,7 +1328,7 @@ void replayReliefLight(float3 gn, float3 sunGeo, float e, float foot, float reli
         float tanE = max(.032, max(0.0, e) / max(.20, stLen));
         float stepM = clamp(foot * 2.1, 2400.0, 14000.0);
         [loop] for (int k = 0; k < 5; k++) {
-            float4 sTap = replayAtlasRaw(normalize(gn + sDir * (stepM / 6371000.0)), max(foot, stepM * .20), layerIdx);
+            float4 sTap = replayAtlasRaw(normalize(gn + sDir * (stepM / eye.w)), max(foot, stepM * .20), layerIdx);
             float hTap = dot(sTap, chW);
             float hRay = h0Raw + (stepM / max(2200.0, rEff)) * tanE;
             float occ = saturate((hTap - hRay) * 2.25);
@@ -2472,9 +2472,9 @@ Result Orbit(Raster r) {
     o.guide.x=z;
     float span = layer.y-layer.x;
     float midHeight = layer.x+1.04*span;
-    // Cinematic Earth cloud altitudes: Low 3.0 km, Mid 11.5 km, High/Hurricane tops 22.0 km (+ 2 km margin!)
-    float replayHigh = max(iceHeight(), 22000.0);
-    float2 upper = crossings(p, d, eye.w + max(replayHigh, 24000.0));
+    // Leave room for relief above the highest shell.
+    float replayHigh = replayShells.z > 0 ? replayShells.z : 22000.0;
+    float2 upper = crossings(p, d, eye.w + max(iceHeight(), replayHigh + 2000.0));
     float iceT = upper.x>0 ? upper.x : upper.y;
     if (iceT<=0) return o;
     float surface = surfaceDistance(p,d,z);
@@ -2496,9 +2496,9 @@ Result Orbit(Raster r) {
     // heightfield shadows, inter-layer parallax shadows, and physical Rayleigh-red terminator lighting!
 #ifdef ASVC_EARTH
     [branch] if (temporal.w>0 && isReplay()) {
-        float hLow  = 3000.0;       // 3.0 km (marine Sc, trade cumulus, polar stratus)
-        float hMid  = 11500.0;      // 11.5 km (sweeping fronts, altostratus, storm rainbands)
-        float hHigh = replayHigh;   // 22.0 km (jet-stream cirrus, hurricane eyewalls & overshooting CDOs!)
+        float hLow = replayShells.x;
+        float hMid = replayShells.y;
+        float hHigh = replayHigh;
         float3 sunGeo = geographic(sun.xyz);
         float muRay = dot(d, sun.xyz);
 
@@ -2515,7 +2515,9 @@ Result Orbit(Raster r) {
                 float grazingS = 1.0 - smoothstep(.055, .20, abs(dot(nS, d)));
                 float footS = tS * pixel * lerp(sqrt(pathS), pathS * .85, smoothstep(1.8, 5.5, pathS));
                 float4 chW = sh == 0 ? float4(.22, 0, 0, .78) : (sh == 1 ? float4(0, .24, 0, .76) : float4(0, 0, .16, .84));
-                float dispKm = sh == 0 ? 3.6 : (sh == 1 ? 7.0 : 11.5);
+                float reference = sh == 0 ? 3000.0 : (sh == 1 ? 11500.0 : 22000.0);
+                float deckScale = hShell / reference;
+                float dispKm = (sh == 0 ? 3.6 : (sh == 1 ? 7.0 : 11.5)) * deckScale;
                 float3 gnS;
                 float4 sS = replayPOM(geographic(nS), nS, d, footS, dispKm, chW, sh, gnS);
                 float limbFade = smoothstep(.02, .12, abs(dot(nS, d)));
@@ -2534,7 +2536,7 @@ Result Orbit(Raster r) {
                 if (aS > .003) {
                     float hKmBase = sh == 0 ? 2.8 : (sh == 1 ? 9.5 : 16.0);
                     float hKmSpan = sh == 0 ? 1.0 : 2.5;
-                    float hKm = hKmBase + hKmSpan * sS.a;
+                    float hKm = (hKmBase + hKmSpan * sS.a) * deckScale;
                     float earthVis;
                     float3 sunCol = rayleighTrans(hKm, eS, earthVis);
                     float skyVisLo = sh == 0 ? -.045 : (sh == 1 ? -.060 : -.072);
@@ -2553,7 +2555,7 @@ Result Orbit(Raster r) {
                         float relHi = sh == 0 ? 5200.0 : (sh == 1 ? 8000.0 : 10800.0);
                         float footHi = sh == 0 ? 3200.0 : (sh == 1 ? 3400.0 : 3600.0);
                         float reliefM = lerp(relLo, relHi, smoothstep(sh == 2 ? 550.0 : 500.0, footHi, footS));
-                        replayReliefLight(gnS, sunGeo, eS, footS, reliefM, chW, sh, grazingS, slopeS, selfSh);
+                        replayReliefLight(gnS, sunGeo, eS, footS, reliefM * deckScale, chW, sh, grazingS, slopeS, selfSh);
                         slopeS = (slopeS >= 0 ? slopeS : slopeS * edgeClean) * reliefW;
                         selfSh *= reliefW * edgeClean;
                     }
@@ -2659,7 +2661,8 @@ Result Orbit(Raster r) {
         // Limb atmospheric scatter blend (crisp lit Rayleigh limb + smooth terminator fade!)
         float closest = -dot(p, d);
         float3 tangent = p + d * closest;
-        float altitudeMin = length(tangent) - eye.w;
+        // Preserve the apparent width of the orbital atmospheric fringe.
+        float altitudeMin = (length(tangent) - eye.w) * (6371000.0 / eye.w);
         [branch] if (closest > 0 && altitudeMin < 67000 && altitudeMin > -160000
                      && surface > closest - 1600000 && z > max(1000, closest * .38) * dot(look.xyz, d)) {
             float eA = dot(normalize(tangent), sun.xyz);
@@ -3646,7 +3649,7 @@ float4 GlobalAtlas(Raster r) : SV_Target {
     float3 gE = normalize(cross(gn, float3(0,1,0)) + float3(0,0,1e-5));
     float3 gN = cross(gE, gn);
     float dM = clamp(foot * 1.15, 3500.0, 18000.0);
-    float dA = dM / 6371000.0;
+    float dA = dM / 6371000.0; // Earth-grid diagnostic
     float3 sunDir = normalize(gn * .78 - gE * .45 + gN * .42);
     float h0 = s.a * .70 + max(s.r, s.g) * .30;
     float4 sE = replayAtlasRaw(normalize(gn + gE * dA), foot, 0);

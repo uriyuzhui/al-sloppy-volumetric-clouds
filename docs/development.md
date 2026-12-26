@@ -239,3 +239,13 @@ measures the 99th percentile change in residual after reprojection to the previo
 camera, excluding newly visible pixels. Frame zero has no predecessor.
 These are diagnostic proxies. Inspect matched crops for edge displacement,
 blur and noise before interpreting a lower score as an improvement.
+
+## Shared Kerbin and RSS replay
+
+Run `python build.py --ksp "<KSP_DIR>" --replay .build/replay/earth_1962_1963.asvr` to stage a local `dist/replay/GameData` with both profiles enabled. Add `--install` only for the intended KSP copy. The standard ZIPs contain no weather data. The two profiles share the existing replay shader variant and cache.
+
+After building the replay harness, run `.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr kerbin --kerbin --shader-cache .build/shader_cache`. It checks a fixed-weather return to nadir, 40 held frames, deck-height sensitivity and a scaled globe capture. Review the raw 1280×720 RGBA captures in `.build/runs/kerbin/replay`. Also check the camera reversal in a real stock flight at 160 km, since offscreen depth lacks KSP terrain.
+
+The source grid, wind advection and synthetic texture frequencies use Earth coordinates. The actual planet radius determines shell intersections, relief, optical horizon and local motion in metres. SubmitEarth carries the three deck heights in the padding column of the geographic basis. Zero padding retains the RSS defaults. The Kerbin longitude fit used one-degree cell centres, cosine latitude weighting, stock PQS elevation above sea level and the RSS biome ocean mask. Scanning integer longitudes gave 59.4% agreement at +174° versus 51.7% at zero. This is a global fit, not a local coastline match.
+
+In stock forward flight with MSAA off, automatic orientation uses the inverted vertical ray basis. A nonzero `flipY` still overrides automatic selection. Map, menu, RSS and multisampled paths retain their existing selection.
