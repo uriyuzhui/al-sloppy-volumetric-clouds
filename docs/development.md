@@ -166,8 +166,48 @@ pass the directories containing the raw frames to the comparison script.
 
 The grids show 1:1 crops of the 320 x 180 block with the largest remaining
 mean RGB error relative to the candidate's settled frame. Each row uses
-identical coordinates across all three columns. Include titles, row and
+identical coordinates across the four motion columns. The fast motion grid
+includes the 5.6 km low flight at 101 m/frame. Include titles, row and
 column labels and explain units and amplification on all new comparisons.
+
+Append `--logs before.log after.log` to compare two complete annual replay
+runs captured with the same settings. The table sorts by candidate GPU p95
+over ticks 4 through 19 and pairs total mean, total p95, mean march time
+and moving-to-settled p99 RGB error. The last column measures mean absolute
+RGB change between settled endpoints on a 0–255 scale. When settled frames
+differ, `settled_changes.png` shows the four most affected tracks with
+8× absolute differences alongside the original crops. Inspect the crops
+for local changes even when the whole-frame average is small. Repeat on
+an idle GPU before interpreting small timing differences.
+
+### Isolating the cost of fresh rays
+
+Run the optional Cape probes on an idle GPU with the annual replay, noise
+and replay executable in `.build`. Choose a fresh output directory.
+
+    python tests/profile_cape.py --output .build/runs/cape_profile
+
+Use `--probes lighting refine` for a subset. Each probe compiles an isolated
+copy of the production shader and runs the full motion path to preserve the
+wind and camera history. Cold compilation can take several minutes per probe.
+The shader cache persists. Temporary shaders and raw frames are discarded.
+The script renders the unchanged shader first and last to expose timing drift.
+
+| Probe | Work removed or substituted |
+| --- | --- |
+| optical | Fixed optical depth of one and zero remote occlusion for direct light rays. The light volume bake, skylight and ground return remain enabled. |
+| lighting | Constant radiance in place of per-hit lighting, including direct optical rays |
+| refine | One density evaluation instead of additional entry and interior probes |
+| detail | Coarse density on the primary ray, including its refinement samples |
+| weather | Linear weather interpolation between ray endpoints, with no interior weather probes on the primary ray |
+| wind | Identity low and middle rotations in density and convection, leaving weather advection active |
+
+Read `profile.csv` alongside the labelled settled crops and raw timing logs.
+Positive `march_saved_ms` means a lower mean march time than the initial
+reference over ticks 4–19. Compare the repeat row to judge run-to-run drift.
+These diagnostics change shader compilation and may change density, early
+termination, shadow work and the image. Their savings overlap. Use the results
+to prioritize experiments and measure any proposed optimization separately.
 
 ## Sampling diagnostics
 
