@@ -216,6 +216,7 @@ struct BlendLoOut {
     float4 a : SV_Target0;
     float4 b : SV_Target1;
     float4 c : SV_Target2;
+    float2 moisture : SV_Target3; // live only, humidity and normalized precipitation
 };
 
 BlendOut BlendReplayHi(Raster r) {
@@ -326,6 +327,10 @@ BlendLoOut BlendReplayLo(Raster r) {
     o.a = lerp(st0, st1, t);
     o.b = float4(lerp(v0L.rgb, v1L.rgb, t), lerp(v0H, v1H, t));
     o.c = float4(saturate(velL / 64.0 + .5), saturate(velH / 120.0 + .5));
+    float2 rainA = replayAux0.SampleLevel(wrapLinear,uv0L,0).ba;
+    float2 rainB = replayAux1.SampleLevel(wrapLinear,uv1L,0).ba;
+    o.moisture = hasAux ? lerp(float2(rainA.x,rainA.y*rainA.y),
+                               float2(rainB.x,rainB.y*rainB.y),t) : 0;
     return o;
 }
 #endif
@@ -1423,6 +1428,18 @@ float4 earthWeather(float3 n, out float4 profile) {
     profile.w = saturate(w2+.6*w1);
     float baseR = (baseM-layer.x)/(layer.y-layer.x);
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
+    // Live t23 holds the blended low-level moisture pair. Restrict
+    // nimbostratus to humid, precipitating overlaps of the two decks.
+    // Follow the replay's fronts without filling regional clear slots.
+    float2 moisture = replayAux0.SampleLevel(wrapLinear,ruv,0).rg;
+    float wetBand = smoothstep(.04,.55,moisture.y)*smoothstep(.54,.88,moisture.x)
+                  * smoothstep(.18,.62,min(lowR,midR))*saturate(midSupport);
+    float shield = wetBand*(1-smoothstep(.22,.72,state.y))
+                 *smoothstep(-.38,.25,bank+.52*pockets);
+    profile.y = lerp(profile.y,1,shield);
+    profile.x *= 1+.22*shield;
+    coverR += (1-coverR)*shield*.61;
+    upperR += (1-upperR)*shield*.55;
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);

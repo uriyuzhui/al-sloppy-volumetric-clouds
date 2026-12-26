@@ -50,6 +50,7 @@ struct EarthProvider {
     Ref<ID3D11RasterizerState> scissors;
     Ref<ID3D11PixelShader> generate;
     Ref<ID3D11PixelShader> blendHi, blendLo;
+    Target flightAux; // humidity and precipitation at live replay time
     Target blended[4], blendedVel; // ASVR v2 live pre-blended maps + combined velocity (t25)
     Target bakeBlended[4], bakeBlendedVel; // ASVR v2 pinned-epoch bake maps + velocity
     UINT blendHiW=0, blendHiH=0, blendLoW=0, blendLoH=0;
@@ -234,6 +235,7 @@ struct EarthProvider {
             !blended[2].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !blended[1].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !blended[3].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !flightAux.create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8_UNORM) ||
             !blendedVel.create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !bakeBlended[0].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !bakeBlended[2].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
@@ -425,8 +427,8 @@ struct EarthProvider {
 
         D3D11_VIEWPORT vpLo={0,0,(float)blendLoW,(float)blendLoH,0,1};
         ctx->RSSetViewports(1,&vpLo);
-        ID3D11RenderTargetView* outLo[]={dst[1].write.p,dst[3].write.p,dstVel.write.p};
-        ctx->OMSetRenderTargets(3,outLo,nullptr);
+        ID3D11RenderTargetView* outLo[]={dst[1].write.p,dst[3].write.p,dstVel.write.p,dst==blended ? flightAux.write.p : nullptr};
+        ctx->OMSetRenderTargets(dst==blended ? 4 : 3,outLo,nullptr);
         ctx->PSSetShader(blendLo.p,nullptr,0);
         ctx->Draw(3,0);
 
@@ -506,7 +508,7 @@ struct EarthProvider {
             ctx->PSSetShaderResources(12,4,active);
             ID3D11ShaderResourceView* activeExtra[]={blended[2].read.p,blended[3].read.p};
             ctx->PSSetShaderResources(18,2,activeExtra);
-            ID3D11ShaderResourceView* dyn[]={nullptr,nullptr,nullptr,nullptr,blendedVel.read.p};
+            ID3D11ShaderResourceView* dyn[]={nullptr,nullptr,flightAux.read.p,nullptr,blendedVel.read.p};
             ctx->PSSetShaderResources(21,5,dyn);
         } else {
             ID3D11ShaderResourceView* pair[]={
