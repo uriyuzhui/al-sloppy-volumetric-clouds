@@ -135,8 +135,15 @@ camera sequence, sun, synthetic sky and ocean. Synthetic fields exercise
 the replay decoder and shader without sampling a real weather event.
 
 - Open cells, streets and cumulus share the same low fraction and heights.
-  Only their semantic weights change. The congestus case raises the low top
-  and increases the packed CAPE input.
+  Only their semantic weights change. Compare `cu-mixed` against these to see
+  66% cumulus with 13% closed, 15% open and 6% streets. Use `--output DIR`
+  to preserve a baseline. The sparse and developing cases also vary supply.
+- Give the fixture helper column water paths in g/m². For the 1962–63 annual
+  replay, area-weighted liquid path percentiles 10/50/90 are about 6/27/48
+  for cumulus-leading grid cells with 45–55% low cover and under 10% in each
+  upper layer. Compare `cu-thin`, `cumulus` and `cu-wet` at these values.
+  Only water changes, so the orbital support mask can also respond. The
+  synthetic cases are controlled probes, not observed vertical profiles.
 - The rain shield needs overlapping layers. Compare it to `dry-control`,
   which differs only in precipitation. The towers-only shader keeps the
   low input for convective energy and hides the supporting deck in both

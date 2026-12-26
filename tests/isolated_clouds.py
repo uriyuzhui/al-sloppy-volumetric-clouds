@@ -10,12 +10,18 @@ import asvr_pack
 
 np = asvr_pack._ensure_np()
 OUT = ROOT / ".build/runs/isolation"
-# Only one low regime weight is nonzero. Cumulus is the residual weight.
+# Water paths are grid means in g/m². ASVR stores square roots in kg/m².
+# Cumulus is the residual low weight, including in mixed scenes.
 def column(low=0, mid=0, high=0, *, closed=0, open_cell=0, street=0,
-           base=900, top=1800, cape=0, connected=0, rain=0, wind=9):
+           base=900, top=1800, cape=0, connected=0, rain=0, wind=9,
+           liquid=0, ice=0):
+    if min(closed, open_cell, street) < 0 or closed + open_cell + street > 1:
+        raise ValueError("Invalid low regime mixture")
+    if not (0 <= liquid <= 1000 and 0 <= ice <= 1000):
+        raise ValueError("Water path exceeds ASVR range")
     return {
-        "layers": (low, mid, high, .62 if low or mid else 0),
-        "state": (.55 if high else 0, cape, .5+wind/64, .5),
+        "layers": (low, mid, high, (liquid/1000)**.5),
+        "state": ((ice/1000)**.5, cape, .5+wind/64, .5),
         "sem": (closed, open_cell, street, connected),
         "vert": (base/3000, top/4500, connected, int(high > 0)),
         "aux": (.78, .59, .92, rain),
@@ -25,17 +31,22 @@ def column(low=0, mid=0, high=0, *, closed=0, open_cell=0, street=0,
 
 CASES = {
     "clear": column(),
-    "closed": column(.94, closed=1, base=450, top=1350),
-    "open": column(.54, open_cell=1),
-    "streets": column(.54, street=1),
-    "cumulus": column(.54),
-    "congestus": column(.54, top=4000, cape=.16),
-    "altocumulus": column(mid=.44),
-    "altostratus": column(mid=.94),
-    "cirrus": column(high=.75),
-    "dry-control": column(.69, .78, base=420, top=2000),
-    "rain-shield": column(.69, .78, base=420, top=2000, rain=1),
-    "towers": column(1, connected=1, cape=.95),
+    "closed": column(.94, closed=1, base=450, top=1350, liquid=55),
+    "open": column(.54, open_cell=1, liquid=27),
+    "streets": column(.54, street=1, liquid=27),
+    "cumulus": column(.54, liquid=27),
+    "cu-thin": column(.54, liquid=6),
+    "cu-wet": column(.54, liquid=48),
+    "cu-sparse": column(.27, liquid=16),
+    "cu-mixed": column(.54, closed=.13, open_cell=.15, street=.06, liquid=27),
+    "cu-developing": column(.36, top=2450, cape=.12, liquid=32),
+    "congestus": column(.54, top=4000, cape=.16, liquid=65),
+    "altocumulus": column(mid=.44, liquid=31, ice=6),
+    "altostratus": column(mid=.94, liquid=50, ice=28),
+    "cirrus": column(high=.75, ice=7),
+    "dry-control": column(.69, .78, base=420, top=2000, liquid=82, ice=16),
+    "rain-shield": column(.69, .78, base=420, top=2000, rain=1, liquid=82, ice=16),
+    "towers": column(1, connected=1, cape=.95, liquid=103, ice=60),
 }
 
 
@@ -78,7 +89,9 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, default=ROOT / ".build/replay_atlas.exe")
     parser.add_argument("--body", choices=["kerbin", "rss", "both"], default="both")
     parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--output", type=Path, default=OUT)
     args = parser.parse_args()
+    OUT = args.output.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     for name in args.case or CASES:
         path = write_scene(name, CASES[name])
