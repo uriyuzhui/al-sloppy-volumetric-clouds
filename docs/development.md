@@ -175,6 +175,17 @@ The same data drives all eight views and all lighting passes. Hold the
 weather file fixed to compare shapes, or reuse a seed across weather
 files to check growth. The seed affects the isolated fixture only.
 
+Seeds also choose 1–7 main lobes and a relative extinction factor
+of about 0.18–1.57. Each main lobe has two smaller buds. The shared
+base is separate. Use `--cu-lobes` (1–7) and `--cu-density` (0.1–2)
+to override these draws. Repeated values render all combinations.
+For example, add `--cu-seed 10 --cu-lobes 1 --cu-lobes 4 --cu-lobes 7
+--cu-density 0.12 --cu-density 0.45 --cu-density 1.45` to compare
+nine variants of the same thermal. Extinction multiplies the weather
+response on camera and lighting rays together. Background transmission
+and self-shadowing change the apparent colour. These ranges are for
+visual exploration and do not specify a replay frequency distribution.
+
 Compare `single-cu` (calm) with `single-cu-east` (14 m/s throughout),
 `single-cu-east-shear` (14 to 19 m/s east) and `single-cu-north-shear`
 (14 to 19 m/s north). The low wind stretches the footprint by up to

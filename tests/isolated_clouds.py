@@ -1,5 +1,6 @@
 """Write uniform ASVR v2 scenes on CPU. Rendering requires explicit --render."""
 import argparse
+from itertools import product
 from pathlib import Path
 import subprocess
 import sys
@@ -73,17 +74,17 @@ def write_scene(name, values):
     return path
 
 
-def render(exe, path, body, closure, edge_strength=None, seed=None):
+def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, density=None):
     name = path.stem
     folder = OUT / body / (name if closure is None else f"{name}-{closure:g}")
-    folder.mkdir(exist_ok=True, parents=True)
     single = name.startswith("single-cu")
-    if seed is not None:
-        folder = folder / f"seed-{seed}"
-        folder.mkdir(exist_ok=True)
-    if single and edge_strength is not None:
-        folder = folder / f"edge-{edge_strength:g}"
-        folder.mkdir(exist_ok=True)
+    controls = []
+    for option, label, value in (("--cu-seed", "seed", seed), ("--edge-strength", "edge", edge_strength),
+                                 ("--cu-lobes", "lobes", lobes), ("--cu-density", "density", density)):
+        if value is not None:
+            folder /= f"{label}-{value:g}" if isinstance(value, float) else f"{label}-{value}"
+            controls.extend([option, str(value)])
+    folder.mkdir(exist_ok=True, parents=True)
     mode = "--single-cu" if single else "--towers-only" if name == "towers" else "--isolated"
     size = (1536, 960) if single else (1280, 720)
     cmd = [exe, path, name, mode,
@@ -91,10 +92,7 @@ def render(exe, path, body, closure, edge_strength=None, seed=None):
            "--res", "%dx%d" % size]
     if single:
         cmd.extend(["--steps", "140", "--divisor", "1"])
-        if seed is not None:
-            cmd.extend(["--cu-seed", str(seed)])
-        if edge_strength is not None:
-            cmd.extend(["--edge-strength", str(edge_strength)])
+        cmd.extend(controls)
     if body == "kerbin":
         cmd.append("--kerbin")
     if closure is not None:
@@ -121,12 +119,18 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=OUT)
     parser.add_argument("--cu-seed", type=int, action="append",
                         help="single-cu shape seed, repeat for more shapes (0 reproduces original)")
+    parser.add_argument("--cu-lobes", type=int, choices=range(1, 8), action="append",
+                        help="override active crown count for single-cu")
+    parser.add_argument("--cu-density", type=float, action="append",
+                        help="override single-cu extinction multiplier (0.1 to 2)")
     parser.add_argument("--edge-strength", type=float, action="append",
                         help="single-cu rim strength from 0 (soft) to 1 (sharp), repeat to compare")
     args = parser.parse_args()
-    if args.cu_seed or args.edge_strength:
+    if args.cu_seed or args.edge_strength or args.cu_lobes or args.cu_density:
         if not args.render or not args.case or not all(x.startswith("single-cu") for x in args.case):
-            parser.error("--edge-strength and --cu-seed require --render and single-cu cases")
+            parser.error("cumulus controls require --render and single-cu cases")
+        if any(not .1 <= x <= 2 for x in args.cu_density or []):
+            parser.error("--cu-density must be between 0.1 and 2")
         if any(not 0 <= x <= 4294967295 for x in args.cu_seed or []):
             parser.error("--cu-seed must be an unsigned 32-bit integer")
         if any(not 0 <= x <= 1 for x in args.edge_strength or []):
@@ -139,6 +143,6 @@ if __name__ == "__main__":
         if args.render:
             for body in (["kerbin", "rss"] if args.body == "both" else [args.body]):
                 for strength in ([0, .6, 1] if name == "closed" else [None]):
-                    for edge in args.edge_strength or [None]:
-                        for seed in args.cu_seed or [None]:
-                            render(args.exe, path, body, strength, edge, seed)
+                    for controls in product(args.edge_strength or [None], args.cu_seed or [None],
+                                            args.cu_lobes or [None], args.cu_density or [None]):
+                        render(args.exe, path, body, strength, *controls)

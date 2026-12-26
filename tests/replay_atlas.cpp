@@ -233,9 +233,11 @@ struct Thermal {
         {.71f,.74f,.86f,-.56f},{.437f,.56f,.78f,-.997f},{.42f,.38f,.63f,.28f},
         {.54f,.54f,.52f,.46f},{.47f,.52f,.39f,-.28f},
         {.55f,.42f,.45f,-.89f},{.54f,.54f,.54f,.88f}};
+    Vec state={7,1,0,0};
 
     explicit Thermal(uint32_t seed) {
         if (!seed) return;
+        uint32_t initial=seed;
         auto pick=[&](float lo,float hi) {
             uint32_t x=(seed+=0x9e3779b9u);
             x=(x^(x>>16))*0x7feb352du;
@@ -297,6 +299,11 @@ struct Thermal {
                 radius[j].z=centre[j].z*1.08f;
             }
         }
+        // Separate stream so adding a shape parameter never reshuffles
+        // the optical or complexity comparisons for existing seeds.
+        seed=initial^0xb534da89u;
+        state.x=floorf(pick(1,8));
+        state.y=exp2f(pick(-2.5f,.65f));
     }
 };
 
@@ -309,6 +316,7 @@ int main(int argc, char** argv) {
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false;
     uint32_t cuSeed=0;
+    float cuLobes=0, cuDensity=0;
     float edgeStrength = -1;
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
@@ -335,6 +343,20 @@ int main(int argc, char** argv) {
             double n=strtod(argv[++ai],&end);
             EXPECT(end!=argv[ai] && !*end && n>=0 && n<=4294967295. && n==floor(n));
             cuSeed=(uint32_t)n;
+        }
+        else if (!strcmp(argv[ai], "--cu-lobes") || !strcmp(argv[ai], "--cu-density")) {
+            bool lobes=!strcmp(argv[ai], "--cu-lobes");
+            char* end=nullptr;
+            EXPECT(ai+1<argc);
+            double n=strtod(argv[++ai],&end);
+            EXPECT(end!=argv[ai] && !*end);
+            if (lobes) {
+                EXPECT(n>=1 && n<=7 && n==floor(n));
+                cuLobes=(float)n;
+            } else {
+                EXPECT(n>=.1 && n<=2);
+                cuDensity=(float)n;
+            }
         }
         else if (!strcmp(argv[ai], "--edge-strength")) {
             char* end=nullptr;
@@ -386,7 +408,7 @@ int main(int argc, char** argv) {
 
     Harness H;
     EXPECT(edgeStrength<0 || singleCu);
-    EXPECT(!cuSeed || singleCu);
+    EXPECT(singleCu || (!cuSeed && !cuLobes && !cuDensity));
     H.sky=isolated;
     EXPECT(H.init());
 
@@ -507,7 +529,10 @@ int main(int argc, char** argv) {
         struct View { const char* name; float height,pitch,yaw; int settle; };
         if (singleCu) {
             Thermal thermal(cuSeed);
-            static_assert(sizeof(Thermal)==18*16,"Thermal layout");
+            if (cuLobes) thermal.state.x=cuLobes;
+            if (cuDensity) thermal.state.y=cuDensity;
+            printf("Thermal seed=%u lobes=%.0f density=%.5f\n",cuSeed,thermal.state.x,thermal.state.y);
+            static_assert(sizeof(Thermal)==19*16,"Thermal layout");
             D3D11_BUFFER_DESC desc={sizeof(Thermal),D3D11_USAGE_IMMUTABLE,D3D11_BIND_CONSTANT_BUFFER};
             D3D11_SUBRESOURCE_DATA init={&thermal};
             EXPECT(SUCCEEDED(H.device->CreateBuffer(&desc,&init,&H.thermalParams.p)));

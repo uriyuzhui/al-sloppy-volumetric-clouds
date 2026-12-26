@@ -8,6 +8,7 @@ cbuffer Thermal : register(b3) {
     float4 cuTail;        // position xy, length, thickness
     float4 cuCentres[7];  // xyz and branch axis x
     float4 cuRadii[7];    // xyz and branch axis y
+    float4 cuState;       // active crowns, relative extinction, unused zw
 };
 // The parent defines an updraft, the two smaller lobes grow on its upper
 // surface. Rotating the shoulder axis changes the silhouette in depth.
@@ -67,7 +68,7 @@ float singleCumulus(float3 p, float depthKm, float fine, float cone) {
     mass=max(mass,cuLobe(b-float3(.57,-.23,.21),float3(.58,.63,.38)));
     mass=max(mass,cuLobe(b-float3(-.62,-.11,.22),float3(.53,.71,.39)));
     mass=max(mass,cuLobe(b-float3(cuTail.xy,.20),float3(cuTail.z,.34,cuTail.w)));
-    [unroll] for (int i=0;i<7;i++) {
+    [loop] for (int i=0;i<(int)cuState.x;i++) {
         float3 centre=cuCentres[i].xyz, radius=cuRadii[i].xyz;
         if (i==0) centre=lerp(float3(-.09,.02,.85),centre,growth);
         if (i==1 || i==2) {
@@ -76,7 +77,8 @@ float singleCumulus(float3 p, float depthKm, float fine, float cone) {
         }
         mass=max(mass,cuCrown(b-centre,radius,float2(cuCentres[i].w,cuRadii[i].w)));
     }
-    mass=max(mass,cuLobe(b-float3(.16,.91,.22),float3(.58,.43,.22)));
+    if (cuState.x>=5)
+        mass=max(mass,cuLobe(b-float3(.16,.91,.22),float3(.58,.43,.22)));
     if (mass<-.24) return 0;
 
     // Break up the rim, keeping dense interiors coherent and the base level.
@@ -98,7 +100,9 @@ float singleCumulus(float3 p, float depthKm, float fine, float cone) {
     float foot=smoothstep(base-.026,base+.085,a.z);
     float body=smoothstep(-width,width,mass);
     float2 extinction=lerp(float2(1.76,2.65),float2(3.20,2.28),edgeStrength);
-    return body*foot*lerp(extinction.x,extinction.y,smoothstep(.01,.10,mass));
+    // Attenuate the light and view paths together. Thin edges inherit
+    // their colour from the background and scattered light.
+    return cuState.y*body*foot*lerp(extinction.x,extinction.y,smoothstep(.01,.10,mass));
 }
 
 
