@@ -13,9 +13,9 @@ def read(folder, track, state):
     return np.memmap(path, dtype=np.uint8, mode="r").reshape(1440, 2560, 4)[:, :, :3]
 
 
-def timings(path):
+def timings(path, *, show_passes=False):
     """Ignore startup and keep exactly one steady window per Cape track."""
-    frames, lag = {}, {}
+    frames, lag, wall = {}, {}, {}
     raw = path.read_bytes()
     # Windows PowerShell redirects native output to UTF-16 by default.
     encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
@@ -29,18 +29,38 @@ def timings(path):
             if name in lag:
                 raise ValueError(f"{path} repeats lag for {name}")
             lag[name] = int(p99)
+        elif fields[:1] == ["wall"]:
+            _, name, tick, qpc, submit, wait = fields
+            key = name, int(tick)
+            if 4 <= key[1] <= 19:
+                if key in wall:
+                    raise ValueError(f"{path} repeats wall time for {key}")
+                wall[key] = float(qpc), float(submit), float(wait)
         elif len(fields) == 10 and fields[1].isdigit():
             name, tick = fields[0], int(fields[1])
             if 4 <= tick <= 19:
                 track = frames.setdefault(name, {})
                 if tick in track:
                     raise ValueError(f"{path} repeats {name} tick {tick}")
-                track[tick] = float(fields[3]), float(fields[7])
+                track[tick] = tuple(map(float, fields[3:]))
     if not frames or frames.keys() != lag.keys() or any(len(t) != 16 for t in frames.values()):
         raise ValueError(f"Incomplete Cape motion log in {path}")
+    keys = [(name, tick) for name, track in frames.items() for tick in track]
+    if wall and set(keys) != wall.keys():
+        raise ValueError(f"Incomplete Cape wall timing in {path}")
+    if show_passes:
+        gpu = np.array([frames[name][tick] for name, tick in keys])
+        print(f"{path.name} | {len(keys)} frames | median / p95 / max ms and peak frame")
+        columns = dict(zip(("total", "setup", "atlas", "light", "march", "history", "resolve"), gpu.T))
+        if wall:
+            _, columns["submit"], columns["wait"] = np.array([wall[k] for k in keys]).T
+        for label, values in columns.items():
+            name, tick = keys[values.argmax()]
+            print(f"{label:8} {np.median(values):6.2f} {np.percentile(values, 95):6.2f} "
+                  f"{values.max():6.2f}   {name} {tick}")
     result = {}
     for name, track in frames.items():
-        total, march = np.array(list(track.values())).T
+        total, march = np.array(list(track.values())).T[[0, 4]]
         result[name] = total.mean(), np.percentile(total, 95), march.mean(), lag[name]
     return result
 
@@ -52,7 +72,7 @@ def worst_tile(delta):
 
 
 def report(before, after, logs, output):
-    old, new = map(timings, logs)
+    old, new = (timings(path, show_passes=True) for path in logs)
     if old.keys() != new.keys():
         raise ValueError("Cape logs have different tracks")
     print("Ticks 4-19, before/after GPU ms and endpoint RGB errors (0-255)")

@@ -137,6 +137,19 @@ stride and GPU milliseconds for the full frame, setup including live weather,
 atlas work, light preparation, march, history and resolve. Initial setup may
 include device idle time. These timings exclude KSP and frame readback.
 
+Each timed Cape tick also writes `wall <track> <tick> <QPC seconds> <submit ms> <wait ms>`.
+The start time uses Windows QueryPerformanceCounter so you can correlate a
+frame with GPU engine counters. Submission ends after the final timestamp
+is queued. Wait includes driver polling and Sleep(1) scheduling delays.
+These wall intervals overlap the GPU work. Never add them to GPU timings.
+The comparison tool reports median, p95, maximum and peak tick per pass
+across steady frames. It also accepts older logs without wall timings.
+
+Check GPU contention before attributing a long timestamp interval to a
+particular shader. In a controlled test a second offscreen flight renderer
+raised both history and resolve timings without changing any captured RGB
+pixels. Keep loaded runs separate from isolated performance comparisons.
+
 Each track saves the moving endpoint and a 32-frame settled view at the same
 pose and weather time under `.build/runs/cape/replay/`. Compare 2560 by 1440
 RGBA8 images at full scale and check the mean and p99 RGB errors on the

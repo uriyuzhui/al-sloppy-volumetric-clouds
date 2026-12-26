@@ -621,7 +621,12 @@ int main(int argc, char** argv) {
         const float bg[]={.06f,.16f,.30f,1.f};
 
         double parts[6]={};
+        // QPC shares a clock with Windows performance counter samplers.
+        // Keep wall timings separate from the D3D11 timestamp intervals.
+        LARGE_INTEGER frequency={}, beginFrame={}, submitted={}, completed={};
+        if (capeMotion) EXPECT(QueryPerformanceFrequency(&frequency));
         auto renderFrame = [&](const Params& p, const float axes[12], double* outMs) {
+            if (capeMotion && outMs) QueryPerformanceCounter(&beginFrame);
             H.ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
             if (outMs) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
             H.ctx->ClearRenderTargetView(rtv.p,bg);
@@ -631,6 +636,7 @@ int main(int argc, char** argv) {
             drawEvent(H.frameId);
             if (outMs) {
                 H.ctx->End(H.tEnd.p); H.ctx->End(H.disjoint.p);
+                if (capeMotion) QueryPerformanceCounter(&submitted);
                 D3D11_QUERY_DATA_TIMESTAMP_DISJOINT freq={};
                 UINT64 a=0,b=0;
                 while (H.ctx->GetData(H.disjoint.p,&freq,sizeof freq,0)==S_FALSE) Sleep(1);
@@ -638,6 +644,7 @@ int main(int argc, char** argv) {
                 while (H.ctx->GetData(H.tEnd.p,&b,sizeof b,0)==S_FALSE) Sleep(1);
                 *outMs = (!freq.Disjoint && freq.Frequency) ? 1000.0*double(b-a)/double(freq.Frequency) : -1.0;
                 if (capeMotion && *outMs>=0) {
+                    QueryPerformanceCounter(&completed);
                     const int order[]={7,0,1,2,3,4};
                     for (int i=0;i<6;i++) {
                         UINT64 t=0;
@@ -840,6 +847,11 @@ int main(int argc, char** argv) {
                         printf("%s %d %d %.4f",sc.name,i,stride,ms);
                         for (double t:parts) printf(" %.4f",t);
                         puts("");
+                        const double msPerTick=1000.0/frequency.QuadPart;
+                        printf("wall %s %d %.6f %.4f %.4f\n",sc.name,i,
+                               double(beginFrame.QuadPart)/frequency.QuadPart,
+                               (submitted.QuadPart-beginFrame.QuadPart)*msPerTick,
+                               (completed.QuadPart-submitted.QuadPart)*msPerTick);
                     }
                 }
                 if (sweep && official) EXPECT(changes==2);
