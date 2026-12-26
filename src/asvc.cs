@@ -219,6 +219,8 @@ namespace asvc
         bool active = true;
         bool paused, ownsInterval;
         bool lastScaled;
+        Camera stockCamera;
+        bool stockInverted;
         float nextPoll;
         MainMenuEnvLogic menu;
         MeshFilter globe;
@@ -961,18 +963,37 @@ namespace asvc
                              * Quaternion.Inverse(body.bodyTransform.rotation);
             float tan = Mathf.Tan(cam.fieldOfView * Mathf.Deg2Rad * .5f);
             Put(0, basis * (Vector3)offset, (float)body.Radius);
-            Put(4, (basis * t.right) * (tan * cam.aspect), cam.nearClipPlane * units);
+            float near = cam.nearClipPlane, far = cam.farClipPlane;
+            if (!rss && !scaled)
+            {
+                // Reconstruct the clip pair encoded in the actual reversed-Z
+                // projection. Rounding m22 at a high far/near ratio can move
+                // terrain kilometres in front of an orbital cloud deck.
+                Matrix4x4 gpu = GL.GetGPUProjectionMatrix(cam.projectionMatrix, false);
+                if (gpu.m22 >= 0 && gpu.m23 > 0 && gpu.m32 == -1 && gpu.m33 == 0)
+                {
+                    near = gpu.m23 / (1 + gpu.m22);
+                    far = gpu.m22 > 0 ? gpu.m23 / gpu.m22 : float.MaxValue;
+                }
+            }
+            Put(4, (basis * t.right) * (tan * cam.aspect), near * units);
+            // KSP keeps Camera 00's original image orientation when a mod
+            // disables MSAA in flight. Remember it per camera, including
+            // when flipY is temporarily overridden in the settings panel.
+            bool stockFlight = !rss && !scaled && scene == GameScenes.FLIGHT;
+            if (stockFlight && stockCamera != cam)
+            {
+                stockCamera = cam;
+                stockInverted = cam.allowMSAA && QualitySettings.antiAliasing > 1;
+            }
             float flip = profile.flip;
             if (flip == 0)
             {
-                // Stock Camera 00 renders single-sample forward flight upside
-                // down relative to the backbuffer. Scaled cameras are separate.
-                bool stockSingle = !rss && !scaled && scene == GameScenes.FLIGHT &&
-                    cam.actualRenderingPath == RenderingPath.Forward &&
-                    (!cam.allowMSAA || QualitySettings.antiAliasing <= 1);
-                flip = stockSingle || cam.actualRenderingPath == RenderingPath.DeferredShading ? -1 : 1;
+                bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
+                    (stockFlight && stockInverted && cam.actualRenderingPath == RenderingPath.Forward);
+                flip = inverted ? -1 : 1;
             }
-            Put(8, (basis * t.up) * (tan * flip), cam.farClipPlane * units);
+            Put(8, (basis * t.up) * (tan * flip), far * units);
             Put(12, basis * t.forward, scaled ? 1 : 0);
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
