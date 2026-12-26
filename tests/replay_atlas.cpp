@@ -139,7 +139,7 @@ struct Harness {
         free(buf);
     }
 
-    bool renderToFileAt(int w, int h, Params p, const float axes[12], double simTime, int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr, bool usePlanetBg=false) {
+    bool renderToFileAt(int w, int h, Params p, const float axes[12], double simTime, int warmup, const char* outPath, double* outMs=nullptr, const float* customBg=nullptr, bool usePlanetBg=false, int measuredFrames=1) {
         D3D11_TEXTURE2D_DESC desc={};
         desc.Width=w; desc.Height=h;
         desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
@@ -162,7 +162,11 @@ struct Harness {
         const float defBg[]={.018f,.045f,.095f,1.f};
         const float* bg = customBg ? customBg : defBg;
 
-        for (int k=0;k<warmup;k++) {
+        for (int k=-warmup;k<measuredFrames;k++) {
+            if (k==0 && outMs) {
+                ctx->Begin(disjoint.p);
+                ctx->End(tBegin.p);
+            }
             if (planetBg.p) ctx->CopyResource(screen.p, planetBg.p);
             else ctx->ClearRenderTargetView(rtv.p,bg);
             ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
@@ -172,16 +176,6 @@ struct Harness {
         }
 
         if (outMs) {
-            ctx->Begin(disjoint.p);
-            ctx->End(tBegin.p);
-        }
-        if (planetBg.p) ctx->CopyResource(screen.p, planetBg.p);
-        else ctx->ClearRenderTargetView(rtv.p,bg);
-        ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
-        ++frameId;
-        SubmitEarth(frameId,(float*)&p,simTime,73129,17,axes);
-        drawEvent(frameId);
-        if (outMs) {
             ctx->End(tEnd.p);
             ctx->End(disjoint.p);
             D3D11_QUERY_DATA_TIMESTAMP_DISJOINT freq={};
@@ -189,7 +183,7 @@ struct Harness {
             while (ctx->GetData(disjoint.p,&freq,sizeof freq,0)==S_FALSE) Sleep(1);
             while (ctx->GetData(tBegin.p,&a,sizeof a,0)==S_FALSE) Sleep(1);
             while (ctx->GetData(tEnd.p,&b,sizeof b,0)==S_FALSE) Sleep(1);
-            *outMs = (!freq.Disjoint && freq.Frequency) ? 1000.0*double(b-a)/double(freq.Frequency) : -1.0;
+            *outMs = (!freq.Disjoint && freq.Frequency) ? 1000.0*double(b-a)/double(freq.Frequency)/measuredFrames : -1.0;
         }
 
         if (strncmp(message,"Rendering",9)!=0) {
@@ -223,6 +217,7 @@ int main(int argc, char** argv) {
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
+    bool measureHolds = false;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
@@ -240,6 +235,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--storm-view")) { morphology = stormView = true; }
+        else if (!strcmp(argv[ai], "--measure-holds")) { morphology = measureHolds = true; }
         else if (!strcmp(argv[ai], "--perturb-profile")) { perturbProfile = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
@@ -381,7 +377,10 @@ int main(int argc, char** argv) {
         for (auto v:views) {
             if (stormView && v.height==7400) { v.height=5400; v.pitch=4; }
             snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
-            EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true));
+            int frames = measureHolds && v.settle ? 48 : 1;
+            EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true,frames));
+            EXPECT(ms>=0);
+            if (frames>1) printf("HOLD %s %d %.4f\n",v.name,frames,ms);
         }
         if (stormView) {
             snprintf(out,sizeof out,"%s/summit.rgba",outDir);
