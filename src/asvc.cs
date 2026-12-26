@@ -84,13 +84,16 @@ namespace asvc
         public readonly bool menuClouds, restoreExhaust;
         public readonly ulong seed;
 
-        public Profile(ConfigNode data)
+        public Profile(ConfigNode data, bool earth)
         {
-            bottom = Read(data,"base",100,30000);
-            top = Read(data,"top",bottom+200,50000);
-            stormTop = data.HasValue("stormTop") ? Read(data,"stormTop",top,50000) : top;
-            wind = Read(data,"wind",-200,200);
-            cover = Read(data,"coverage",0,1);
+            // Legacy overrides remain readable for installations without a replay.
+            bottom = data.HasValue("base") ? Read(data,"base",100,30000) : (earth ? 1350 : 1550);
+            top = data.HasValue("top") ? Read(data,"top",bottom+200,50000) : (earth ? 6900 : 5550);
+            if (top < bottom+200) throw new FormatException("Invalid top");
+            stormTop = data.HasValue("stormTop") ? Read(data,"stormTop",top,50000) :
+                (data.HasValue("top") ? top : (earth ? 12500 : 8950));
+            wind = data.HasValue("wind") ? Read(data,"wind",-200,200) : (earth ? 16 : 12);
+            cover = data.HasValue("coverage") ? Read(data,"coverage",0,1) : (earth ? .36f : .45f);
             extinction = Read(data,"extinction",0,.02f);
             shadows = Read(data,"shadows",0,1);
             scale = Read(data,"scale",.1f,10);
@@ -442,23 +445,22 @@ namespace asvc
         Vector2 scroll;
         string notice = "";
         readonly string[] keys = {
-            "divisor","mapDivisor","steps","base","top","stormTop","wind","coverage",
+            "divisor","mapDivisor","steps",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
-            "earthWeather","weatherSeed"
+            "earthWeather"
         };
         string[] values, original;
 
         void LoadPanel()
         {
             ConfigNode node = ConfigNode.Load(configPath).GetNode("ASVC");
-            Profile next = new Profile(node);
+            Profile next = new Profile(node, Path.GetFileName(configPath) == "rss.cfg");
             var fields = new string[keys.Length];
             for (int i=0;i<keys.Length;i++)
             {
                 string k=keys[i];
-                fields[i]=node.GetValue(k) ?? (k=="weatherSeed" ? "73129" :
-                    k=="earthWeather" ? "0" : k=="stormTop" ? node.GetValue("top") :
+                fields[i]=node.GetValue(k) ?? (k=="earthWeather" ? "0" :
                     k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
             }
             original=fields;
@@ -486,7 +488,7 @@ namespace asvc
                     } else text=text.Insert(text.LastIndexOf('}'),"    "+key+" = "+value+Environment.NewLine);
                     node.SetValue(key,value,true);
                 }
-                new Profile(node);
+                new Profile(node, Path.GetFileName(configPath) == "rss.cfg");
                 if (text!=disk) {
                     string temp=configPath+".tmp";
                     File.WriteAllText(temp,text);
@@ -543,9 +545,6 @@ namespace asvc
             float reserved = replay ? (semanticMap ? 354 : 327) : 300;
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
-                string key=keys[i];
-                if (replay && (key=="base" || key=="top" || key=="stormTop" ||
-                               key=="wind" || key=="coverage")) continue;
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
                 values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));
