@@ -3394,11 +3394,7 @@ Result Accumulate(Raster r) {
         // Spatial fallback for a newly uncovered pixel. Reject samples
         // on the opposite side of a depth discontinuity, even on a cut.
         float2 delta = float2(i,j)-residualPixel;
-        // A two-by-two update can land exactly on one sampled row or
-        // column. Interpolate only across the missing axis so repeated
-        // spatial fallbacks do not blur detail along the measured axis.
-        float2 tent = saturate(1-abs(delta));
-        float k = orbit.z==2 ? tent.x*tent.y : exp2(-3*dot(delta,delta));
+        float k = exp2(-3*dot(delta,delta));
         // A sky/terrain discontinuity behind a cloud or across the distant planet
         // limb does not invalidate the cloud; rejecting empty sky above the limb
         // would give a lower cloud neighbour 100% weight and clone it into clear sky.
