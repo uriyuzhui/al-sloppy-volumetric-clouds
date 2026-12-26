@@ -1,0 +1,77 @@
+"""Compare render.exe --sampling crops against a fixed 160-step, same-divisor run."""
+from pathlib import Path
+import argparse
+import sys
+
+sys.path.insert(0, '.build/deps')
+import numpy as np
+from scipy.ndimage import gaussian_filter, map_coordinates
+
+
+def frames(folder, scene, mode):
+    path = folder / f'sample_{scene}_{mode}.rgba'
+    return np.memmap(path, dtype='u1', mode='r').reshape(17, 720, 1280, 4)
+
+
+def luma(frame):
+    return frame[:, :, :3] @ np.array([.21, .72, .07], dtype='f')
+
+
+def measure(img, ref):
+    # Preserve low-frequency exposure differences separately. Pool residuals
+    # horizontally before measuring vertical changes to isolate long stripes.
+    err = img - ref
+    rows = err.reshape(720, 10, 128).mean(2)
+    band = np.abs(rows[4:] - rows[:-4])
+    # Coherent gradients after light smoothing, excluding strong reference edges.
+    smooth = gaussian_filter(err, 2)
+    gradient = np.hypot(*np.gradient(smooth))
+    edges = np.hypot(*np.gradient(ref))
+    mask = edges < 2
+    return (np.abs(err).mean(), err.mean(), np.percentile(band, 99),
+            np.percentile(gradient[mask], 95), np.hypot(*np.gradient(img)).mean())
+
+
+def previous_pixels(scene, tick):
+    """Reproject a central crop for the fixed-eye paths in runConsistency."""
+    def scale(k):
+        return (.42 if scene == 'fov_high' else .65) - .09 * min(1, k/6, (16-k)/6)
+
+    # Both screen axes have a 1440/1.08 focal length at unit lens scale.
+    y, x = np.ogrid[:720, :1280]
+    factor = scale(tick) * (1.08 / 1440)
+    u, v = (x-639.5)*factor, (359.5-y)*factor
+    angle = .01 if scene == 'rotate_pitch' else 0
+    c, s = np.cos(angle), np.sin(angle)
+    focal = (1440 / 1.08) / scale(tick-1) / (c-v*s)
+    return np.broadcast_arrays(359.5-(s+v*c)*focal, 639.5+u*focal)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('captures', type=Path, nargs='?', default=Path('.build'))
+    ap.add_argument('--reference', type=Path, help='baseline capture directory')
+    args = ap.parse_args()
+    print('scene mode frame mae bias band99 contour95 edge temporal99')
+    for scene in ('zoom_mid', 'fov_high', 'rotate_pitch'):
+        truth = frames(args.reference or args.captures, scene, 'ref')
+        modes = {m: frames(args.captures, scene, m) for m in ('raw', 'full', 'sparse')}
+        previous = {}
+        for tick, frame in enumerate(truth):
+            ref = luma(frame)
+            if tick:
+                coords = previous_pixels(scene, tick)
+            for mode, capture in modes.items():
+                img = luma(capture[tick])
+                err = img - ref
+                temporal = np.nan
+                if tick:
+                    old = map_coordinates(previous[mode], coords, order=1, cval=np.nan)
+                    temporal = np.nanpercentile(np.abs(err-old), 99)
+                previous[mode] = err
+                values = (*measure(img, ref), temporal)
+                print(scene, mode, tick, *(f'{v:.4f}' for v in values))
+
+
+if __name__ == '__main__':
+    main()

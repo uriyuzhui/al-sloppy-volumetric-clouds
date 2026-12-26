@@ -1396,9 +1396,11 @@ float sampleDensity(float3 p, float h, float4 w, float fine, inout Cell cell, fl
         // Use smooth turbulence inside the bank. Away from the
         // perimeter the small cellular lobes would read as a lattice.
         erosion = lerp(erosion,(edge.a-.5)*.057,calm);
-        float3 beadUV = detailUV.zxy*3.53 + (edge.bra-.5)*.115;
-        float4 bead = noise3(beadUV);
-        erosion += saturate(fine*2-1)*(bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
+        [branch] if (fine>.5) {
+            float3 beadUV = detailUV.zxy*3.53 + (edge.bra-.5)*.115;
+            float4 bead = noise3(beadUV);
+            erosion += (fine*2-1)*(bead.g-.50)*lerp(.038,.065,crisp)*(1-calm);
+        }
         mass += fine*(min(0,erosion)+max(0,erosion)*smoothstep(.012,.055,mass))*
                 (1-.37*organized)*(1-.41*calm);
     }
@@ -1590,7 +1592,9 @@ float shadowAt(float3 p) {
         if ((i&3)==0) {
             int nextI = min(i+4, totalN);
             float nextT = nextI<=lowN ? (tBot + nextI*dsLow) : (tTop + (nextI-lowN)*dsHi);
-            if (nextT > tb) {
+            // Above both decks only convection remains. It samples weather
+            // independently at its tile centre. The sun ray ascends monotonically.
+            if (nextT > tb && altitude(p+sun.xyz*dist)<1.45) {
                 ta = tb; wa = wb;
                 tb = nextT; wb = weather(p+sun.xyz*tb);
             }
@@ -2493,6 +2497,20 @@ float shellAltitude(float u) {
     return lerp(hBot, 0, (u - .875) * 8);
 }
 
+// Keep the distance fade for lighting consistency. Filter the finest erosion
+// first when the pixel cone or the length of a density probe grows too large.
+// Refinement probes use their own shorter integration interval.
+float viewDetail(float t, float ds, float pixelAngle) {
+    float footprint = max(t*pixelAngle, ds*.5)/style.x;
+    return (1-smoothstep(26000,56000,t/style.x)) *
+           (1-.5*smoothstep(24,96,footprint)) * (1-smoothstep(96,320,footprint));
+}
+
+float4 intervalWeather(float4 a, float4 b, float4 curve, float u) {
+    u = saturate(u);
+    return lerp(a,b,u) + curve*(1-abs(2*u-1));
+}
+
 Result Volume(Raster r) {
     Result o;
     if (style.w==5) {
@@ -2551,8 +2569,7 @@ Result Volume(Raster r) {
     uint2 pixel = uint2(int2(floor(position)));
     // 64x64 RG8 void-and-cluster blue noise tile, paired with R2 temporal rotation below.
     float2 bn = blueNoise.Load(int3(pixel & 63u, 0));
-    float jitter = bn.x;
-    float phase = bn.y;
+
     // Descending from above the bank, concentrate samples toward
     // the low deck. Keep the common horizon grid near the sea tangent.
     float slope = dot(d,normalize(p));
@@ -2561,8 +2578,8 @@ Result Volume(Raster r) {
                   * (1-smoothstep(ceiling(),2*ceiling(),height));
     // Vary the quadrature offsets independently, keeping the camera ray
     // fixed. Reduce displacement where the lower deck is thin.
-    jitter = frac(jitter + temporal.y*.75487767);
-    phase = frac(phase + temporal.y*.56984029);
+    float jitter = frac(bn.x + temporal.y*.75487767);
+    float phase = frac(bn.y + temporal.y*.56984029);
     // Once the camera is above the entire shell, the endpoints already
     // bracket the layer. Randomly moving the interval grid also moves
     // its weather anchors by kilometres during a zoom without history.
@@ -2576,13 +2593,11 @@ Result Volume(Raster r) {
     // blue-noise sub-step/shell dithering so sloping cloud domes never show
     // iso-altitude contour rings (even at 96-160 steps), without speckling
     // low-budget cold frames that have no temporal history.
-    float rawJitter = frac(bn.x + temporal.y*.75487767);
-    float rawPhase = frac(bn.y + temporal.y*.56984029);
     float dither = max(saturate(temporal.x/3), smoothstep(64,128,style.y));
-    float shellShift = (rawJitter - .5) * lerp(.05,.80,dither);
+    float shellShift = (jitter - .5) * lerp(.55,.80,dither);
     float deckBias = descent + overhead * (1-smoothstep(-.115,-.042,slope)) * step(0,inner.x) * (1-farBlend);
     jitter = lerp(jitter,.5,descent*.91);
-    phase = lerp(rawPhase,.5,max(descent*.58, max(lerp(.82,.35,dither)*shellWeight, .86*overhead*(1-shellWeight))));
+    phase = lerp(phase,.5,max(descent*.58, max(lerp(.82,.35,dither)*shellWeight, .86*overhead*(1-shellWeight))));
     jitter = lerp(jitter,.5,.965*overhead);
     float span = end-start;
     float budget = lerp(style.y,max(12,style.y*.38),orbit.x);
@@ -2645,6 +2660,7 @@ Result Volume(Raster r) {
     float prevT = start;
     bool prevEmpty = true;
     float sunPhase = lerp(frac(jitter+phase),.5,max(overhead,shellWeight*.85));
+    float pixelAngle = 2*length(dy.xyz)/ceil(target.y/options.x);
     int idx = 0, splits = 0;
     [loop] for(int iter=0; iter<(int)style.y+2 && idx<(int)style.y && t<end; iter++) {
         float u = rayFraction(idx+1,stepCount,shift,bias,close,warp,anchor,nearRate);
@@ -2675,8 +2691,17 @@ Result Volume(Raster r) {
             hMin = min(hMin, (rMid - eye.w - layer.x) / (layer.y - layer.x));
         bool longWeather = (tb - ta) > 8000*style.x;
         bool mayLow = (longWeather || max(wa.x, wb.x) >= .035) && hMax > min(wa.z, wb.z) + .005 && hMin < max(wa.z, wb.z) + 1.16;
-        bool mayMid = (longWeather || max(wa.w, wb.w) > .54) && hMax > .65;
+        // Mid-level envelope: level <= 1.09 + .29*.5 and thickness <= .195.
+        bool mayMid = hMin < 1.431 && hMax > .65 && (longWeather || max(wa.w, wb.w) > .54);
         bool mayStorm = options.w > layer.y && hMin < (options.w - layer.x) / (layer.y - layer.x) && (longWeather || min(wa.y, wb.y) < .96);
+        // A cached inactive storm tile can be skipped only while the entire
+        // ray segment stays inside it. At radius >= eye.w the normalized tile
+        // coordinate moves by at most stride / tile pitch in any direction.
+        [branch] if (!mayLow && !mayMid && mayStorm && cell.energy>=0 && cell.energy<.10) {
+            float3 tilePos = normalize(p+d*(t+.5*stride))*(eye.w/(19500*style.x));
+            float3 delta = abs(tilePos+float3(.39,.62,.12)-.5-cell.tile);
+            mayStorm = max(delta.x,max(delta.y,delta.z)) + .5*stride/(19500*style.x) >= .499;
+        }
         if (!mayLow && !mayMid && !mayStorm) {
             prevT = next;
             prevEmpty = true;
@@ -2698,6 +2723,13 @@ Result Volume(Raster r) {
         float subWeight = max(descent, shellWeight * step(.125, suBase) * step(suBase, .90));
         samples = max(samples,min(4,(int)ceil(subWeight*stride/(195*style.x))));
         if (!mayLow && !mayMid) samples = min(samples, 2);
+        // A long grazing interval can cross a front between its endpoints.
+        // Integrate a piecewise linear envelope through one shared midpoint.
+        // Fade the correction in continuously as the span grows.
+        float weatherBlend = longWeight*smoothstep(2500,6500,(tb-ta)/style.x);
+        float4 curve = 0;
+        [branch] if (weatherBlend>0)
+            curve = weatherBlend*(weather(p+d*(.5*(ta+tb))) - .5*(wa+wb));
         float ds = stride/samples;
         float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
         bool needFine = transmission>.15;
@@ -2709,8 +2741,8 @@ Result Volume(Raster r) {
             float sampleT = t+(j+offset)*ds;
             float cellEnd = t+(j+1)*ds;
             float3 q = p+d*sampleT;
-            float4 w = lerp(wa,wb,saturate((sampleT-ta)*invSpan));
-            float fineW = needFine ? 1-smoothstep(26000,56000,sampleT/style.x) : 0;
+            float4 w = intervalWeather(wa,wb,curve,(sampleT-ta)*invSpan);
+            float fineW = needFine ? viewDetail(sampleT,ds,pixelAngle) : 0;
             float rho = density(q,flightHeight(q,sampleT,slope,height),w,fineW,cell);
             bool entered = false;
             if (rho<=0) {
@@ -2733,8 +2765,8 @@ Result Volume(Raster r) {
                     [loop] for (int k=0;k<count;k++) {
                         float pos = segStart + (k+jitterK)*sub;
                         float3 x = p+d*pos;
-                        float4 wk = backBracket ? lerp(wa,wb,saturate((pos-ta)*invSpan)) : w;
-                        float fineK = needFine ? 1-smoothstep(26000,56000,pos/style.x) : 0;
+                        float4 wk = backBracket ? intervalWeather(wa,wb,curve,(pos-ta)*invSpan) : w;
+                        float fineK = needFine ? viewDetail(pos,sub,pixelAngle) : 0;
                         float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
                         if (local>0) {
                             float remain = 1-opacity;
@@ -2777,7 +2809,7 @@ Result Volume(Raster r) {
             float litHit = litWeight>1e-7 ? litTravel/litWeight : hit;
             float3 ql = p+d*litHit;
             float hl = altitude(ql);
-            float4 wl = lerp(wa,wb,saturate((litHit-ta)*invSpan));
+            float4 wl = intervalWeather(wa,wb,curve,(litHit-ta)*invSpan);
             float airPath = airColumn(height, length(ql)-eye.w, litHit, alongRay, rMid);
             radiance = lighting(ql,hl,wl,mu,airPath,litHit,cell,sunPhase);
             float hitWeight = transmission*opacity;
@@ -2818,7 +2850,14 @@ Result Volume(Raster r) {
 }
 
 // After baking, orbit.z selects the grid for both parts of the blend.
+// A fast lens change uses alternating columns, preserving vertical samples
+// across the horizon. The same layout drives the trace and its reconstruction.
+int2 updatePitch() {
+    return orbit.z==2.5 ? int2(2,1) : int2(orbit.zz);
+}
+
 int2 updateOffset(int stride) {
+    if (orbit.z==2.5) return int2(int(temporal.y)&1,0);
     int phase = int(temporal.y) % (stride*stride);
     if (stride==4) {
         // Each run of four samples covers all quadrants.
@@ -2832,9 +2871,9 @@ int2 updateOffset(int stride) {
 
 Result March(Raster r) {
     if (orbit.z>1) {
-        int stride = int(orbit.z);
+        int2 stride = updatePitch();
         float2 size = ceil(target.xy/options.x);
-        r.pos.xy = min(int2(r.pos.xy)*stride+updateOffset(stride),int2(size)-1)+.5;
+        r.pos.xy = min(int2(r.pos.xy)*stride+updateOffset(stride.x),int2(size)-1)+.5;
         r.uv = r.pos.xy/size;
     }
     Result v = Volume(r);
@@ -2901,8 +2940,8 @@ Result Accumulate(Raster r) {
     bool fresh = true;
     float2 residualPixel = 0;
     if (orbit.z>1) {
-        int stride = int(orbit.z);
-        int2 offset = updateOffset(stride);
+        int2 stride = updatePitch();
+        int2 offset = updateOffset(stride.x);
         extent = (extent+stride-1)/stride;
         float2 at = float2(pixel-offset)/stride;
         center = clamp(int2(floor(at+.5)),0,extent-1);
@@ -2993,7 +3032,7 @@ Result Accumulate(Raster r) {
     // deck can be visible even where the volume has no density hit.
     // Reproject them at the near shell, including clear observations
     // just outside its tangent. Otherwise the rotating grid is visible.
-    bool sparse = orbit.z>=3 || (orbit.z==2 && orbit.x>0);
+    bool sparse = orbit.z>=3 || (orbit.z>=2 && orbit.x>0);
     if ((orbit.x>0 || (sparse && length(eye.xyz)>eye.w+iceHeight())) && guide.x>30000) {
         float3 ray = rayAt(r.uv);
         float nearShell = crossings(eye.xyz,ray,eye.w+iceHeight()).x;

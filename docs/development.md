@@ -66,3 +66,34 @@ Common flags:
 - `--snapshot <path>` — specify an alternate replay snapshot path.
 - `--keep-captures` — retain raw `.rgba`/`.png` captures under `.build/` after checks finish.
 - `--workers <N>` — control Phase 1 CPU worker count (`1` for sequential). Phase 2 timing benchmarks always run sequentially on an idle GPU.
+
+## Sampling diagnostics
+
+Run this separately from the unified suite, which normally prunes raw captures.
+
+```powershell
+.build/render.exe --sampling --steps 32 --divisor 2 --shader-cache .build/shader_cache > .build/sampling.log
+python tests/check_sampling.py
+```
+
+The three procedural scenes cover an oblique deck, a high-altitude zoom and a pitch
+sweep across the horizon. The two fixed-pitch cameras hold the same lens through
+frames 6–10. Frame 8 skips a submission ID to reset history. Each mode writes 17
+central 1280×720 RGBA crops from a 2560×1440 target into `.build/sample_*.rgba`.
+The log records GPU stage times, refresh stride and history age capped at 9.
+
+- `raw` resets every frame, retaining the normal lighting and resolve passes.
+- `full` keeps history and traces the entire internal grid.
+- `sparse` uses the production adaptive refresh policy.
+- `ref` resets every frame at 160 steps with the same divisor.
+
+For A/B comparisons, save the baseline captures in a separate directory and pass
+that directory as `--reference` for both runs. The checker reports luminance
+error and signed bias in 8-bit levels. `band99` measures the 99th percentile
+of four-row residual changes averaged across 128-pixel strips. `contour95`
+measures smoothed residual gradients away from strong reference edges.
+`edge` is the mean gradient magnitude of the rendered crop. `temporal99`
+measures the 99th percentile change in residual after reprojection to the previous
+camera, excluding newly visible pixels. Frame zero has no predecessor.
+These are diagnostic proxies. Inspect matched crops for edge displacement,
+blur and noise before interpreting a lower score as an improvement.

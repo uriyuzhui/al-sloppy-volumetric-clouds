@@ -804,14 +804,11 @@ struct Renderer {
         // rapid motion and diagnostic views. Bake passes borrow orbit.z,
         // so always set it again before tracing the blended flight image.
         UINT stride=1;
-        // Stored-field stages retire the moving sub-grid; the legacy sparse
-        // path stays available through Configure(0) for A/B captures.
         bool slow=request ? ((earth->replayMode && !earth->replayV2) || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5)) :
             fabsf(p.style[2]-previous.style[2])<.00015f;
         // A pure FOV zoom keeps the eye and forward axis fixed while the view
         // basis scales. The sparse sub-grid then mixes observations from older
-        // projections, softening edges while zooming. Treat any visible FOV
-        // change like other view motion and trace the full grid on those frames.
+        // projections, softening edges while zooming.
         float upNow=p.up[0]*p.up[0]+p.up[1]*p.up[1]+p.up[2]*p.up[2];
         float upOld=previous.up[0]*previous.up[0]+previous.up[1]*previous.up[1]+previous.up[2]*previous.up[2];
         bool fovChange=!(experiment & 32) && filter && age && upOld>1e-12f &&
@@ -819,6 +816,12 @@ struct Renderer {
             distanceSquared(p.forward,previous.forward)<1e-8f &&
             directionDot(p.right,previous.right)>.99999f && directionDot(p.up,previous.up)>.99999f &&
             upOld>upNow*1.075f; // fast zoom-in only
+        // Alternate columns during moderate zoom. Keep full traces on cuts,
+        // large magnification jumps and shallow views above the deck where
+        // distant clouds lose their silhouettes under horizontal decimation.
+        bool zoomColumns = fovChange && age>=3 && slow && !(experiment & 4) &&
+            upOld<=upNow*1.24f && (altitude<=ceiling || directionDot(eye,p.forward)<-.32f);
+        if (zoomColumns) stride=2;
         if (!fovChange && !(experiment & 4) && slow && filter && age>=2 &&
             distanceSquared(p.camera,previous.camera)<10000 &&
             distanceSquared(p.forward,previous.forward)<.0025f &&
@@ -841,7 +844,8 @@ struct Renderer {
             distanceSquared(p.up,previous.up)<.000004f &&
             distanceSquared(p.right,previous.right)<.000004f)
             stride=4;
-        p.orbit[2]=stride>1 ? float(stride) : 0.f;
+        // 2.5 selects the 2x1 layout in updatePitch and updateOffset.
+        p.orbit[2]=zoomColumns ? 2.5f : stride>1 ? float(stride) : 0.f;
         // Pause still renders the game and its UI. Reuse a converged
         // cloud image only for an unchanged local view and weather.
         // Re-read scene depth and resolve every frame for foreground FX.
@@ -1009,7 +1013,8 @@ struct Renderer {
             ctx->PSSetShaderResources(17,1,&lightView);
             ctx->PSSetShaderResources(20,1,&blueNoise.p);
             if (stride>1) {
-                D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float((rh+stride-1)/stride),0,1};
+                UINT rows=zoomColumns ? rh : (rh+stride-1)/stride;
+                D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float(rows),0,1};
                 ctx->RSSetViewports(1,&compact);
             }
             ctx->PSSetShader(orbital ? orbit.p : march.p,nullptr,0);
@@ -1060,12 +1065,12 @@ struct Renderer {
             head=output;
             if (!reuse) ++age;
         }
-        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s%s%s",
+        snprintf(message,sizeof message,"Rendering %ux%u -> %ux%u color %d depth %d samples %u history %s mode %s weather %s stride %u%s%s%s%s",
                  rw,rh,w,h,view.Format,last.Format,last.SampleDesc.Count,
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
                  orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
                  request ? (earth->replayMode ? "era5-replay" : previewEarth ? "earth-preview" : "earth") : "procedural",stride,
-                 restore ? (paired[id&31] ? " particles" : " plume") : "",
+                 zoomColumns ? "x1" : "", restore ? (paired[id&31] ? " particles" : " plume") : "",
                  flareFrame==id ? " flare" : "", next.bound ? " light" : "");
         return true;
     }

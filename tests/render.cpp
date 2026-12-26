@@ -337,7 +337,8 @@ static bool runFlight(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Te
 // history) so shape drift during motion cannot hide behind settled return frames.
 static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3D11Texture2D* read,
                            ID3D11RenderTargetView* target, ID3D11DepthStencilView* dsv,
-                           ID3D11Query* clock, bool fast, int liveSteps = 32, int liveDiv = 2) {
+                           ID3D11Query* clock, bool fast, int liveSteps = 32, int liveDiv = 2,
+                           bool sampling = false) {
     const char* cases[]={"zoom_near","zoom_mid","zoom_high","fov_zoom","fov_high",
                          "rotate_yaw","rotate_pitch","warp_fast","zoom_ceil","zoom_far",
                          "shadow_dolly","shadow_lowsun","shadow_pan"};
@@ -345,12 +346,16 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
     const int warm=24, moving=24;
     const int refs[]={0,8,12,16,23};
     const float sky[]={.16f,.31f,.45f,1};
-    puts("case frame total_ms stride");
+    puts(sampling ? "case mode frame total_ms stride history prep_ms march_ms accum_ms resolve_ms"
+                  : "case frame total_ms stride");
     int base=1200000;
     for (int ci=0; ci<ncases; ci++) {
         // Full mode (--consistency) covers all 13 cases; fast32 replaces the cold
         // native 160-step references with converged same-divisor ones.
         int sc = ci;
+        if (sampling && sc!=1 && sc!=4 && sc!=6) continue;
+        const char* mode = nullptr;
+        int sampleTick = 0;
         auto pose=[&](int tick, bool truth) {
             float R=6371000.f, layerX=1350.f, layerY=6900.f, ext=.0017f, stormTop=12500.f;
             float alt=3100, pitch=-.08f, yaw=0, fovScale=1.f, phase=0, sunY=.65f, sunW=.25f;
@@ -399,6 +404,13 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
                 alt=5500; pitch=-.42f; cover=.48f; sunY=.40f; sunW=.50f; shafts=0; lon=0;
                 camX=75.f*tick; yaw=.5f*.017453293f*tick;
             }
+            if (sampling) {
+                // Slow lens sweep and reversal. Hold the peak through a cut.
+                float u = fminf(1.f,fminf(tick,16-tick)/6.f);
+                fovScale = (sc==4 ? .42f : .65f) - .09f*u;
+                dolly = 0;
+                if (sc==6) pitch = -.08f+.01f*tick;
+            }
             float c=cosf(pitch), s=sinf(pitch), cy=cosf(yaw), sy=sinf(yaw);
             Params p={{camX,R+alt,camZ,R},
                 {.96f*fovScale*cy,0,-.96f*fovScale*sy,.1f},
@@ -432,7 +444,17 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
                    ctx->GetData(stamps[0].p,&a,sizeof a,0)==S_OK &&
                    ctx->GetData(stamps[4].p,&b,sizeof b,0)==S_OK;
                 const char* stride=strstr(message,"stride ");
-                if (ok) printf("%s %d %.4f %d\n",cases[sc],id-base-warm,1000.*(b-a)/data.Frequency,
+                if (ok && sampling) {
+                    UINT64 t[5]={a,0,0,0,b};
+                    for (int i=1;i<4;i++)
+                        ok &= ctx->GetData(stamps[i].p,&t[i],sizeof(UINT64),0)==S_OK;
+                    if (ok) {
+                        double ms=1000./data.Frequency;
+                        printf("%s %s %d %.4f %d %.0f %.4f %.4f %.4f %.4f\n",cases[sc],mode,sampleTick,
+                               ms*(b-a),stride ? atoi(stride+7) : 0,renderer.previous.temporal[0],
+                               ms*(t[1]-a),ms*(t[2]-t[1]),ms*(t[3]-t[2]),ms*(b-t[3]));
+                    }
+                } else if (ok) printf("%s %d %.4f %d\n",cases[sc],id-base-warm,1000.*(b-a)/data.Frequency,
                                stride ? atoi(stride+7) : 0);
             }
             for (int y=360;y<1080 && ok;y++)
@@ -441,6 +463,30 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             return ok;
         };
         char name[96];
+        if (sampling) {
+            const char* modes[] = {"raw","full","sparse","ref"};
+            for (int m=0;m<4;m++) {
+                mode = modes[m];
+                Configure(m==1 ? 5 : 1);
+                snprintf(name,sizeof name,".build/sample_%s_%s.rgba",cases[sc],mode);
+                FILE* capture=fopen(name,"wb");
+                if (!capture) return false;
+                // A gap resets history without disabling the lighting volume.
+                bool cold = m==0 || m==3;
+                for (int k=cold ? 0 : -16;k<=16;k++) {
+                    sampleTick = k<0 ? 0 : k;
+                    Params p=pose(sampleTick,false);
+                    if (m==3) p.style[1]=160;
+                    base += cold || k==8 ? 2 : 1;
+                    if (!frame(p,base,k<0 ? nullptr : capture,k>=0)) {
+                        fclose(capture);
+                        return false;
+                    }
+                }
+                if (fclose(capture)) return false;
+            }
+            continue;
+        }
         snprintf(name,sizeof name,".build/cons_%s.rgba",cases[sc]);
         FILE* out=fopen(name,"wb");
         if (!out) return false;
@@ -558,6 +604,8 @@ static bool run(bool detail, bool uhd, bool benchmark, bool sweep, Sequence scen
     if (motion==2) return runFlight(ctx.p,color.p,read.p,target.p,dsv.p,clock.p);
     if (motion==3) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,false,consSteps,consDiv);
     if (motion==4) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,true,consSteps,consDiv);
+    if (motion==5) return runConsistency(ctx.p,color.p,read.p,target.p,dsv.p,clock.p,false,consSteps,
+                                        divMask==0x1e ? 2 : consDiv,true);
     if (!sequence && !benchmark && !detail && !uhd &&
         !checkParticles(device.p,ctx.p,color.p,read.p,target.p,dsv.p,w,h)) return false;
     if (sequence) {
@@ -1108,7 +1156,7 @@ int main(int argc, char** argv) {
     if (!strcmp(mode,"--handoff")) scene=Sequence::handoff;
     bool sweep=!strcmp(mode,"--sweep");
     int motion=!strcmp(mode,"--motion") ? 1 : !strcmp(mode,"--flight") ? 2 :
-               !strcmp(mode,"--consistency") ? 3 :
+               !strcmp(mode,"--consistency") ? 3 : !strcmp(mode,"--sampling") ? 5 :
                (!strcmp(mode,"--consistency-fast") || !strcmp(mode,"--consistency32")) ? 4 : 0;
     bool ok=run(!strcmp(mode,"--detail"), !strcmp(mode,"--uhd"),
                 scene!=Sequence::none || sweep || !strcmp(mode,"--benchmark") || motion,sweep,scene,flags,motion,
