@@ -1370,8 +1370,9 @@ float3 earthOffset(float3 n) {
     return .61*(noise3(dir.zxy*(eye.w/217000)).abr-.5);
 }
 
-float4 earthWeather(float3 n, out float4 profile) {
+float4 earthWeather(float3 n, out float4 profile, out float4 optics) {
     profile = 0;
+    optics = 1;
     float3 gn = geographic(n);
     float4 layers,state;
 #ifdef ASVC_REPLAY
@@ -1445,6 +1446,17 @@ float4 earthWeather(float3 n, out float4 profile) {
     profile.x *= 1+.22*shield;
     coverR += (1-coverR)*shield*.61;
     upperR += (1-upperR)*shield*.55;
+    // Grid-mean paths (kg/m²) are shared between overlapping layers.
+    // Estimate in-cloud concentration over occupied depth in km. Mid
+    // thickness is unresolved. Allocate ice to mid/high by their cover
+    // and give it less visible extinction per unit mass than liquid.
+    float lowKm = max(.32,profile.x*(layer.y-layer.x)*.001);
+    float liquid = layers.a/max(.20,layers.r*lowKm+layers.g);
+    float frozen = state.x/max(.20,layers.g+layers.b);
+    // Soft bounds retain support under quantization and cap storm cores.
+    // The atlas has already applied its own optical response to coverage.
+    float3 water = float3(liquid,liquid+.28*frozen,liquid+.28*state.x);
+    optics.xyz = .43+1.14*water/(water+.055);
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);
@@ -1468,17 +1480,19 @@ float4 earthWeather(float3 n, out float4 profile) {
 // Interpolate vertical state at the same weather anchors as coverage.
 // Row 0 holds coverage, stability, base and mid coverage. Row 1 carries
 // normalized low thickness, sheet affinity, convection and cellular relief.
-typedef float2x4 FlightWeather;
+// Row 2 carries low, middle and convective extinction multipliers.
+typedef float3x4 FlightWeather;
 FlightWeather weather(float3 p) {
     float4 profile = 0;
+    float4 optics = 1;
     float3 n = normalize(p);
 #ifdef ASVC_EARTH
     [branch] if (temporal.w>0) {
-        float4 column = earthWeather(n,profile);
-        return FlightWeather(column,profile);
+        float4 column = earthWeather(n,profile,optics);
+        return FlightWeather(column,profile,optics);
     }
 #endif
-    return FlightWeather(weatherAt(n,fronts(n),style.z),profile);
+    return FlightWeather(weatherAt(n,fronts(n),style.z),profile,optics);
 }
 
 // Storm potential and growth phase are fixed at the cell centre.
@@ -1749,7 +1763,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #endif
     float tower = convection(p,h,fine,cell,cone);
 #ifdef ASVC_REPLAY
-    tower *= smoothstep(0,.035,w.x);
+    tower *= smoothstep(0,.035,w.x)*parcel[2].z;
 #ifdef ASVC_TOWER_FIXTURE
     // Test harness only. Condensate still feeds the updraft but the
     // supporting sheet is invisible to view and lighting rays alike.
@@ -1825,7 +1839,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #endif
             wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
-        tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
+        tower = max(tower,parcel[2].y*.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
                     *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
     }
     if (!hasLow) return tower;
@@ -1920,7 +1934,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
                         *smoothstep(.48,.80,w.y);
     float solid = max(stratus*continuity,layer.z*interiorSheet);
     float u = (h-bottom)/(crown-bottom);
-    float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
+    float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a)*parcel[2].x;
     [branch] if (solid>=1) return max(tower,slab);
 #endif
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
@@ -2003,7 +2017,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
     float cloudMass = bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3);
 #ifdef ASVC_REPLAY
-    cloudMass = lerp(cloudMass,slab,solid);
+    cloudMass = lerp(cloudMass*parcel[2].x,slab,solid);
 #endif
     return max(tower,cloudMass);
 }
