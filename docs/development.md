@@ -208,6 +208,21 @@ successive frames. It includes differences in moving detail. Check the
 paired crops in `range.png` for visible jumps and inspect the full frames
 when the worst region moves.
 
+For sparse reconstruction, capture the same 1440p annual replay with
+`--cape-detail` under the `before` and `after` tags. Run once more with
+`--cape-detail-full` and tag `full` using the same density and lighting.
+
+    python tests/compare_cape.py .build/runs/before/replay .build/runs/after/replay .build/runs/comparison --cape-detail .build/runs/full/replay
+
+The 110 km camera arm rotates 6 degrees per frame, reverses at frame 8
+and stops at 16. The full grid traces every pixel at the configured
+divisor with history reset each frame. This isolates reconstruction
+error during rotation. During the hold, history also averages sampling
+noise, so a difference from a single fresh frame can be desirable.
+`detail.csv` reports absolute RGB error, the number of pixels with any
+channel off by more than 16 levels, and the frame-to-frame change in
+signed error. Inspect `detail.png` for softened edges or repeating patterns.
+
 ### Isolating the cost of fresh rays
 
 Run the optional Cape probes on an idle GPU with the annual replay, noise

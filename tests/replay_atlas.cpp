@@ -223,6 +223,7 @@ int main(int argc, char** argv) {
     bool atlasOnly = false;
     bool leoOnly = false;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
+    bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
     bool runTemporal = false;
     bool skipRef = false;
@@ -241,6 +242,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-range")) { capeRange = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--cape-detail") || !strcmp(argv[ai], "--cape-detail-full")) {
+            fullGrid = !strcmp(argv[ai], "--cape-detail-full");
+            capeDetail = capeMotion = runBench = true;
+            runAtlas = false;
+        }
         else if (!strcmp(argv[ai], "--flight-bench")) { runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
@@ -796,9 +802,10 @@ int main(int argc, char** argv) {
                 {"grazing450",450,0,-12,82710}, {"grazing800",800,0,-12,82710}
             };
             const float halfY=.57735027f, halfX=halfY*RW/RH;
-            if (capeMotion && !capeRange) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
+            const bool capture = capeRange || capeDetail;
+            if (capeMotion && !capture) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
             for (const auto& sc:tracks) {
-                if (capeRange && strcmp(sc.name,"spin")) continue;
+                if (capture && strcmp(sc.name,"spin")) continue;
                 const bool sweep=!strcmp(sc.name,"sweep"), turn=!strcmp(sc.name,"turn");
                 const bool pivot=!strcmp(sc.name,"arc") || !strcmp(sc.name,"spin");
                 if (!capeMotion && !sweep && !turn && !pivot) continue;
@@ -821,20 +828,27 @@ int main(int argc, char** argv) {
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
                 H.frameId+=10;
-                if (capeRange) {
-                    // Hold UT, FOV and aim fixed. Traverse 25 to 185 km and
-                    // back, then hold for history recovery. Capture every pose
-                    // for matched shader comparisons, separate from profiling.
-                    for (int i=-56;i<=40;i++) {
+                if (capture) {
+                    // Freeze UT and FOV. Either extend the arm and return,
+                    // or rotate through eight poses and back. Hold to observe
+                    // history recovery. The reference traces every ray anew.
+                    if (fullGrid) Configure(1 | 4);
+                    for (int i=-56;i<(capeDetail ? 32 : 41);i++) {
                         int step=i<0 || i>32 ? 0 : 16-abs(i-16);
                         int km=25+10*step;
-                        renderFrame(pose(19,km*1000.f),axes,nullptr);
+                        int tick=i<0 || i>16 ? 0 : 8-abs(i-8);
+                        if (fullGrid) H.frameId+=10;
+                        renderFrame(capeDetail ? pose(tick) : pose(19,km*1000.f),axes,nullptr);
                         EXPECT(renderer.lastId==H.frameId);
                         if (i<0) continue;
+                        if (fullGrid) EXPECT(renderer.previous.orbit[2]==0 && renderer.age==1);
+                        if (capeDetail && !fullGrid && official && i>=1 && i<=16)
+                            EXPECT(renderer.previous.orbit[2]==2 && renderer.age==1);
                         uint8_t* pixels=nullptr;
                         EXPECT(readFrame(&pixels));
                         char file[64];
-                        snprintf(file,sizeof file,"range_%02d_%03dkm.rgba",i,km);
+                        if (capeDetail) snprintf(file,sizeof file,"detail_%02d.rgba",i);
+                        else snprintf(file,sizeof file,"range_%02d_%03dkm.rgba",i,km);
                         EXPECT(saveBuf(file,pixels));
                         free(pixels);
                     }

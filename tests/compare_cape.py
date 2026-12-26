@@ -72,6 +72,30 @@ def worst_tile(delta):
     return np.s_[i*180:(i+1)*180, j*320:(j+1)*320]
 
 
+def compare_detail(before, after, reference, output):
+    """Compare the moving sparse grid and its recovery with fresh rays."""
+    output.mkdir(parents=True, exist_ok=True)
+    rows, previous = [], {}
+    with (output / "detail.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["tick", "variant", "mae", "pixels_over_16", "peak", "temporal_mae", "tile_mae"])
+        for tick in range(32):
+            ref, a, b = [read(folder, "detail", f"{tick:02}") for folder in (reference, before, after)]
+            for label, frame in (("control", a), ("candidate", b)):
+                delta = np.subtract(frame, ref, dtype=np.int16)
+                diff = np.abs(delta)
+                change = np.abs(delta - previous[label]).mean() if tick else 0
+                previous[label] = delta
+                writer.writerow([tick, label, diff.mean(), (diff.max(axis=2)>16).sum(),
+                                 diff.max(), change, diff[worst_tile(diff)].mean()])
+            if tick in (4, 8, 16, 18, 31):
+                tile = worst_tile(np.abs(np.subtract(b, a, dtype=np.int16)))
+                rows.append((f"Frame {tick}", [v[tile].copy() for v in (ref, a, b)]))
+    panel(output / "detail.png", "Cape   /   6 degree pivot, reversal and stop",
+          "1440p   |   1:1 maximum change crops   |   reverse at 8, stop at 16   |   fixed weather",
+          ["Full grid, no history", "Control", "Candidate"], rows)
+
+
 def compare_range(before, after, output):
     """Find large local errors and changes in those errors during the same camera move."""
     output.mkdir(parents=True, exist_ok=True)
@@ -171,7 +195,12 @@ if __name__ == "__main__":
     mode.add_argument("--logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                       help="also compare two complete --cape-motion logs")
     mode.add_argument("--cape-range", action="store_true", help="compare two --cape-range captures")
+    mode.add_argument("--cape-detail", type=Path, metavar="REFERENCE",
+                      help="compare --cape-detail captures to a --cape-detail-full directory")
     args = ap.parse_args()
+    if args.cape_detail:
+        compare_detail(args.before, args.after, args.cape_detail, args.output)
+        raise SystemExit(0)
     if args.cape_range:
         compare_range(args.before, args.after, args.output)
         raise SystemExit(0)
