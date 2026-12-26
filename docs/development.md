@@ -87,6 +87,14 @@ narrow view (vertical FOV below about 38°) restores direct lighting in this
 band. The 32 km near-flight cache and Kerbin use their existing paths.
 Inspect the first frames after stopping for residual shading in history.
 
+**P7 quality trade-off.** The 128 km grid samples lighting at 1 km intervals
+along each horizontal axis. During rapid travel it can soften real cloud
+ridges and turn narrow shadows into broad patches. It also hides some
+speckle. The underlying sampling noise remains. Compare the 115 km outward
+and 65 km return frames of `--cape-range` and the first held frames of
+`--cape-detail` against direct lighting. Use a higher-sample reference to
+distinguish stable relief from transient grain.
+
 Read budget.txt beside the replay log. Each timed window appears once even if
 multiple poses were saved. Prioritize scenes above 16 ms in mean or p95. A
 scene below 10 ms in both can trade some performance for a larger improvement

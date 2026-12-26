@@ -1265,6 +1265,9 @@ struct Renderer {
         // queries during fast RSS camera orbits. Keep the local 32 km grid
         // below this band. Restrict the coarse grid to wide downward views
         // with a complete annual atlas, outside the orbital transition.
+        // TODO(P7): Preserve shadow gradients within the 1 km cells. The
+        // interpolated light suppresses speckle but also flattens real cloud
+        // ridges and replaces small shadows with broad patches.
         const float localLimit=ceiling+16500.f;
         const bool regional = filter && request && earth->replayV2 && !previewEarth &&
             p.orbit[3]>0 && nxtMix==1.f && p.orbit[0]==0 && slow && p.style[1]<=48 &&
@@ -1283,6 +1286,9 @@ struct Renderer {
         }
         // Prewarm during a hold. Hysteresis avoids toggling as the camera
         // slows. Restore direct lighting on a stop or a lens change.
+        // TODO(P7): Check the handoff during deceleration and reversal.
+        // Compare the 115 km outward and 65 km return views against direct
+        // lighting before changing the speed or field-of-view limits.
         bool wasRegional=lights.regional && previous.lightInfo[3]>0;
         float threshold=wasRegional ? 750.f : 1000.f;
         bool rapid=regional && same && fixedLens &&
@@ -1426,6 +1432,8 @@ struct Renderer {
         p.lightEast[3]=lightExtent;
         p.lightNorth[3]=next.activeBasis.span;
         p.lightUp[3]=0;
+        // TODO(P7): Measure how long coarse shading persists in history
+        // after direct lighting resumes. Avoid a full-grid stall on stop.
         bool useLight=next.bound && (!regional || rapid);
         p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD;
         p.lightInfo[3]=useLight ? 1.f : 0.f;
