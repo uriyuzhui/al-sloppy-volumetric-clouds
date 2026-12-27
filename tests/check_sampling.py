@@ -72,10 +72,27 @@ def cumulus_rows(folder, field=False):
                   (*np.percentile(reversal, [95, 99]), 100 * (red > 120).mean()))
 
 
-def cumulus_climb(folder):
+def street_axis(mask):
+    """Row direction (degrees north of east) and concentration at 3–9 km."""
+    h, w = mask.shape
+    window = np.outer(np.hanning(h), np.hanning(w))
+    power = abs(np.fft.fft2(window * (mask - mask.mean())))**2
+    east = np.fft.fftfreq(w, d=36/h)[None, :]
+    north = -np.fft.fftfreq(h, d=36/h)[:, None]
+    freq = np.hypot(east, north)
+    power *= (freq >= 1/9) & (freq <= 1/3)
+    # Spectral peaks are perpendicular to the rows. Double angles to
+    # combine opposite directions without requiring a particular wind sign.
+    moment = -(power * np.exp(2j*np.arctan2(north, east))).sum() / max(1e-12, power.sum())
+    return np.angle(moment, deg=True)/2, abs(moment)
+
+
+def cumulus_climb(folder, street_deg=None):
     """Track apparent cloud area and overlap across the fixed-footprint climb."""
     from PIL import Image
-    print(folder, 'altitude_m bright_pct overlap_with_40km_pct')
+    print(folder, 'altitude_m bright_pct overlap_with_40km_pct',
+          'row_deg concentration' if street_deg is not None else '')
+    failed = []
     baseline = np.memmap(folder / 'climb-40000.rgba', dtype='u1', mode='r')
     baseline = baseline.reshape(540, 960, 4)[:, :, 0] > 120
     for altitude in (30000, 40000, 47500, 55000, 62500, 70000, 90000):
@@ -87,7 +104,16 @@ def cumulus_climb(folder):
         mask = data[:, :, 0] > 120
         union = (mask | baseline).sum()
         overlap = 100 * (mask & baseline).sum() / union if union else np.nan
-        print(altitude, '%.2f %.2f' % (100 * mask.mean(), overlap))
+        stats = ''
+        if street_deg is not None:
+            axis, strength = street_axis(mask)
+            stats = f'{axis:.2f} {strength:.2f}'
+            error = abs((axis - street_deg + 90) % 180 - 90)
+            if error > 12 or strength < .45:
+                failed.append(altitude)
+        print(altitude, '%.2f %.2f' % (100 * mask.mean(), overlap), stats)
+    if failed:
+        raise SystemExit(f'Weak or misaligned streets (expected {street_deg:g} degrees) at {failed} m')
 
 
 def main():
@@ -101,11 +127,15 @@ def main():
                     help='save 960x540 field PNGs and measure stripes in the road view')
     cu.add_argument('--cu-climb', action='store_true',
                     help='save 960x540 ascent PNGs and compare with the 40 km view')
+    ap.add_argument('--street-deg', type=float,
+                    help='check isolated --cu-climb rows against this angle north of east')
     args = ap.parse_args()
+    if args.street_deg is not None and (not args.cu_climb or not np.isfinite(args.street_deg)):
+        ap.error('--street-deg requires --cu-climb and a finite angle')
     if args.cu_climb:
         if args.reference:
             cumulus_climb(args.reference)
-        cumulus_climb(args.captures)
+        cumulus_climb(args.captures, args.street_deg)
         return
     if args.cu_replay or args.cu_field:
         if args.reference:

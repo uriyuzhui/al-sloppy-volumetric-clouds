@@ -252,6 +252,28 @@ above 120 and their intersection over union with the 40 km mask.
 These daylight ocean diagnostics depend on exposure and parallax.
 They do not measure the ERA5 cover fraction.
 
+For cloud streets use the same climb with a pure low layer and fixed wind.
+The flight volume and nearby orbital shell share broken bands in the
+advected low layer. Their axis follows the local low wind. The nominal
+spacing is 5.5 km times the horizontal style scale. Street affinity,
+wind speed, deep convection and precipitation determine how much of
+the low layer organizes into rows. The distant atlas retains its own
+weather texture.
+
+```powershell
+python tests/isolated_clouds.py --case streets-ne --output .build/runs/streets
+.build/replay_atlas.exe .build/runs/streets/streets-ne.asvr cu --kerbin --cu-field --cu-climb --software --steps 32 --divisor 2 --res 960x540 --out-dir .build/runs/streets/ne --shader-cache .build/shader_cache
+python tests/check_sampling.py --cu-climb .build/runs/streets/ne --street-deg 45
+```
+
+Repeat with `streets` (0°), `streets-n` (90°) and `streets-se` (−45°).
+The test measures direction north of east modulo 180° in the 3–9 km
+wavelength band. Each view must be within 12° of the wind with angular
+concentration ≥0.45 on a 0–1 scale. These limits are for isolated,
+steady winds. Inspect `streets-calm` without `--street-deg` for the absence
+of forced rows. Check the individual frames for excessive regularity,
+unbroken ribbons, speckles and shadow drift.
+
 To check wind motion across the same transition, run
 
 ```powershell
