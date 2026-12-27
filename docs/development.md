@@ -810,6 +810,46 @@ the same weather stream, time and cameras using the following commands.
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr probes --ray-view density --shader-cache .build/shader_cache
 ```
 
+### Adaptive flight refresh trial
+
+Use `--refresh-review all --physical-sky` for a flight-speed comparison
+at 2560×1440, divisor 2 and 32 steps, advancing replay time by 1/60 s
+per tick. Repeat in separate output directories with `--adaptive-refresh`,
+`--force-columns` or `--dense-review`. Only the adaptive option exercises
+the candidate scheduler. The two diagnostic controls deliberately replace
+lower-cost layouts with alternating columns or a full trace. The full
+trace still uses temporal filtering.
+
+The test covers lateral travel from 0 to 100 metres per frame, forward
+motion, turns, repeated crossings of the 100 m threshold, stopping, a
+5 degree lens and different altitudes. The camera displacement stays
+fixed when `--review-30hz` halves the clock rate. Compare equal speeds
+using twice the displacement at 30 Hz. These are simulated time steps,
+independent of measured GPU time. `--refresh-review short` selects the
+first five tracks (5, 1, 20, 60 and 100 m per frame) for weather fixtures.
+Both runs save ticks 16–18 for these tracks alongside the usual live
+tick 19 and settled captures. The full run also saves those frames for
+the boundary track. Compare the same tick and camera pose across runs.
+
+For a separate high-speed stress test, use `--refresh-sweep --physical-sky` with the ERA5 replay harness at
+2560×1440, divisor 2 and 32 steps. Repeat with `--adaptive-refresh`
+in a separate directory. The first track holds 101 metres per frame.
+The remaining tracks cover slow drift, a speed ramp with a stop, a
+turn and fast travel. The ramp checks the layout on each tick.
+`--clear-control` also accepts the switch for isolated weather tests.
+Compare the live and settled captures at native scale. Inspect fine
+edges and alternating columns on successive frames before adoption.
+
+The trial uses bit 6 only in profiling builds. The shipping scheduler
+already caps fast travel at a 2×2 grid from 60 metres per frame.
+The trial replaces that grid during steady translation at 1.5–12 km
+with a fixed lens and enough valid history. It enters at 100 to under
+130 metres per frame and exits at 150 metres per frame or when the
+existing cheaper grid takes over. The printed
+layout `2x1` traces alternating columns and all rows of the flight buffer.
+These thresholds refer to camera displacement per rendered frame,
+so slow flights may never enter the trial.
+
 ### Flight horizon and atmospheric scattering
 
 Use `--ray-view stats` for a probe-count image and a per-track

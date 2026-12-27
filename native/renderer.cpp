@@ -31,6 +31,7 @@ template<class T> struct Ref {
 #ifdef ASVC_PROFILE
 #include <d3d11shader.h>
 static Ref<ID3D11Query> stamps[8];
+static bool profileColumns=false;
 static void reportMarch(const char* name, ID3DBlob* code) {
     Ref<ID3D11ShaderReflection> reflection;
     D3D11_SHADER_DESC desc={};
@@ -55,7 +56,7 @@ struct Guard {
 static char message[4096] = "Waiting for camera";
 // Development switch (Configure): bit0 lighting volume, bit1 density field,
 // bit2 fixed-resolution integration, bit3 shell unification, bit4 STBN,
-// bit5 keep the sparse sub-grid during FOV zoom (A/B for the zoom policy).
+// bit5 keep the sparse sub-grid during FOV zoom, bit6 profile-only adaptive flight columns.
 // Default: the lighting volume (stage 1), which passed its gates.
 static int experiment = 1;
 struct Params {
@@ -1392,9 +1393,9 @@ struct Renderer {
         // Alternate columns during moderate zoom. Keep full traces on cuts,
         // large magnification jumps and shallow views above the deck where
         // distant clouds lose their silhouettes under horizontal decimation.
-        bool zoomColumns = fovChange && age>=3 && slow && !(experiment & 4) &&
+        bool halfWidth = fovChange && age>=3 && slow && !(experiment & 4) &&
             upOld<=upNow*1.24f && (altitude<=ceiling || directionDot(eye,p.forward)<-.32f);
-        if (zoomColumns) stride=2;
+        if (halfWidth) stride=2;
         float ice=fmaxf(ceiling+200.f,p.layer[1]+3600.f*p.style[0]);
         bool fixedLens=upNow>0 && fabsf(upNow-upOld)<.001f*upNow;
         if (!fovChange && !(experiment & 4) && slow && filter &&
@@ -1427,8 +1428,28 @@ struct Renderer {
             (slow || (request && earth->replayV2 && !previewEarth &&
              fabs(request->time-earth->schedule.previous)<.25 && flightDeltaMag<32.f)) &&
             distantSpin(p,ice)) stride=2;
+#ifdef ASVC_PROFILE
+        // Compare the old 2x1 trial against the shipping 2x2 travel cap.
+        // Keep the existing cut, zoom and cheaper grid decisions intact.
+        if ((experiment & 64) && !(experiment & 4) && stride==2 && same &&
+            age>=3 && request && earth->replayV2 && slow && fixedLens &&
+            altitude>=1500 && altitude<12000 && upNow>=.16f && p.style[1]<64) {
+            float limit=previous.orbit[2]==2.5f ? 150.f : 130.f;
+            float angularStep=3.f*sqrtf(upNow)/rh; // 1.5 vertical trace pixels
+            float rotation2=fmaxf(distanceSquared(p.forward,previous.forward),
+                fmaxf(distanceSquared(p.up,previous.up),distanceSquared(p.right,previous.right)));
+            if (travel2>=100.f*100.f && travel2<limit*limit && rotation2<angularStep*angularStep) {
+                halfWidth=true;
+            }
+        }
+        // Cost control only. What if we also replaced the cheaper grids?
+        if (profileColumns && same && age>=3 && fixedLens && slow) {
+            stride=2;
+            halfWidth=true;
+        }
+#endif
         // 2.5 selects the 2x1 layout in updatePitch and updateOffset.
-        p.orbit[2]=zoomColumns ? 2.5f : stride>1 ? float(stride) : 0.f;
+        p.orbit[2]=halfWidth ? 2.5f : stride>1 ? float(stride) : 0.f;
         // Pause still renders the game and its UI. Reuse a converged
         // cloud image only for an unchanged local view and weather.
         // Re-read scene depth and resolve every frame for foreground FX.
@@ -1716,7 +1737,7 @@ struct Renderer {
             ID3D11ShaderResourceView* lightView=useLight ? lightVolume[next.active].read.p : nullptr;
             ctx->PSSetShaderResources(17,1,&lightView);
             if (stride>1) {
-                UINT rows=zoomColumns ? rh : (rh+stride-1)/stride;
+                UINT rows=halfWidth ? rh : (rh+stride-1)/stride;
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float(rows),0,1};
                 ctx->RSSetViewports(1,&compact);
             }
@@ -1808,7 +1829,7 @@ struct Renderer {
                  reuse ? "paused" : !filter ? "off" : age>1 ? "active" : "reset",
                  semantic ? "semantics" : orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
                  request ? (earth->replayMode ? "era5-replay" : previewEarth ? "earth-preview" : "earth") : "procedural",stride,
-                 zoomColumns ? "x1" : "", restore ? (paired[id&31] ? " particles" : " plume") : "",
+                 halfWidth ? "x1" : "", restore ? (paired[id&31] ? " particles" : " plume") : "",
                  flareFrame==id ? " flare" : "", screenshot ? " screenshot" : next.bound ? " light" : "");
         return true;
     }

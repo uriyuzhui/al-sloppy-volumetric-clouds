@@ -402,7 +402,8 @@ int main(int argc, char** argv) {
     bool clearControl = false;
     int rayView = 0;
     bool probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
-    bool noScattering=false;
+    bool noScattering=false, adaptiveRefresh=false, refreshSweep=false;
+    bool refreshReview=false, shortReview=false, denseReview=false, review30=false;
     float fadeOverride=-1;
     bool limbViews=false, limbOrbit=false, noCast=false, compareDecks=false, physicalSky=false, solarSweep=false;
     bool capeDetail = false, fullGrid = false;
@@ -476,6 +477,21 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai],"--adaptive-refresh")) adaptiveRefresh=true;
+        else if (!strcmp(argv[ai],"--refresh-review") && ai+1<argc) {
+            const char* mode=argv[++ai];
+            shortReview=!strcmp(mode,"short");
+            EXPECT(shortReview || !strcmp(mode,"all"));
+            refreshReview=clearControl=capeMotion=runBench=true;
+            runAtlas=false;
+        }
+        else if (!strcmp(argv[ai],"--force-columns")) profileColumns=true;
+        else if (!strcmp(argv[ai],"--dense-review")) denseReview=true;
+        else if (!strcmp(argv[ai],"--review-30hz")) review30=true;
+        else if (!strcmp(argv[ai],"--refresh-sweep")) {
+            refreshSweep=clearControl=capeMotion=runBench=true;
+            runAtlas=false;
+        }
         else if (!strcmp(argv[ai], "--limb")) { limbViews = clearControl = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--solar-sweep")) { solarSweep=true; }
         else if (!strcmp(argv[ai], "--physical-sky")) { physicalSky=true; }
@@ -541,6 +557,13 @@ int main(int argc, char** argv) {
 
     Harness H;
     EXPECT((!horizonOverride && !noScattering && fadeOverride<0) || (runBench && capeMotion && !semantics && !warpBench));
+    EXPECT(!(profileColumns || denseReview || review30) || refreshReview);
+    EXPECT(int(profileColumns)+int(denseReview)+int(adaptiveRefresh)<=1);
+    EXPECT(!refreshReview || !refreshSweep);
+    if (denseReview) Configure(1 | 4);
+    EXPECT(!(adaptiveRefresh || refreshSweep || refreshReview) || (clearControl && !limbViews && !capeRange &&
+        !capeDetail && !semantics && !warpBench && profilePass==ProfilePass::Normal));
+    if (adaptiveRefresh) Configure(1 | 64);
     EXPECT(!noCast || (clearControl && !capeRange && !capeDetail && profilePass==ProfilePass::Normal));
     EXPECT(!(solarSweep || limbOrbit) || limbViews);
     EXPECT(!physicalSky || (clearControl && !capeRange && !capeDetail && !semantics && !warpBench));
@@ -1646,15 +1669,42 @@ int main(int argc, char** argv) {
             };
             const float sweepElev[]={75,30,12,5.2f,.2f,-1.8f,-3.7f,-6};
             static_assert(sizeof sweepElev/sizeof *sweepElev==sizeof sweepSun/sizeof *sweepSun,"solar sweep");
-            const Track* tracks=solarSweep ? sweepSun : limbViews ? limb : standard;
-            const int nTracks=solarSweep ? sizeof sweepSun/sizeof *sweepSun : limbViews ? sizeof limb/sizeof *limb : sizeof standard/sizeof *standard;
+            const Track refresh[]={
+                {"low",101,0,-8,5600}, {"drift",5,0,-8,5600}, {"refresh",0,0,-8,5600},
+                {"bank",101,.6f,-8,5600}, {"fast",175,0,-8,5600}
+            };
+            // Hold 2x1 through small excursions above the entry threshold.
+            const int travel[]={0,1,5,20,50,90,99,101,129,135,149,150,141,130,129,101,200,150,101,0};
+            // Metres per frame. The first five also run on isolated fixtures.
+            const Track review[]={
+                {"m5",5,0,-8,5600}, {"m1",1,0,-8,5600}, {"m20",20,0,-8,5600},
+                {"m60",60,0,-8,5600}, {"m100",100,0,-8,5600},
+                {"m0",0,0,-8,5600}, {"half",.5f,0,-8,5600}, {"oneHalf",1.5f,0,-8,5600},
+                {"m2",2,0,-8,5600}, {"m3",3,0,-8,5600}, {"m8",8,0,-8,5600},
+                {"m10",10,0,-8,5600}, {"m15",15,0,-8,5600}, {"m30",30,0,-8,5600},
+                {"m50",50,0,-8,5600}, {"m59",59,0,-8,5600}, {"m75",75,0,-8,5600},
+                {"m99",99,0,-8,5600}, {"forward5",5,0,-8,5600}, {"forward100",100,0,-8,5600},
+                {"turn5",5,.6f,-8,5600}, {"turn100",100,.6f,-8,5600},
+                {"boundary",0,0,-8,5600}, {"zoom100",100,0,-8,5600},
+                {"surface5",5,0,14,300}, {"surface100",100,0,14,300},
+                {"deck5",5,0,0,2500}, {"deck100",100,0,0,2500},
+                {"upper100",100,0,-8,12000}
+            };
+            const int boundary[]={0,1,2,5,10,20,40,59,60,75,99,100,99,100,99,60,59,5,1,0};
+            const Track* tracks=refreshReview ? review : refreshSweep ? refresh : solarSweep ? sweepSun : limbViews ? limb : standard;
+            const int nTracks=refreshReview ? (shortReview ? 5 : sizeof review/sizeof *review) :
+                refreshSweep ? sizeof refresh/sizeof *refresh : solarSweep ? sizeof sweepSun/sizeof *sweepSun : limbViews ? sizeof limb/sizeof *limb : sizeof standard/sizeof *standard;
             const float halfY=.57735027f, halfX=halfY*RW/RH;
             const bool capture = capeRange || capeDetail;
             if (capeMotion && !capture) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
             for (int ti=0;ti<nTracks;++ti) {
                 const Track& sc=tracks[ti];
                 const bool below = !strcmp(sc.name,"below");
-                if (clearControl && !limbViews) {
+                const bool ramp=!strcmp(sc.name,"refresh");
+                const bool threshold=!strcmp(sc.name,"boundary");
+                const bool narrow=!strcmp(sc.name,"zoom100");
+                const bool forward=!strncmp(sc.name,"forward",7);
+                if (clearControl && !limbViews && !refreshSweep && !refreshReview) {
                     if (!below && strcmp(sc.name,"still") && strcmp(sc.name,"turn") && strcmp(sc.name,"low")) continue;
                 } else if (below) continue;
                 if (capture && strcmp(sc.name,"spin")) continue;
@@ -1667,6 +1717,12 @@ int main(int argc, char** argv) {
                     // Cross the 3x3/2x2 boundary in both directions, with a
                     // small oscillation inside the hysteresis band each way.
                     float z=(tick-19)*sc.metres;
+                    if (threshold) {
+                        for (int j=tick+1;j<20;j++) z-=boundary[j];
+                    }
+                    if (ramp) {
+                        for (int j=tick+1;j<20;j++) z-=travel[j];
+                    }
                     if (sweep) {
                         const int delta[]={0,59,61,99,101,350,340,360,390,410,
                                            360,340,330,350,300,310,330,260,150,0};
@@ -1689,13 +1745,18 @@ int main(int argc, char** argv) {
                             {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
                             {fbDiv,0,0,12500},{.45f,.65f}};
                     }
-                    return Params{{6371000+sc.height-arm*sp,-arm*cp*cy,z-arm*cp*sy,6371000},
-                        {0,-sy*halfX,cy*halfX,.1f},{cp*halfY,-sp*cy*halfY,-sp*sy*halfY,3000000},
+                    float fx=narrow ? halfX*.0756f : halfX, fy=narrow ? halfY*.0756f : halfY;
+                    return Params{{6371000+sc.height-arm*sp,(forward ? z : 0.f)-arm*cp*cy,(forward ? 0.f : z)-arm*cp*sy,6371000},
+                        {0,-sy*fx,cy*fx,.1f},{cp*fy,-sp*cy*fy,-sp*sy*fy,3000000},
                         {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,noCast ? 0.f : .5f},{1350,6900,.36f,.0017f},
                         {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
-                if (limbViews || physicalSky) {
+                // All review tracks end at the same eye and orientation for
+                // a given altitude, pitch and lens. Reuse the reference sky.
+                bool reuseSky=refreshReview && ti && !narrow && strcmp(tracks[ti-1].name,"zoom100") &&
+                    sc.height==tracks[ti-1].height && sc.pitch==tracks[ti-1].pitch;
+                if (limbViews || (physicalSky && !reuseSky)) {
                     planet.clear();
                     H.makePlanetBg(RW,RH,pose(19),&planet.p,sc.height<40000,physicalSky);
                     EXPECT(planet.p);
@@ -1739,7 +1800,8 @@ int main(int argc, char** argv) {
                 for (int i=-warmup;i<20;i++) {
                     // Hold the first instant while priming the longer bake.
                     // Starting earlier would alter integrated wind.
-                    if (capeMotion && !solarSweep && (i==-warmup || i>-24)) benchUT+=.025;
+                    if (capeMotion && !solarSweep && (i==-warmup || i>-24))
+                        benchUT+=refreshReview ? 1./(review30 ? 30 : 60) : .025;
                     double ms=0;
                     renderFrame(pose(i<0 ? 0 : i),axes,&ms);
                     EXPECT(ms>=0 && renderer.lastId==H.frameId);
@@ -1752,7 +1814,8 @@ int main(int argc, char** argv) {
                         lastStride=stride;
                         if (i>0 && i<19 && official) {
                             if (sc.metres>=59 && sc.metres<=300 && sc.height>80000) EXPECT(stride>=3);
-                            if (!strcmp(sc.name,"low")) EXPECT(renderer.previous.orbit[2]==2.f);
+                            if (!strcmp(sc.name,"low"))
+                                EXPECT(renderer.previous.orbit[2]==(adaptiveRefresh && isV2 ? 2.5f : 2.f));
                             // Full refresh stalls and 3x3 raises fast-pan lag.
                             if (turn || pivot) EXPECT(stride==2);
                             if (pivot) EXPECT((renderer.age==1)==(sc.yaw==6));
@@ -1761,8 +1824,29 @@ int main(int argc, char** argv) {
                                 if (i<=4) EXPECT(stride==3);
                             }
                         }
+                        if (refreshSweep && official && isV2 && i>0) {
+                            const bool columns=!strcmp(sc.name,"low") ||
+                                (ramp && ((i>=7 && i<=10) || i==14 || i==15 || i==18));
+                            EXPECT((renderer.previous.orbit[2]==2.5f)==(adaptiveRefresh && columns));
+                            if (ramp && travel[i]>=60 && !(adaptiveRefresh && columns)) EXPECT(stride==2);
+                        }
+                        if (refreshReview && official && isV2 && i>=4) {
+                            bool eligible=(threshold ? boundary[i] : sc.metres)==100 && !narrow &&
+                                sc.yaw==0 && sc.height>=1500 && sc.height<12000;
+                            EXPECT((renderer.previous.orbit[2]==2.5f)==(profileColumns || (adaptiveRefresh && eligible)));
+                            if (denseReview) EXPECT(stride==1);
+                            if (i>=16 && i<19 && (ti<5 || threshold)) {
+                                uint8_t* pixels=nullptr;
+                                EXPECT(readFrame(&pixels));
+                                char path[96];
+                                snprintf(path,sizeof path,"%s_%d.rgba",sc.name,i);
+                                EXPECT(saveBuf(path,pixels));
+                                free(pixels);
+                            }
+                        }
                         if (!capeMotion) continue;
-                        printf("%s %d %d %.4f",sc.name,i,stride,ms);
+                        if ((adaptiveRefresh || profileColumns) && renderer.previous.orbit[2]==2.5f) printf("%s %d 2x1 %.4f",sc.name,i,ms);
+                        else printf("%s %d %d %.4f",sc.name,i,stride,ms);
                         for (double t:parts) printf(" %.4f",t);
                         puts("");
                         const double msPerTick=1000.0/frequency.QuadPart;
@@ -1831,7 +1915,10 @@ int main(int argc, char** argv) {
                     };
                     EXPECT(advance(59)==3);
                     const float steps[]={60,99,100,101,500};
-                    for (float metres : steps) EXPECT(advance(metres)==2);
+                    for (float metres : steps) {
+                        bool columns=adaptiveRefresh && isV2 && (metres==100 || metres==101);
+                        EXPECT(advance(metres)==(columns ? 2.5f : 2.f));
+                    }
                     for (int j=0;j<3;++j) {
                         p.up[j]*=.95f;
                         p.right[j]*=.95f;
