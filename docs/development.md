@@ -792,6 +792,14 @@ during motion. The sky gradient, glare and sun disk below 40 km are
 fixture inputs. Check the actual atmosphere and flare with Scatterer.
 
 Use `--limb --physical-sky` for a second background at the same poses.
+The same sky is available with `--clear-control --physical-sky` for
+the low flight, below-cloud and high-altitude controls. Only the final
+camera pose has a matching background on a moving track.
+Add `--limb-orbit` to `--limb` to capture the orbital renderer at the
+settled flight pose above 40 km. Compare `*_map.rgba` and `*_set.rgba`.
+The log includes texture heights, completed bake strips, blend and scale
+for annual replay. The orbital capture uses a map divisor of one and
+keeps the same time and background. It is outside the timed window.
 For a fixed 12 km camera, frozen replay time and a fixed sun azimuth, add
 `--solar-sweep`. This samples solar elevations of 75°, 30°, 12°, 5.2°,
 0.2°, −1.8°, −3.7° and −6° relative to the local horizontal. The sea

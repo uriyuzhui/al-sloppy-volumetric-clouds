@@ -402,7 +402,7 @@ int main(int argc, char** argv) {
     bool clearControl = false;
     int rayView = 0;
     bool probeStats=false, horizonAir=false, horizonSampling=false;
-    bool limbViews=false, noCast=false, compareDecks=false, physicalSky=false, solarSweep=false;
+    bool limbViews=false, limbOrbit=false, noCast=false, compareDecks=false, physicalSky=false, solarSweep=false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
     bool runTemporal = false;
@@ -474,6 +474,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--limb")) { limbViews = clearControl = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--solar-sweep")) { solarSweep=true; }
         else if (!strcmp(argv[ai], "--physical-sky")) { physicalSky=true; }
+        else if (!strcmp(argv[ai], "--limb-orbit")) { limbOrbit=true; }
         else if (!strcmp(argv[ai], "--no-cast")) noCast=true;
         else if (!strcmp(argv[ai], "--horizon")) {
             EXPECT(ai+1<argc);
@@ -529,7 +530,8 @@ int main(int argc, char** argv) {
     Harness H;
     EXPECT((!horizonAir && !horizonSampling) || (runBench && capeMotion && !semantics && !warpBench));
     EXPECT(!noCast || (clearControl && !capeRange && !capeDetail && profilePass==ProfilePass::Normal));
-    EXPECT(!(physicalSky || solarSweep) || limbViews);
+    EXPECT(!(solarSweep || limbOrbit) || limbViews);
+    EXPECT(!physicalSky || (clearControl && !capeRange && !capeDetail && !semantics && !warpBench));
     EXPECT(!compareDecks || (!kerbin && !isolated && !stormView && !runBench));
     EXPECT(!limbViews || (!capeRange && !capeDetail && !semantics && !warpBench && profilePass==ProfilePass::Normal));
     EXPECT(!probeStats || (clearControl && profilePass==ProfilePass::Normal && !capeRange && !capeDetail));
@@ -1481,7 +1483,7 @@ int main(int argc, char** argv) {
                         {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
-                if (limbViews) {
+                if (limbViews || physicalSky) {
                     planet.clear();
                     H.makePlanetBg(RW,RH,pose(19),&planet.p,sc.height<40000,physicalSky);
                     EXPECT(planet.p);
@@ -1611,9 +1613,15 @@ int main(int argc, char** argv) {
                     renderFrame(pose(19),axes,nullptr);
                     EXPECT(renderer.lastId==H.frameId && renderer.usingEarth && renderer.previous.temporal[3]>0);
                 }
-                if (!strcmp(sc.name,"down")) {
+                if (!strcmp(sc.name,"down") || (limbOrbit && sc.height>40000)) {
                     // Reuse the settled pose, UT, wind and atlas. Change only
                     // the camera mode and the configured map divisor.
+                    if (limbOrbit && isV2) {
+                        printf("Flight atlas %s heights %u %u strips %d %d mix %.4f scale %.4f\n",
+                            sc.name,renderer.atlas[0].height,renderer.atlas[1].height,
+                            renderer.readyStrips[0],renderer.readyStrips[1],
+                            renderer.previous.orbit[1],renderer.previous.orbit[3]);
+                    }
                     Params map=pose(19);
                     map.forward[3]=1;
                     map.options[0]=1;
@@ -1621,7 +1629,8 @@ int main(int argc, char** argv) {
                     EXPECT(strstr(message,"mode orbit")!=nullptr);
                     uint8_t* orbital=nullptr;
                     EXPECT(readFrame(&orbital));
-                    saveBuf("down_map.rgba",orbital);
+                    snprintf(file,sizeof file,"%s_map.rgba",sc.name);
+                    saveBuf(file,orbital);
                     free(orbital);
                 }
             }
