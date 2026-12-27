@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
-    bool stormView = false, towerDeck = false;
+    bool stormView = false, towerDeck = false, horizonGaps = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -419,6 +419,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
         else if (!strcmp(argv[ai], "--rss-decks")) { morphology = compareDecks = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
         else if (!strcmp(argv[ai], "--tower-deck")) { morphology = isolated = towerDeck = true; }
@@ -670,6 +671,47 @@ int main(int argc, char** argv) {
             }
             return p;
         };
+        if (horizonGaps) {
+            // Narrow, shallow Cape view. Compare cold rays so reconstruction
+            // cannot cover up a missing stripe in a low cloud.
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=768, h=192;
+            geoBasis(-80.63f,28.57f,axes,eyeDir);
+            axes[3]=2500; axes[7]=6500; axes[11]=12500;
+            ut=681655;
+            y=.103f; x=y*w/h;
+            unsigned char* frames[2];
+            for (int i=0;i<2;i++) {
+                Params p=pose(1550,-3.5f,0);
+                p.style[1]=i ? 160.f : 32.f;
+                p.style[2]=-10.61f;
+                p.options[0]=1;
+                p.effects[2]=8;
+                p.effects[3]=.03f;
+                p.layer[2]=-1.6f;
+                p.sun[0]=.27f; p.sun[1]=-.57f; p.sun[2]=-.7768f;
+                renderer.resetHistory();
+                snprintf(out,sizeof out,"%s/gaps_%d.rgba",outDir,int(p.style[1]));
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,0,out,&ms));
+                frames[i]=(unsigned char*)loadFile(out);
+            }
+            // Pool over a wide, thin footprint to ignore uncorrelated jitter.
+            int worst=0, peak=0;
+            for (int j=72;j<=132;j++) for (int i=0;i<=w-64;i+=8) {
+                int delta=0, ref=0;
+                for (int v=j;v<j+4;v++) for (int u=i;u<i+64;u++) {
+                    int k=4*(v*w+u)+1;
+                    ref+=frames[1][k];
+                    delta+=frames[1][k]-frames[0][k];
+                }
+                if (delta>worst) worst=delta;
+                if (ref>peak) peak=ref;
+            }
+            free(frames[0]); free(frames[1]);
+            printf("Cape horizon peak %.2f, maximum stripe deficit %.2f / 255\n",peak/256.,worst/256.);
+            EXPECT(peak>100*256 && worst<25*256);
+            return 0;
+        }
         snprintf(out,sizeof out,"%s/warm.rgba",outDir);
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };

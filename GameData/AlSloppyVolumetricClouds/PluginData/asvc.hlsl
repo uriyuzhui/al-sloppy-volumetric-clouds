@@ -3893,6 +3893,12 @@ Result Volume(Raster r) {
     float tangent = horizon + sqrt(max(0,height*(2*eye.w+height)));
     float reach = max(span,min(outer.y-start,tangent));
     float tail = max(0,lerp(span,reach,grid)-extent);
+#ifdef ASVC_REPLAY
+    // Concentrate the first intervals before the horizon grid expands
+    // their range. Otherwise the first step peaks just below the horizon
+    // and can skip a nearby cloud edge on shallow descending rays.
+    bias = max(bias,inside*(1-descent)*.993*smoothstep(0,36000,span));
+#endif
     bias = lerp(bias,.993,grid);
     close = lerp(close,1,grid);
     // Reduce displacement on the shared grid smoothly (exponential falloff avoids
