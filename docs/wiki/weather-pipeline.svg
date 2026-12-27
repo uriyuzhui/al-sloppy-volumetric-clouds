@@ -1,16 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="488" viewBox="0 0 1200 488" role="img" aria-labelledby="title desc">
-  <title id="title">From ERA5 to the cloud image</title>
-  <desc id="desc">The annual loop packs 1440 by 721 ERA5 cloud cover into 360 by 180 maps. The GPU generates two orbital atlases up to 8192 by 4096. Orbit draws three layers. Flight filters the same opacity masks over 12 kilometres to place local cloud banks.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="1660" viewBox="0 0 1280 1660" role="img" aria-labelledby="title desc">
+  <title id="title">From ERA5 reanalysis to a rendered cloud field</title>
+  <desc id="desc">ASVC processes 21 ERA5 fields into seven four-channel maps per six-hour snapshot. Motion compensation and procedural synthesis produce two quarter-hour atlases. Each stores low, middle and high opacity plus cloud-top relief. Layer velocities align the atlases at display time. Orbital rendering and local cloud formation share the same opacity masks.</desc>
   <defs>
     <style>
-      text { font-family: "Segoe UI", Arial, sans-serif; font-size: 19px; fill: #37546c }
-      .head { font-size: 23px; font-weight: 700; fill: #112f49 }
-      .tag { font-size: 16px; font-weight: 700; letter-spacing: 2px; fill: #376686 }
-      .dim { font-size: 22px; font-weight: 600; fill: #12334f }
-      .flow { fill: none; stroke: #355976; stroke-width: 2.5; marker-end: url(#tip) }
+      text { font-family: "Segoe UI", Arial, sans-serif; font-size: 22px; fill: #193147 }
+      .title { font-size: 36px; font-weight: 700; letter-spacing: -.5px }
+      .h { font-size: 27px; font-weight: 700 }
+      .panel { font-size: 26px; font-weight: 700; fill: white }
+      .bold { font-weight: 700 }
+      .derived { fill: #00655c }
+      .muted { font-size: 20px; fill: #465e70 }
+      .label { font-size: 19px; font-weight: 700; letter-spacing: 1.5px; fill: #3b6288 }
+      .key { font-size: 21px; font-weight: 600; fill: #1a5378 }
+      .time { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums }
+      .note { font-size: 20px; fill: #00655c; font-weight: 600 }
     </style>
-    <marker id="tip" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
-      <path d="M0 0 7 4 0 8 2 4Z" fill="#355976"/>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0 7 4 0 8Z" fill="#166e72"/>
     </marker>
     <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
       <path d="M18 0H0V18" fill="none" stroke="#133c59" stroke-opacity=".33" stroke-width="1.3"/>
@@ -35,84 +41,252 @@
     </linearGradient>
     <clipPath id="frame"><rect width="154" height="90" rx="6"/></clipPath>
   </defs>
-
-  <rect width="1200" height="488" rx="12" fill="#f7fafc"/>
-  <path d="M24 53H462M493 53H1176" stroke="#b5cbd8" stroke-width="2"/>
-  <text class="tag" x="25" y="36">OFFLINE</text>
-  <text class="tag" x="493" y="36">IN GAME</text>
-  <text x="1176" y="36" text-anchor="end">Annual weather replay</text>
-
-  <g text-anchor="middle">
-    <text class="head" x="133" y="97">ERA5 snapshots</text>
-    <text class="head" x="371" y="97">Annual loop</text>
-    <text class="head" x="616" y="97">Orbital atlas</text>
-    <g transform="translate(24 181) skewY(-9)">
-      <use xlink:href="#field" x="37" y="-32" color="#deeaf5"/>
-      <use xlink:href="#field" x="19" y="-16" color="#afcfeb"/>
-      <use xlink:href="#field" color="#609ec8"/>
+  <rect width="1280" height="1660" fill="#fff"/>
+  <text x="34" y="54" class="title">From ERA5 reanalysis to a rendered cloud field</text>
+  <text x="1244" y="52" class="label" text-anchor="end">ASVC   /   ASVR v2</text>
+  <path d="M34 78H1246" fill="none" stroke="#193147" stroke-width="2"/>
+  <g id="era5-inputs">
+    <rect x="34" y="96" width="38" height="38" fill="#305d8a"/>
+    <text x="53" y="125" class="panel" text-anchor="middle">A</text>
+    <text x="89" y="125" class="h">ERA5 input fields</text>
+    <text x="1244" y="125" class="key" text-anchor="end">21 fields   ·   1962–63   ·   6 h sampling</text>
+    <g transform="translate(38 216) skewY(-8) scale(.94)">
+      <use xlink:href="#field" x="37" y="-32" color="#cfdeed"/>
+      <use xlink:href="#field" x="19" y="-16" color="#96b8d5"/>
+      <use xlink:href="#field" color="#437ca3"/>
     </g>
-    <text class="dim" x="133" y="313">1440 × 721</text>
-    <text x="133" y="344">Cloud cover</text>
-    <text x="133" y="372">Every 6 hours</text>
-
-    <g transform="translate(289 201) skewY(-9) scale(.66)">
-      <use xlink:href="#field" x="66" y="-60" color="#cee2f5"/>
-      <use xlink:href="#field" x="44" y="-40" color="#afcfeb"/>
-      <use xlink:href="#field" x="22" y="-20" color="#92c5e5"/>
-      <use xlink:href="#field" color="#609ec8"/>
-    </g>
-    <path class="flow" d="M326 159C313 128 415 105 418 136" style="stroke-width:2"/>
-    <text class="dim" x="371" y="313">360 × 180</text>
-    <text x="371" y="344">Cover and type</text>
-    <text x="371" y="372">1460 frames</text>
-
-    <g transform="translate(493 176) skewY(-9)">
-      <rect x="39" y="-33" width="208" height="104" rx="3" fill="#f2ce84" stroke="#866438" stroke-width="1.7"/>
-      <rect x="26" y="-22" width="208" height="104" rx="3" fill="#92bfdf" stroke="#245877" stroke-width="1.7"/>
-      <rect x="13" y="-11" width="208" height="104" rx="3" fill="#89d2bf" stroke="#236e70" stroke-width="1.7"/>
-      <rect width="208" height="104" rx="3" fill="#b4e2e0" stroke="#236e70" stroke-width="1.7"/>
+    <text x="139" y="321" class="muted" text-anchor="middle">Layer cover (schematic)</text>
+    <text x="270" y="174" class="key">ERA5   /   1440 × 721</text>
+    <text x="270" y="210">Low, middle and high cover · 2 m dew point</text>
+    <text x="270" y="239">Column cloud liquid water and ice</text>
+    <text x="270" y="268">Cloud base and boundary layer heights</text>
+    <text x="270" y="297">Convective available potential energy (CAPE)</text>
+    <text x="270" y="326">Large-scale and convective precipitation</text>
+    <path d="M750 154V330" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <text x="776" y="174" class="key">ERA5 via WeatherBench 2   /   128 × 64</text>
+    <text x="776" y="210">2 m temperature · Mean sea-level pressure</text>
+    <text x="776" y="239">10 m wind components (u, v)</text>
+    <text x="776" y="268">850 and 250 hPa winds (u, v)</text>
+    <text x="776" y="297">250 hPa temperature and specific humidity</text>
+    <text x="776" y="326" class="muted">Auxiliary input    ·    Static land mask</text>
+  </g>
+  <g id="annual-archive">
+    <path d="M34 353H1245" fill="none" stroke="#668393" stroke-width="1.6" stroke-dasharray="7 6"/>
+    <rect x="512" y="335" width="252" height="36" fill="#fff"/>
+    <text x="638" y="360" class="note" text-anchor="middle">ASVC processing</text>
+    <rect x="34" y="373" width="38" height="38" fill="#116962"/>
+    <text x="53" y="402" class="panel" text-anchor="middle">B</text>
+    <text x="89" y="402" class="h">Annual replay archive</text>
+    <text x="1244" y="402" class="note" text-anchor="end">1,460 snapshots   ·   365 days</text>
+    <text x="34" y="445">Resample fields, infer cloud structure and track cyclones. A 30-day overlap closes the annual loop.</text>
+    <rect x="34" y="469" width="1212" height="42" fill="#e5edf5"/>
+    <text x="46" y="498" class="bold">Map</text>
+    <text x="308" y="498" class="bold" text-anchor="middle">Grid</text>
+    <text x="504" y="498" class="bold" text-anchor="middle">R</text>
+    <text x="715" y="498" class="bold" text-anchor="middle">G</text>
+    <text x="922" y="498" class="bold" text-anchor="middle">B</text>
+    <text x="1135" y="498" class="bold" text-anchor="middle">A</text>
+    <path d="M34 511H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <rect x="34" y="511" width="1212" height="42" fill="#f6f8fb"/>
+    <text x="46" y="540" class="bold">Layers</text>
+    <text x="308" y="540" text-anchor="middle">360 × 180</text>
+    <rect x="398" y="511" width="212" height="42" fill="#f0f5fb"/>
+    <text x="504" y="540" text-anchor="middle">Low cover</text>
+    <rect x="610" y="511" width="210" height="42" fill="#f0f5fb"/>
+    <text x="715" y="540" text-anchor="middle">Middle cover</text>
+    <rect x="820" y="511" width="204" height="42" fill="#f0f5fb"/>
+    <text x="922" y="540" text-anchor="middle">High cover</text>
+    <rect x="1024" y="511" width="222" height="42" fill="#f0f5fb"/>
+    <text x="1135" y="540" text-anchor="middle">Liquid water</text>
+    <path d="M34 553H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <text x="46" y="582" class="bold">State</text>
+    <text x="308" y="582" text-anchor="middle">180 × 90</text>
+    <rect x="398" y="553" width="212" height="42" fill="#f0f5fb"/>
+    <text x="504" y="582" text-anchor="middle">Cloud ice</text>
+    <rect x="610" y="553" width="210" height="42" fill="#f0f5fb"/>
+    <text x="715" y="582" text-anchor="middle">CAPE</text>
+    <rect x="820" y="553" width="204" height="42" fill="#f0f5fb"/>
+    <text x="922" y="582" text-anchor="middle">850 hPa u</text>
+    <rect x="1024" y="553" width="222" height="42" fill="#f0f5fb"/>
+    <text x="1135" y="582" text-anchor="middle">850 hPa v</text>
+    <path d="M34 595H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <rect x="34" y="595" width="1212" height="42" fill="#f6f8fb"/>
+    <text x="46" y="624" class="bold">Regime</text>
+    <text x="308" y="624" text-anchor="middle">360 × 180</text>
+    <rect x="398" y="595" width="212" height="42" fill="#def2ec"/>
+    <text x="504" y="624" class="derived" text-anchor="middle">Closed cells</text>
+    <rect x="610" y="595" width="210" height="42" fill="#def2ec"/>
+    <text x="715" y="624" class="derived" text-anchor="middle">Open cells</text>
+    <rect x="820" y="595" width="204" height="42" fill="#def2ec"/>
+    <text x="922" y="624" class="derived" text-anchor="middle">Cloud streets</text>
+    <rect x="1024" y="595" width="222" height="42" fill="#def2ec"/>
+    <text x="1135" y="624" class="derived" text-anchor="middle">Mid convection</text>
+    <path d="M34 637H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <text x="46" y="666" class="bold">Vertical</text>
+    <text x="308" y="666" text-anchor="middle">180 × 90</text>
+    <rect x="398" y="637" width="212" height="42" fill="#def2ec"/>
+    <text x="504" y="666" class="derived" text-anchor="middle">Low base</text>
+    <rect x="610" y="637" width="210" height="42" fill="#def2ec"/>
+    <text x="715" y="666" class="derived" text-anchor="middle">Low top</text>
+    <rect x="820" y="637" width="204" height="42" fill="#def2ec"/>
+    <text x="922" y="666" class="derived" text-anchor="middle">Connectivity</text>
+    <rect x="1024" y="637" width="222" height="42" fill="#def2ec"/>
+    <text x="1135" y="666" class="derived" text-anchor="middle">Cirrus weight</text>
+    <path d="M34 679H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <rect x="34" y="679" width="1212" height="42" fill="#f6f8fb"/>
+    <text x="46" y="708" class="bold">Auxiliary</text>
+    <text x="308" y="708" text-anchor="middle">180 × 90</text>
+    <rect x="398" y="679" width="212" height="42" fill="#f0f5fb"/>
+    <text x="504" y="708" text-anchor="middle">250 hPa u</text>
+    <rect x="610" y="679" width="210" height="42" fill="#f0f5fb"/>
+    <text x="715" y="708" text-anchor="middle">250 hPa v</text>
+    <rect x="820" y="679" width="204" height="42" fill="#def2ec"/>
+    <text x="922" y="708" class="derived" text-anchor="middle">Moisture index</text>
+    <rect x="1024" y="679" width="222" height="42" fill="#f0f5fb"/>
+    <text x="1135" y="708" text-anchor="middle">Large-scale precip.</text>
+    <path d="M34 721H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <text x="46" y="750" class="bold">Thermal</text>
+    <text x="308" y="750" text-anchor="middle">90 × 45</text>
+    <rect x="398" y="721" width="212" height="42" fill="#f0f5fb"/>
+    <text x="504" y="750" text-anchor="middle">2 m temp.</text>
+    <rect x="610" y="721" width="210" height="42" fill="#def2ec"/>
+    <text x="715" y="750" class="derived" text-anchor="middle">250 hPa RH</text>
+    <rect x="820" y="721" width="204" height="42" fill="#f0f5fb"/>
+    <text x="922" y="750" text-anchor="middle">250 hPa temp.</text>
+    <rect x="1024" y="721" width="222" height="42" fill="#def2ec"/>
+    <text x="1135" y="750" class="derived" text-anchor="middle">Pressure anomaly</text>
+    <path d="M34 763H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <rect x="34" y="763" width="1212" height="42" fill="#f6f8fb"/>
+    <text x="46" y="792" class="bold">Optical flow</text>
+    <text x="308" y="792" text-anchor="middle">180 × 90</text>
+    <rect x="398" y="763" width="212" height="42" fill="#def2ec"/>
+    <text x="504" y="792" class="derived" text-anchor="middle">Low Δx</text>
+    <rect x="610" y="763" width="210" height="42" fill="#def2ec"/>
+    <text x="715" y="792" class="derived" text-anchor="middle">Low Δy</text>
+    <rect x="820" y="763" width="204" height="42" fill="#def2ec"/>
+    <text x="922" y="792" class="derived" text-anchor="middle">High Δx</text>
+    <rect x="1024" y="763" width="222" height="42" fill="#def2ec"/>
+    <text x="1135" y="792" class="derived" text-anchor="middle">High Δy</text>
+    <path d="M34 805H1246" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <path d="M218 469v336" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <path d="M398 469v336" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <path d="M610 469v336" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <path d="M820 469v336" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <path d="M1024 469v336" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <text x="34" y="838" class="bold">7 RGBA8 maps per snapshot</text>
+    <rect x="397" y="820" width="21" height="21" fill="#e5edf5"/>
+    <text x="431" y="838" class="muted">Resampled ERA5 fields</text>
+    <rect x="694" y="820" width="21" height="21" fill="#bde8dc"/>
+    <text x="728" y="838" class="muted">ASVC estimates and transforms</text>
+    <text x="34" y="872" class="muted">RH = relative humidity. Cyclone tracks are stored separately. Wind constrains unreliable optical-flow estimates.</text>
+  </g>
+  <g id="atlas-synthesis">
+    <path d="M34 897H1246" fill="none" stroke="#7392a2" stroke-width="1.5"/>
+    <rect x="34" y="912" width="38" height="38" fill="#116962"/>
+    <text x="53" y="941" class="panel" text-anchor="middle">C</text>
+    <text x="89" y="941" class="h">Motion compensation and atlas synthesis</text>
+    <text x="1244" y="941" class="note" text-anchor="end">6 h → 15 min</text>
+    <path d="M86 1000H1190" fill="none" stroke="#62849b" stroke-width="2"/>
+    <path d="M86 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M132 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M178 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M224 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M270 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M316 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M362 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M408 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M454 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M500 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M546 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M592 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M638 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M684 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M730 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M776 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M822 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M868 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M914 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M960 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M1006 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M1052 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M1098 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M1144 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M1190 992v16" fill="none" stroke="#62849b" stroke-width="1.5"/>
+    <path d="M454 1000H500" fill="none" stroke="#0a756d" stroke-width="7"/>
+    <circle cx="86" cy="1000" r="8" fill="#305d8a"/>
+    <circle cx="454" cy="1000" r="8" fill="#0a756d"/>
+    <circle cx="500" cy="1000" r="8" fill="#0a756d"/>
+    <circle cx="1190" cy="1000" r="8" fill="#305d8a"/>
+    <text x="86" y="984" class="time" text-anchor="middle">00:00</text>
+    <text x="1190" y="984" class="time" text-anchor="middle">06:00</text>
+    <text x="443" y="981" class="time" text-anchor="end">02:00</text>
+    <text x="510" y="981" class="time">02:15</text>
+    <text x="86" y="1034" class="muted">Stored frame k</text>
+    <text x="1190" y="1034" class="muted" text-anchor="end">Stored frame k + 1</text>
+    <text x="638" y="1034" class="note" text-anchor="middle">Elapsed fraction t = 8/24 at 02:00 and 9/24 at 02:15</text>
+    <text x="34" y="1082" class="bold">1. Interpolate at 15-minute intervals</text>
+    <text x="34" y="1116">Read low and high displacements Δ from optical flow.</text>
+    <text x="34" y="1145">Middle Δ = 45% low Δ + 55% high Δ.</text>
+    <text x="34" y="1174">Sample k at x − tΔ and k + 1 at x + (1 − t)Δ.</text>
+    <text x="34" y="1203">Blend cover estimates (45% linear, 55% log-odds).</text>
+    <path d="M612 1060V1212" fill="none" stroke="#bfd0dc" stroke-width="1"/>
+    <text x="635" y="1082" class="bold">2. Add procedural detail and compute opacity</text>
+    <g transform="translate(636 1110)">
+      <rect width="208" height="104" rx="2" fill="#c2e5e5" stroke="#236e70" stroke-width="1.5"/>
       <use xlink:href="#hemisphere" transform="translate(53 52)"/>
       <use xlink:href="#hemisphere" transform="translate(155 52) rotate(142)"/>
     </g>
-    <text class="dim" x="616" y="313">Up to 8192 × 4096</text>
-    <text x="616" y="344">Low, mid and high masks</text>
-    <text x="616" y="372">+ cloud-top relief</text>
+    <text x="864" y="1120" class="note">Atlas   ·   up to 8192 × 4096</text>
+    <text x="864" y="1151" class="bold">RGB</text>
+    <text x="922" y="1151">Low / mid / high opacity</text>
+    <text x="864" y="1182" class="bold">A</text>
+    <text x="922" y="1182">Cloud-top relief</text>
+    <text x="864" y="1213" class="muted">Layer velocities remain separate.</text>
   </g>
-  <path class="flow" d="M242 206H281"/>
-  <path class="flow" d="M440 206H485"/>
-  <path class="flow" d="M745 206H798V144H862"/>
-  <path d="M798 206V254" stroke="#355976" stroke-width="2.5"/>
-  <circle cx="798" cy="206" r="4.5" fill="#355976"/>
-  <rect x="740" y="248" width="116" height="62" rx="8" fill="#dcf2ef" stroke="#308583" stroke-width="1.5"/>
-  <g text-anchor="middle" font-weight="600">
-    <text x="798" y="273">12 km</text>
-    <text x="798" y="296">mask filter</text>
+  <g id="frame-reconstruction">
+    <path d="M34 1241H1246" fill="none" stroke="#7392a2" stroke-width="1.5"/>
+    <rect x="34" y="1257" width="38" height="38" fill="#116962"/>
+    <text x="53" y="1286" class="panel" text-anchor="middle">D</text>
+    <text x="89" y="1286" class="h">Reconstruction at display time</text>
+    <text x="1244" y="1286" class="note" text-anchor="end">15 min → each rendered frame</text>
+    <text x="34" y="1330">At 02:05, advect both atlases to the same time using layer velocities derived from wind and optical flow.</text>
+    <rect x="42" y="1361" width="276" height="68" fill="#edf3fa"/>
+    <rect x="962" y="1361" width="276" height="68" fill="#edf3fa"/>
+    <rect x="482" y="1361" width="316" height="68" fill="#def2ec"/>
+    <text x="180" y="1389" class="time" text-anchor="middle">02:00   ·   Atlas A</text>
+    <text x="180" y="1417" class="muted" text-anchor="middle">Weight 2/3</text>
+    <text x="1100" y="1389" class="time" text-anchor="middle">02:15   ·   Atlas B</text>
+    <text x="1100" y="1417" class="muted" text-anchor="middle">Weight 1/3</text>
+    <path d="M320 1397H472" fill="none" stroke="#166e72" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M960 1397H808" fill="none" stroke="#166e72" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <text x="395" y="1383" class="note" text-anchor="middle">+5 min</text>
+    <text x="884" y="1383" class="note" text-anchor="middle">−10 min</text>
+    <text x="640" y="1389" class="time" text-anchor="middle">02:05   ·   Display time</text>
+    <text x="640" y="1417" class="note" text-anchor="middle">Blend aligned samples</text>
+    <path d="M640 1429V1455H309V1490" fill="none" stroke="#166e72" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M640 1455H950V1490" fill="none" stroke="#166e72" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <g transform="translate(34 1510)" clip-path="url(#frame)">
+      <rect width="154" height="90" fill="#102c49"/>
+      <circle cx="23" cy="22" r="1.6" fill="white"/><circle cx="118" cy="10" r="1.3" fill="white"/>
+      <circle cx="110" cy="184" r="160" fill="url(#ocean)" stroke="#82d3ee" stroke-width="5"/>
+      <path d="M7 81Q54 22 151 42Q84 39 56 59T7 81 M70 90C76 74 93 60 119 61Q138 62 149 77Q121 57 97 76L88 90" fill="#f5fcff"/>
+      <path d="M31 84Q78 45 153 51M108 80Q120 72 132 80" stroke="#cdf0f9" fill="none" stroke-width="4"/>
+    </g>
+    <g transform="translate(660 1510)" clip-path="url(#frame)">
+      <rect width="154" height="90" fill="url(#sky)"/>
+      <path d="M0 53Q26 45 61 57T154 52V90H0" fill="#6da2ba"/>
+      <path d="M0 41Q14 27 27 43Q39 43 42 51H0M110 51Q119 38 130 41Q140 30 154 36V52Z" fill="#e6f6fc"/>
+      <path d="M14 75Q12 55 35 55C33 42 41 31 55 32C71 4 106 17 107 41Q122 44 120 56Q144 57 141 75Z" fill="white"/>
+      <path d="M14 75Q25 55 47 65Q67 43 87 57Q106 50 119 63Q136 58 141 75Q75 85 14 75" fill="#c8deef"/>
+      <path d="M0 82L68 49" stroke="#b65f13" stroke-width="2"/>
+      <path d="M30 67L68 49" stroke="#b65f13" stroke-width="6" stroke-dasharray="2 8"/>
+    </g>
+    <text x="208" y="1526" class="bold">Orbit</text>
+    <text x="208" y="1560">Project opacity onto three shells.</text>
+    <text x="208" y="1590">Shade relief and project shadows.</text>
+    <text x="831" y="1526" class="bold">Local flight</text>
+    <text x="831" y="1560">Filter opacity over a 12 km footprint.</text>
+    <text x="831" y="1590">Masks constrain 3D cloud formation.</text>
+    <path d="M34 1625H1246" fill="none" stroke="#193147" stroke-width="2"/>
   </g>
-  <path class="flow" d="M798 310V336H862"/>
-
-  <g transform="translate(872 99)" clip-path="url(#frame)">
-    <rect width="154" height="90" fill="#102c49"/>
-    <circle cx="23" cy="22" r="1.6" fill="white"/><circle cx="118" cy="10" r="1.3" fill="white"/>
-    <circle cx="110" cy="184" r="160" fill="url(#ocean)" stroke="#82d3ee" stroke-width="5"/>
-    <path d="M7 81Q54 22 151 42Q84 39 56 59T7 81 M70 90C76 74 93 60 119 61Q138 62 149 77Q121 57 97 76L88 90" fill="#f5fcff"/>
-    <path d="M31 84Q78 45 153 51M108 80Q120 72 132 80" stroke="#cdf0f9" fill="none" stroke-width="4"/>
-  </g>
-  <text class="head" x="1042" y="122">Orbit</text>
-  <text x="1042" y="153">Three shells</text>
-  <text x="1042" y="185">Layer shadows</text>
-
-  <g transform="translate(872 291)" clip-path="url(#frame)">
-    <rect width="154" height="90" fill="url(#sky)"/>
-    <path d="M0 53Q26 45 61 57T154 52V90H0" fill="#6da2ba"/>
-    <path d="M0 41Q14 27 27 43Q39 43 42 51H0M110 51Q119 38 130 41Q140 30 154 36V52Z" fill="#e6f6fc"/>
-    <path d="M14 75Q12 55 35 55C33 42 41 31 55 32C71 4 106 17 107 41Q122 44 120 56Q144 57 141 75Z" fill="white"/>
-    <path d="M14 75Q25 55 47 65Q67 43 87 57Q106 50 119 63Q136 58 141 75Q75 85 14 75" fill="#c8deef"/>
-    <path d="M0 82L68 49" stroke="#b65f13" stroke-width="2"/>
-    <path d="M30 67L68 49" stroke="#b65f13" stroke-width="6" stroke-dasharray="2 8"/>
-  </g>
-  <text class="head" x="1042" y="314">Flight</text>
-  <text x="1042" y="345">3D volume</text>
-  <text x="1042" y="377">Local billows</text>
-  <path d="M24 410H1176" stroke="#b5cbd8" stroke-width="1.5"/>
-  <text x="600" y="455" text-anchor="middle">The GPU blends two atlases 15 minutes apart. Their opacity masks guide where local clouds form.</text>
 </svg>

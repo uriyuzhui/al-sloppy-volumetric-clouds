@@ -2,7 +2,7 @@
 
 A gap in a cloud bank seen from orbit should still be there when you fly through it. ASVC uses the same global cloud maps for both views.
 
-![The annual replay packs ERA5 cloud cover from 1440 × 721 to 360 × 180. The GPU builds orbital atlases up to 8192 × 4096 and filters their masks over 12 km to guide local cloud formation.](weather-pipeline.svg)
+[![ERA5 inputs, annual replay channels, 15-minute atlas synthesis and reconstruction of a frame at 02:05.](weather-pipeline.svg)](weather-pipeline.svg)
 
 ## From ERA5 to the orbital atlas
 
