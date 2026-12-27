@@ -336,6 +336,7 @@ int main(int argc, char** argv) {
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool clearControl = false;
+    int rayView = 0;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
     bool runTemporal = false;
@@ -403,6 +404,23 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--ray-view") && ai+1<argc) {
+            const char* mode=argv[++ai];
+            EXPECT(!strcmp(mode,"grid") || !strcmp(mode,"density"));
+            rayView=!strcmp(mode,"grid") ? 8 : 9;
+            clearControl = capeMotion = runBench = true;
+            runAtlas = false;
+        }
+        else if (!strcmp(argv[ai], "--clear-passes") && ai+1<argc) {
+            const char* mode=argv[++ai];
+            if (!strcmp(mode,"orbit")) profilePass=ProfilePass::OrbitOnly;
+            else if (!strcmp(mode,"flight")) profilePass=ProfilePass::FlightOnly;
+            else if (!strcmp(mode,"muted")) profilePass=ProfilePass::Muted;
+            else if (!strcmp(mode,"force-orbit")) profilePass=ProfilePass::ForceOrbit;
+            else EXPECT(!strcmp(mode,"normal"));
+            clearControl = capeMotion = runBench = true;
+            runAtlas = false;
+        }
         else if (!strcmp(argv[ai], "--cape-range")) { capeRange = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-detail") || !strcmp(argv[ai], "--cape-detail-full")) {
             fullGrid = !strcmp(argv[ai], "--cape-detail-full");
@@ -1264,7 +1282,7 @@ int main(int argc, char** argv) {
         // --all reuses the warm atlas at UT 0. Only --cape-motion runs the
         // full advancing-clock profile, including cold atlas frames.
         if (capeMotion || runAtlas) {
-            const bool official=RW==2560 && RH==1440 && fbDiv==2 && fbSteps==32;
+            const bool official=RW==2560 && RH==1440 && fbDiv==2 && fbSteps==32 && profilePass==ProfilePass::Normal;
             float axes[12], eyeDir[3];
             geoBasis(-80.657f,28.549f,axes,eyeDir);
             struct Track { const char* name; float metres, yaw, pitch, height; };
@@ -1307,7 +1325,7 @@ int main(int argc, char** argv) {
                     return Params{{6371000+sc.height-arm*sp,-arm*cp*cy,z-arm*cp*sy,6371000},
                         {0,-sy*halfX,cy*halfX,.1f},{cp*halfY,-sp*cy*halfY,-sp*sy*halfY,3000000},
                         {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
-                        {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),0},
+                        {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
                 H.frameId+=10;
@@ -1416,17 +1434,21 @@ int main(int argc, char** argv) {
                 compareBuf(live,settled,mae,p99);
                 printf("lag %s %.4f %.0f\n",sc.name,mae,p99);
                 // Catch lingering preview clouds after full maps take over.
-                if (official && isV2 && &sc==tracks) EXPECT(p99<30);
+                // Ray overlays intentionally show a different sub-grid on every tick.
+                if (rayView) EXPECT(renderer.previous.foreground[1]==rayView-7);
+                else if (official && isV2 && &sc==tracks) EXPECT(p99<30);
                 fflush(stdout);
                 char file[96];
                 snprintf(file,sizeof file,"%s_live.rgba",sc.name); saveBuf(file,live);
                 snprintf(file,sizeof file,"%s_set.rgba",sc.name); saveBuf(file,settled);
                 free(live); free(settled);
-                if (clearControl && below) {
+                if (clearControl && below && profilePass==ProfilePass::Normal) {
                     // Exercise a body switch outside the measured window.
                     EXPECT(renderer.localMarch.p && renderer.localMarch.p!=renderer.march.p);
+                    if (isV2) EXPECT(renderer.regionTex.read.p && renderer.previous.replayShells[3]>0);
                     renderFrame(pose(19),nullptr,nullptr);
                     EXPECT(renderer.lastId==H.frameId && !renderer.usingEarth && renderer.previous.temporal[3]==0);
+                    EXPECT(renderer.previous.replayShells[3]==0);
                     renderFrame(pose(19),axes,nullptr);
                     EXPECT(renderer.lastId==H.frameId && renderer.usingEarth && renderer.previous.temporal[3]>0);
                 }

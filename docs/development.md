@@ -114,6 +114,44 @@ ordinary frames on another body. Both use the same integration loop. The
 clear check switches away from replay and back after the last capture.
 Stock and legacy providers continue to use March.
 
+The offscreen replay log and `budget.txt` include DXBC instruction slots
+and temporary registers from D3DReflect. Compare the same entry point and
+compiler flags. These counts cannot establish hardware occupancy.
+
+To isolate clear-sky costs, reuse the suite's generated `clear.asvr`.
+Replace `suite` with the tag passed to the test runner.
+
+```powershell
+foreach ($mode in 'normal','orbit','flight','muted','force-orbit') {
+    .build/replay_atlas.exe .build/runs/suite/clear.asvr "passes-$mode" --clear-passes $mode --res 2560x1440 --divisor 2 --steps 32 --shader-cache .build/shader_cache
+}
+```
+
+Each mode runs the four control tracks. Keep setup, atlas update, March,
+history and resolve separate. The timers include the harness target clears.
+
+| Mode | Work retained |
+|---|---|
+| normal | Usual flight rendering with the shared replay atlas |
+| orbit | Ordinary altitude selection with flight draws suppressed. At the control altitudes only live weather and atlas preparation remain. |
+| flight | Flight with live weather, skipping the shared atlas and using the fallback masks |
+| muted | Target clears and setup without cloud or weather draws |
+| force-orbit | Force a shell draw at the same eye position for a separate cost estimate |
+
+All switches are harness-only. Using a real weather stream instead of the
+clear fixture changes visible coverage in flight-only mode. It also changes
+the amount of lighting and refinement work. A warm atlas can cost zero to
+update while its samples still contribute to March.
+
+Below 30 km in ASVR v2 flight, each fresh frame draws a 512 × 512
+RG16_UNORM texture of low and middle regional masks. The tangent plane
+spans 0.041 body radii (261 km on Earth, 25 km on Kerbin). Nearby probes
+read both channels together. Queries beyond the inset edge, on the far
+hemisphere, or without a usable texture take the direct atlas path.
+This spatial approximation can change marginal cloud edges. It adds
+no temporal smoothing. The atlas timer includes this local draw.
+The orbital shell, high layer and global atlas refresh schedule are unchanged.
+
 ## Scaled-space solar glare
 
 Map view, tracking station and local flight use `AfterForwardAlpha` by default.
@@ -137,6 +175,24 @@ return to flight. A flat bright background in the native renderer cannot
 test Unity's transparent pass ordering.
 
 ## Replay diagnostics
+
+### Optional replay shader settings
+
+Both profiles default to zero for all five options. Save changes with
+**Reload config** and restart KSP to compile the selected combination.
+The first launch with a new combination can take longer. Use one change
+at a time and compare live turns as well as stationary sky.
+
+| Key | Nonzero values | Trade-off |
+|---|---|---|
+| `sparseCumulus` | 1 reduces root acceptance by 40% and increases nominal radii by 25% | Some nearby clouds disappear |
+| `distantSunProbes` | 1–15 caps direct probes past 36 scaled km, try 3 | Distant sides brighten. The lighting volume retains its own probe count. |
+| `weakLayerCut` | 1 or 2 remaps weak bank and thermal blends at 3.5% or 5% | Thin haze and marginal clouds may disappear |
+| `distantSampling` | 1 or 2 limits distant camera subsamples using 390 or 580 scaled metres at full strength | Small gaps and speckles during turns |
+| `coarseWeather` | 1 increases minimum spacing between weather anchors from 600 to 2,400 scaled metres on Earth | Less detail at fronts. Stock Kerbin keeps 600. |
+
+The options combine independently. Their measured savings depend on the
+weather and camera. Keep divisor 2 and 32 steps for baseline comparisons.
 
 ### Isolating flight cloud types
 
@@ -666,6 +722,29 @@ termination, shadow work and the image. Their savings overlap. Use the results
 to prioritize experiments and measure any proposed optimization separately.
 
 ## Sampling diagnostics
+
+In local replay flight, turn off **Show regional cloud cover** in the
+ASVC panel and select **Fresh rays** or **Probe count**. **Normal** restores
+the ordinary view. These session-only choices leave the profile unchanged.
+The normal stride scheduler stays active and history resets on switching.
+Map and orbital handoff views retain their ordinary rendering.
+
+- Fresh rays shows the exact current sub-grid in green. Dark positions
+  would ordinarily use reconstruction or history. Each sample occupies
+  one reduced-resolution pixel before the final upscale.
+- Probe count shows camera density evaluations including entry refinement.
+  Dark means zero, blue 1–8, teal 9–24, yellow 25–48, orange 49–96 and pink
+  97 or more. The nearest fresh ray fills each sparse footprint. Weather
+  lookups, lighting rays, ground shadows and GPU time are excluded.
+
+The overlay uses the current frame and bypasses temporal filtering.
+Measure performance in Normal mode. Capture both views offscreen with
+the same weather stream, time and cameras using the following commands.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr rays --ray-view grid --shader-cache .build/shader_cache
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr probes --ray-view density --shader-cache .build/shader_cache
+```
 
 Run this separately from the unified suite, which normally prunes raw captures.
 

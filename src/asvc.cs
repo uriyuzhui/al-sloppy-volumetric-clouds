@@ -85,6 +85,7 @@ namespace asvc
         public readonly float replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed, overcastClosure;
         public readonly bool reducePausedRendering;
         public readonly bool menuClouds, restoreExhaust;
+        public readonly string replayDefines;
         public readonly ulong seed;
 
         public Profile(ConfigNode data, bool earth)
@@ -132,10 +133,29 @@ namespace asvc
             weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;
             replaySpeed = data.HasValue("replaySpeed") ? Read(data,"replaySpeed",0,100) : 1;
             overcastClosure = data.HasValue("overcastClosure") ? Read(data,"overcastClosure",0,1) : .6f;
+            // Specialize only opt-in profiles so ordinary flight pays no per-probe branches.
+            int sparse = Level(data,"sparseCumulus",1);
+            int sun = Level(data,"distantSunProbes",15);
+            int cutoff = Level(data,"weakLayerCut",2);
+            int distant = Level(data,"distantSampling",2);
+            int coarse = Level(data,"coarseWeather",1);
+            replayDefines = (sparse==0 ? "" : "#define ASVC_SPARSE_CUMULUS 1\n")
+                + (sun==0 ? "" : "#define ASVC_DISTANT_SUN "+sun.ToString(CultureInfo.InvariantCulture)+"\n")
+                + (cutoff==0 ? "" : "#define ASVC_BLEND_CUT "+(cutoff==1 ? ".035" : ".05")+"\n")
+                + (distant==0 ? "" : "#define ASVC_DISTANT_STEP "+(distant==1 ? "390" : "580")+"\n")
+                + (coarse==0 ? "" : "#define ASVC_COARSE_WEATHER 1\n");
             reducePausedRendering = !data.HasValue("reducePausedRendering") ||
                 Read(data,"reducePausedRendering",0,1) == 1;
             seed = data.HasValue("weatherSeed") ?
                 ulong.Parse(data.GetValue("weatherSeed"),CultureInfo.InvariantCulture) : 73129UL;
+        }
+
+        static int Level(ConfigNode data, string key, int max)
+        {
+            if (!data.HasValue(key)) return 0;
+            float value=Read(data,key,0,max);
+            if (value!=Mathf.Round(value)) throw new FormatException("Invalid "+key);
+            return (int)value;
         }
 
         static float Read(ConfigNode data, string key, float min, float max)
@@ -280,6 +300,7 @@ namespace asvc
                 rss = selected == "Earth";
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
                 LoadPanel();
+                startupDefines=profile.replayDefines;
                 Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
@@ -297,9 +318,10 @@ namespace asvc
             catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
         }
 
+        string startupDefines;
         string EarthSource()
         {
-            string baseSrc = "#define ASVC_EARTH 1\n" + File.ReadAllText(shaderPath);
+            string baseSrc = "#define ASVC_EARTH 1\n" + (earthReplay ? startupDefines : "") + File.ReadAllText(shaderPath);
             if (!earthReplay && !string.IsNullOrEmpty(generatorPath) && File.Exists(generatorPath))
                 return baseSrc + "\n" + File.ReadAllText(generatorPath);
             return baseSrc;
@@ -444,6 +466,7 @@ namespace asvc
         ApplicationLauncherButton button;
         Texture2D icon;
         bool show, semanticMap;
+        int rayView;
         Rect panel = new Rect(120,95,390,490);
         Vector2 scroll;
         string notice = "";
@@ -451,8 +474,14 @@ namespace asvc
             "divisor","mapDivisor","steps","sunlightProbes","cameraTermination",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
-            "earthWeather","overcastClosure"
+            "earthWeather","overcastClosure","sparseCumulus","distantSunProbes",
+            "weakLayerCut","distantSampling","coarseWeather"
         };
+        static bool QualityOption(string key)
+        {
+            return key=="sparseCumulus" || key=="distantSunProbes" || key=="weakLayerCut"
+                || key=="distantSampling" || key=="coarseWeather";
+        }
         string[] values, original;
 
         void LoadPanel()
@@ -464,6 +493,7 @@ namespace asvc
             {
                 string k=keys[i];
                 fields[i]=node.GetValue(k) ?? (
+                    QualityOption(k) ? "0" :
                     k=="sunlightProbes" ? Profile.DefaultSunlightProbes.ToString(CultureInfo.InvariantCulture) :
                     k=="cameraTermination" ? Profile.DefaultCameraTermination.ToString(CultureInfo.InvariantCulture) :
                     k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
@@ -502,7 +532,8 @@ namespace asvc
                 }
                 LoadPanel();
                 notice=profile.earthWeather && !earthReady ?
-                    "Procedural weather. Add earth.bin and restart for replay." : "Profile reloaded.";
+                    "Procedural weather. Add earth.bin and restart for replay." :
+                    profile.replayDefines!=startupDefines ? "Saved. Restart KSP for shader options." : "Profile reloaded.";
                 Debug.Log(Prefix+notice);
             }
             catch (Exception e) { notice="Reload failed. "+e.Message; }
@@ -542,16 +573,26 @@ namespace asvc
             GUILayout.Label("Alt+C   Toggle clouds");
             active=GUILayout.Toggle(active,"Clouds enabled");
             bool replay = earthReady && earthReplay && profile.earthWeather;
-            if (replay)
+            if (replay) {
                 semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
+                if (!semanticMap) {
+                    rayView=GUILayout.Toolbar(rayView,new[]{"Normal","Fresh rays","Probe count"});
+                    if (rayView==1) GUILayout.Label("Flight   Green = traced now   Dark = reused");
+                    if (rayView==2) {
+                        GUILayout.Label("Flight   Blue 1–8   Teal 9–24   Yellow 25–48");
+                        GUILayout.Label("Orange 49–96   Pink 97+   Dark = zero");
+                    }
+                }
+            }
             if (replay && semanticMap) {
                 GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
                 GUILayout.Label("Orange = broken    White = overcast");
-            } else GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            float reserved = replay ? (semanticMap ? 354 : 327) : 300;
+            } else if (!replay || rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
+            float reserved = replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300;
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
-                if (!replay && keys[i]=="overcastClosure") continue;
+                if (!replay && (keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
+                if (keys[i]=="sparseCumulus") GUILayout.Label("Experimental replay options (restart KSP)");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
                 values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));
@@ -1051,6 +1092,8 @@ namespace asvc
                 // Session-only diagnostic. SetWeather restores the configured
                 // view each frame, including after switching to another body.
                 if (semanticMap && earthReplay) frame[27]=6;
+                else if (rayView!=0 && earthReplay && !scaled && scene==GameScenes.FLIGHT)
+                    frame[27]=7+rayView;
                 SubmitWeather(time,body.GetInstanceID());
             }
             else Native.Submit(sequence,frame);

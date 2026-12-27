@@ -479,6 +479,33 @@ float regionMask(float3 gn, int level) {
     return level==0 ? m.r : level==1 ? m.g : m.b;
 }
 
+// A world-space patch of the two 12 km regional masks. Sample both
+// advected epochs once per texel, retaining the full lookup beyond the rim.
+Texture2D<float2> nearbyMasks : register(t26);
+void patchBasis(out float3 up, out float3 east, out float3 north) {
+    up=normalize(eye.xyz);
+    east=normalize(cross(up,abs(up.y)<.98 ? float3(0,1,0) : float3(1,0,0)));
+    north=cross(east,up);
+}
+float2 RegionalMasks(Raster r) : SV_Target {
+    float3 up,east,north;
+    patchBasis(up,east,north);
+    float2 xy=(r.uv-.5)*replayShells.w;
+    float3 dir=up*sqrt(saturate(1-dot(xy,xy)))+xy.x*east+xy.y*north;
+    float3 gn=geographic(dir);
+    return float2(regionMask(gn,0),regionMask(gn,1));
+}
+float2 flightMasks(float3 n, float3 gn) {
+    [branch] if (replayShells.w>0) {
+        float3 up,east,north;
+        patchBasis(up,east,north);
+        float2 uv=float2(dot(n,east),dot(n,north))/replayShells.w;
+        [branch] if (dot(n,up)>0 && max(abs(uv.x),abs(uv.y))<.498)
+            return nearbyMasks.SampleLevel(wrapLinear,uv+.5,0);
+    }
+    return float2(regionMask(gn,0),regionMask(gn,1));
+}
+
 float4 replayAtlasRaw(float3 gn, float footprint) {
     return replayAtlasRaw(gn, footprint, 0);
 }
@@ -1425,8 +1452,8 @@ float4 earthWeather(float3 n, out float4 profile, out float shallowWeight, out f
     // orbit. Retain live local humidity, stability and convective detail.
     float midSupport = 1;
     [branch] if (orbit.w>0) {
-        float lowMask = regionMask(gn, 0);
-        float midMask = regionMask(gn, 1);
+        float2 masks = flightMasks(n,gn);
+        float lowMask = masks.x, midMask = masks.y;
         midSupport = layerPresence(midMask);
         lowR = sqrt(lowMask)*(.65+.35*lowR)*layerPresence(lowMask);
         midR = sqrt(midMask)*(.65+.35*midR);
@@ -1880,6 +1907,9 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     // Thin whole roots to leave larger openings. Ramp the last few
     // percent so a replay transition never switches an entire puff on.
     float keep=.30*(.57+.43*fill)*(.45+.92*contour)-rank.x;
+#ifdef ASVC_SPARSE_CUMULUS
+    keep=.18*(.57+.43*fill)*(.45+.92*contour)-rank.x;
+#endif
     if (keep<=0) return 0;
     float4 pick=noise3((tile+.5)/128);
     float3 rnd=frac(float3(pick.br,rank.y)*33.17)-.5;
@@ -1889,6 +1919,9 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     float vigor=saturate(.44+.97*(pick.a-.5)+.75*(bank.g-.48)+.61*rnd.y);
     float width=frac(pick.g*17.6);
     float radius=.098+.20*fill+.144*width+.071*vigor;
+#ifdef ASVC_SPARSE_CUMULUS
+    radius*=1.25;
+#endif
     radius*=smoothstep(.22,.44,supply+.15*rnd.z)*smoothstep(0,.082,keep);
     float extent=radius*radius-1.26*plane*plane;
     if (extent<.005) return 0;
@@ -2023,10 +2056,19 @@ float organizedDensity(float3 low, float3 offset, float4 rows, float z, float su
          *(1-smoothstep(.80,1.05,z))*1.95;
 }
 
+// Optional approximation. The default preserves even very faint banks.
+float layerMix(float value) {
+#ifdef ASVC_BLEND_CUT
+    return saturate((value-ASVC_BLEND_CUT)/(1-2*ASVC_BLEND_CUT));
+#else
+    return saturate(value);
+#endif
+}
+
 float replayShallow(float3 low, float3 offset, float4 rows, float weight, float z, float supply,
                     float fine, float cone, out float relief) {
     // Only mixed anchors need both evaluations.
-    float mix=saturate((rows.w+rows.z)/max(1e-5,weight));
+    float mix=layerMix((rows.w+rows.z)/max(1e-5,weight));
     float roll=0, rollLight=0;
     [branch] if (mix>0)
         roll=organizedDensity(low,offset,rows,z,supply,fine,cone,rollLight);
@@ -2202,7 +2244,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #ifdef ASVC_REPLAY
     // In mixed weather fade only the low layer. A peak in one mode
     // must not add extinction to the other mode or dim upper clouds.
-    float weight=hasWeather() ? saturate(parcel[2].w) : 0;
+    float weight=hasWeather() ? layerMix(parcel[2].w) : 0;
     [branch] if (weight>0) {
         float unusedRelief;
         float cu=replayShallow(geographic(pL),offset,parcel[3],weight,
@@ -2636,8 +2678,11 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     [branch] if (fade < 1) {
         // Broad, steep storm walls expose phase noise in the light march.
         float jitter = lerp(.3,.09,towerWeight)*smoothstep(1500,5500,geomDist/style.x);
-        float2 direct = optical(p,w,cell,orbit.x,sunPhase,jitter,
-                                effects.z > 0 ? int(effects.z) : 8);
+        int probes = effects.z > 0 ? int(effects.z) : 8;
+#if defined(ASVC_REPLAY) && defined(ASVC_DISTANT_SUN)
+        if (geomDist>36000*style.x) probes=min(probes,ASVC_DISTANT_SUN);
+#endif
+        float2 direct = optical(p,w,cell,orbit.x,sunPhase,jitter,probes);
         float2 blendT = lerp(exp(-direct * float2(.65, 1)), cached.rg, fade);
         path = -log(max(blendT, 1e-4)) * float2(1.0/.65, 1);
     }
@@ -3086,7 +3131,7 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
     [branch] if (blend<=0) return 0;
     float closed = replaySem.SampleLevel(wrapLinear,geoUV(geographic(n)),0).r;
     FlightWeather w = weather(n);
-    float thermal = w[2].w;
+    float thermal = layerMix(w[2].w);
     float deck = (1-thermal)*smoothstep(.35,.75,closed)*(1-smoothstep(.12,.53,w[1].z));
     float resolved = thermal+deck;
     [branch] if (resolved<=0) return 0;
@@ -3617,6 +3662,7 @@ FlightWeather intervalWeather(FlightWeather a, FlightWeather b, FlightWeather cu
 
 Result Volume(Raster r) {
     Result o;
+    uint cameraProbes = 0;
     if (style.w==5) {
         // Longitude vs height at camera latitude in the weather frame.
         float lat = normalize(eye.xyz).y;
@@ -3787,7 +3833,11 @@ Result Volume(Raster r) {
                 ta = tb;
                 wa = wb;
             }
-            tb = min(end, max(next, t + 600*style.x));
+            float spacing = 600;
+#if defined(ASVC_REPLAY) && defined(ASVC_COARSE_WEATHER)
+            spacing += 1800*smoothstep(650000,2000000,eye.w);
+#endif
+            tb = min(end, max(next, t + spacing*style.x));
             wb = weather(p+d*tb);
         }
         // Conservative weather + altitude envelope skip: avoid running inner sub-samples
@@ -3882,6 +3932,13 @@ Result Volume(Raster r) {
             samples = max(samples,min(6,(int)ceil(cuCrossing*probes)));
         }
 #endif
+#if defined(ASVC_REPLAY) && defined(ASVC_DISTANT_STEP)
+        float coarse = smoothstep(18,65,t*pixelAngle/style.x)*(1-smoothstep(32,64,style.y));
+        if (coarse>0) {
+            float spacing = lerp(65,ASVC_DISTANT_STEP,coarse);
+            samples = min(samples,max(1,(int)ceil(stride/(spacing*style.x))));
+        }
+#endif
         float ds = stride/samples;
         float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
         offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
@@ -3928,6 +3985,7 @@ Result Volume(Raster r) {
                 FlightWeather wk = intervalWeather(wa,wb,curve,(weatherT-ta)*invSpan);
                 float fineK = needFine ? viewDetail(pos,sub,pixelAngle) : 0;
                 float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
+                ++cameraProbes;
                 if (first) {
                     if (local<=0) {
                         prevT = sampleT;
@@ -3941,6 +3999,9 @@ Result Volume(Raster r) {
                         segStart = entered ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
                         float segSpan = entered ? max(ds, cellEnd - segStart) : ds;
                         count = entered ? (segSpan<240*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
+#if defined(ASVC_REPLAY) && defined(ASVC_DISTANT_STEP)
+                        if (coarse>.5 && count>2) count--;
+#endif
                         sub = segSpan/count;
                         prevT = entered ? cellEnd : sampleT;
                         continue;
@@ -4021,6 +4082,8 @@ Result Volume(Raster r) {
         float3 gPos = p+d*surface;
         o.guide.y = shadowAt(gPos) * exp(-airColumn(height, length(gPos)-eye.w, surface, alongRay, rMid)/46000) * (1-.72*farBlend);
     }
+    // Reuse variance only for the diagnostic, which bypasses reprojection.
+    if (foregroundFX.y==2) o.guide.w = cameraProbes;
     return o;
 }
 
@@ -4129,6 +4192,18 @@ Result Accumulate(Raster r) {
     Result o;
     o.light = current;
     o.guide = guide;
+    // Use the exact compact-grid mapping above, including partial edge tiles.
+    // The density view expands the nearest current ray across its footprint.
+    [branch] if (foregroundFX.y>0) {
+        float3 tint = fresh ? float3(.08,1,.65) : float3(.035,.055,.12);
+        if (foregroundFX.y==2) {
+            tint = spread<.5 ? float3(.025,.045,.1) : spread<9 ? float3(.10,.38,.96) :
+                   spread<25 ? float3(.04,.82,.68) : spread<49 ? float3(1,.82,.19) :
+                   spread<97 ? float3(1,.32,.08) : float3(.97,.12,.61);
+        }
+        o.light = float4(.72*display(tint)+.28*current.rgb,.72+.28*current.a);
+        return o;
+    }
     // A sparse spin can cross the camera cut. Fill missing pixels from
     // this frame alone before returning, without reading invalid history.
     if (temporal.x==0 && fresh) return o;
@@ -4449,6 +4524,8 @@ float4 GlobalAtlas(Raster r) : SV_Target {
 #endif
 
 float4 Resolve(Raster r) : SV_Target {
+    [branch] if (foregroundFX.y>0)
+        return cloud.Load(int3(int2(r.uv*ceil(target.xy/options.x)),0));
     float z = sceneZ(int2(r.pos.xy));
     [branch] if (z<128 && look.w==0 && style.w==0 && orbit.x==0) {
         float height = length(eye.xyz)-eye.w;

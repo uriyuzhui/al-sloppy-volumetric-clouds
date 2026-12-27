@@ -326,6 +326,9 @@ def main() -> int:
                     cmd.append('--no-ref')
                 if run_gpu('replay', cmd, 'replay.log') == 0:
                     rows = replay_budget(out_dir / 'replay.log')
+                    # Keep compiler counts separate from GPU timing rows.
+                    lines = (out_dir / 'replay.log').read_text(encoding='utf-8').splitlines()
+                    rows.extend(dict.fromkeys(line for line in lines if line.startswith('DXBC March')))
                     # Run a real empty weather stream through the normal replay shader.
                     sys.path.insert(0, str(ROOT / 'tests'))
                     from isolated_clouds import CASES, write_scene

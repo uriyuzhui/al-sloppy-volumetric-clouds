@@ -28,7 +28,19 @@ template<class T> struct Ref {
 
 // Only the offscreen harness records pass boundaries. No runtime queries.
 #ifdef ASVC_PROFILE
+#include <d3d11shader.h>
 static Ref<ID3D11Query> stamps[8];
+static void reportMarch(const char* name, ID3DBlob* code) {
+    Ref<ID3D11ShaderReflection> reflection;
+    D3D11_SHADER_DESC desc={};
+    if (code && SUCCEEDED(D3DReflect(code->GetBufferPointer(),code->GetBufferSize(),
+                                    IID_ID3D11ShaderReflection,(void**)&reflection.p))
+             && SUCCEEDED(reflection->GetDesc(&desc)))
+        printf("DXBC %s slots=%u temps=%u\n",name,desc.InstructionCount,desc.TempRegisterCount);
+}
+// Clear-sky ablation only. Normal flight uses the replay atlas too.
+enum class ProfilePass { Normal, OrbitOnly, FlightOnly, Muted, ForceOrbit };
+static ProfilePass profilePass = ProfilePass::Normal;
 #define ASVC_STAMP(i) do { if (stamps[i].p) ctx->End(stamps[i].p); } while(0)
 #else
 #define ASVC_STAMP(i) ((void)0)
@@ -51,10 +63,10 @@ struct Params {
     float target[4]; // filled on the render thread
     float oldCamera[4], oldRight[4], oldUp[4], oldForward[4], temporal[4];
     float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
-    float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair. zw: tiled test offset
+    float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair. y: ray overlay. zw: tiled test offset
     // Stored-field volumes, written on the render thread only (C# never submits these).
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
-    float replayShells[4]; // low, middle and high deck altitudes in body metres
+    float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -367,6 +379,8 @@ struct Renderer {
     Ref<ID3D11VertexShader> vertex;
     Ref<ID3D11PixelShader> transmission, march, localMarch, accumulate, resolve, flare, lightFill;
     Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
+    Target regionTex;
+    Ref<ID3D11PixelShader> buildMasks;
     // The third slot is allocated only for reduced-resolution warp lookahead.
     Target atlas[3], preview;
     int readyStrips[3]={};
@@ -416,7 +430,11 @@ struct Renderer {
             if (!compile(src,"WeatherProbe","ps_5_0",code,false)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
+        Ref<ID3D11PixelShader> masks;
         if (rep) {
+            Ref<ID3DBlob> maskCode;
+            if (!compile(src,"RegionalMasks","ps_5_0",maskCode,true)) return false;
+            CHECK(device->CreatePixelShader(maskCode->GetBufferPointer(),maskCode->GetBufferSize(),nullptr,&masks.p));
             Ref<ID3DBlob> code, bh, bl;
             if (!compile(src,"GlobalAtlas","ps_5_0",code,true)
                 || !compile(src,"BlendReplayHi","ps_5_0",bh,true)
@@ -441,6 +459,10 @@ struct Renderer {
             || !compile(src,"Flare","ps_5_0",f,rep)
             || !compile(src,"LightSlice","ps_5_0",l,rep)
             || !compile(src,"Resolve","ps_5_0",r,rep)) return false;
+#ifdef ASVC_PROFILE
+        reportMarch(rep ? "MarchReplay" : "March",m.p);
+        if (rep) reportMarch("MarchLocal",local.p);
+#endif
 #endif
         Ref<ID3D11VertexShader> vs;
         Ref<ID3D11PixelShader> ps, localPS, bos, ts, rs, light, bs, os, ds, fs, ls;
@@ -462,6 +484,7 @@ struct Renderer {
         blendOrbit.take(bos); accumulate.take(ts); resolve.take(rs);
         flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
         globalAtlas.take(gAtlas);
+        buildMasks.take(masks);
         if (provider) {
             provider->generate.take(generator);
             provider->blendHi.take(bHi);
@@ -568,10 +591,10 @@ struct Renderer {
         float dt=p.style[2]-q.style[2];
         return p.camera[3]==q.camera[3] && distanceSquared(p.sun,q.sun)<.0001f
             && dt>-.002f && dt<.002f && p.style[0]==q.style[0] && p.style[1]==q.style[1]
-            && !memcmp(p.effects,q.effects,sizeof p.effects)
+            && p.foreground[1]==q.foreground[1] && !memcmp(p.effects,q.effects,sizeof p.effects)
             && !memcmp(p.options,q.options,sizeof p.options) && !memcmp(p.layer,q.layer,sizeof p.layer)
             && !memcmp(p.target,q.target,sizeof p.target)
-            && !memcmp(p.replayShells,q.replayShells,sizeof p.replayShells);
+            && !memcmp(p.replayShells,q.replayShells,3*sizeof(float));
     }
 
     // During a KSP camera orbit the eye moves opposite to the change
@@ -975,6 +998,10 @@ struct Renderer {
     }
 
     bool draw(Params p, UINT id,const EarthRequest* request) {
+#ifdef ASVC_PROFILE
+        // Omit the live replay blend draws as well as the atlas and cloud passes.
+        if (profilePass==ProfilePass::Muted) request=nullptr;
+#endif
         if (request && earth && earth->replayMode) {
             // Fixed coordinates for the integrator and light volume, not
             // cloud boundaries. Preserve their calibration on each planet.
@@ -1018,7 +1045,17 @@ struct Renderer {
         start=fmaxf(start,fminf(160000.f,eye[3]*.026f));
         float x=fminf(1,fmaxf(0,(altitude-start)/(30000*p.style[0])));
         p.orbit[0]=p.style[3]==5 ? 0 : p.forward[3]!=0 ? 1 : x*x*(3-2*x);
+#ifdef ASVC_PROFILE
+        if (profilePass==ProfilePass::ForceOrbit) p.orbit[0]=1;
+        if (profilePass==ProfilePass::FlightOnly || profilePass==ProfilePass::Muted) p.orbit[0]=0;
+#endif
         bool orbital=p.orbit[0]>=1;
+        // Preserve normal history, adaptive sampling and lighting decisions.
+        // Only local flight has a one-to-one mapping to the compact ray grid.
+        if (p.style[3]==8 || p.style[3]==9) {
+            if (p.forward[3]==0 && p.orbit[0]==0) p.foreground[1]=p.style[3]-7;
+            p.style[3]=0;
+        }
         bool restore=p.forward[3]==0 && p.style[3]==0 && plume.matches(id,w,h) &&
             (!paired[id&31] || backdrop.matches(id,w,h));
         p.foreground[0]=restore ? (paired[id&31] ? 2.f : 1.f) : 0.f;
@@ -1251,6 +1288,11 @@ struct Renderer {
         bool reuse=stillFrames==12;
         float priorMix=nxtMix;
         ASVC_STAMP(7); // Live weather ready, before replay atlas updates.
+#ifdef ASVC_PROFILE
+        if (profilePass==ProfilePass::FlightOnly || profilePass==ProfilePass::Muted) {
+            p.orbit[3]=0;
+        } else
+#endif
         // Ensure the replay atlas is baked/bound for both orbit and distantDeck() in flight (skip on paused reuse).
         if (request && earth->replayMode) {
             if (!reuse) {
@@ -1407,8 +1449,34 @@ struct Renderer {
             for (int i=0;i<2;i++)
                 if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
         }
+        // Reuse both advected regional masks across the flight and lighting
+        // probes in this frame. A failed allocation keeps the direct path.
+        p.replayShells[3]=0;
+        bool cacheMasks=request && earth->replayV2 && buildMasks.p && filter && !reuse &&
+                        p.orbit[3]>0 && altitude<30000.f;
+#ifdef ASVC_PROFILE
+        cacheMasks=cacheMasks && profilePass!=ProfilePass::OrbitOnly;
+#endif
+        if (cacheMasks && (regionTex.read.p || regionTex.create(device.p,512,512,DXGI_FORMAT_R16G16_UNORM))) {
+            p.replayShells[3]=.041f;
+            D3D11_VIEWPORT patch={0,0,512,512,0,1};
+            ctx->RSSetViewports(1,&patch);
+            ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+            ctx->OMSetRenderTargets(1,&regionTex.write.p,nullptr);
+            ctx->PSSetShader(buildMasks.p,nullptr,0);
+            ctx->Draw(3,0);
+            ctx->OMSetRenderTargets(0,nullptr,nullptr);
+            ctx->PSSetShaderResources(26,1,&regionTex.read.p);
+        }
         ASVC_STAMP(0);
         ASVC_STAMP(5);
+        UINT output=reuse ? head : 1-head;
+#ifdef ASVC_PROFILE
+        // Retain setup and timestamp boundaries, without reading stale history.
+        if (profilePass==ProfilePass::Muted || (profilePass==ProfilePass::OrbitOnly && !orbital)) {
+            ASVC_STAMP(6); ASVC_STAMP(1); ASVC_STAMP(2); ASVC_STAMP(3);
+        } else {
+#endif
         if (lightFilling) {
             D3D11_VIEWPORT tile={0,0,(float)lightW,(float)lightW,0,1};
             ctx->RSSetViewports(1,&tile);
@@ -1472,7 +1540,6 @@ struct Renderer {
         D3D11_VIEWPORT viewport={0,0,(float)rw,(float)rh,0,1};
         ASVC_STAMP(1);
         ctx->RSSetViewports(1,&viewport);
-        UINT output=reuse ? head : 1-head;
         if (!single && !reuse) {
             bool blendShells = !orbital && p.orbit[0] > 0.f && blendOrbit.p;
             if (lightMap) ctx->PSSetShaderResources(7,1,&sunlight.read.p);
@@ -1538,6 +1605,10 @@ struct Renderer {
         }
         ctx->PSSetShader(single ? ((semantic || (p.style[3]>6.5f && globalAtlas.p)) ? globalAtlas.p : direct.p) : resolve.p,nullptr,0);
         ctx->Draw(3,0);
+#ifdef ASVC_PROFILE
+        }
+        if (profilePass==ProfilePass::ForceOrbit) { previous=p; lastId=id; }
+#endif
         Ref<ID3D11CommandList> commands;
         ASVC_STAMP(4);
         CHECK(ctx->FinishCommandList(FALSE,&commands.p));
