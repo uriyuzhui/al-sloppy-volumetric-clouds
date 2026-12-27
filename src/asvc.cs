@@ -296,6 +296,7 @@ namespace asvc
         MainMenuEnvLogic menu;
         MeshFilter globe;
         Light menuSun;
+        Type menuScreenCopy;
         float nextMenuSearch;
         bool rss;
         Vessel plumeVessel;
@@ -651,6 +652,19 @@ namespace asvc
             Native.SubmitEarth(sequence,frame,time,0,bodyId,axes);
         }
 
+        static Type SolScreenCopyType()
+        {
+            foreach (var config in GameDatabase.Instance.GetConfigs("Scatterer_planetsList"))
+            {
+                if (config.parent==null || !config.parent.url.StartsWith("Sol-Visuals/",StringComparison.OrdinalIgnoreCase))
+                    continue;
+                foreach (var mod in AssemblyLoader.loadedAssemblies)
+                    if (string.Equals(mod.name,"scatterer",StringComparison.OrdinalIgnoreCase))
+                        return mod.assembly.GetType("Scatterer.ScreenCopyCommandBuffer",false);
+            }
+            return null;
+        }
+
         // The title scene has a rotating display mesh, no flight frame.
         // Kopernicus replaces the inactive stock Kerbin with a new Rotato.
         void PrepareMenu(Camera cam)
@@ -676,6 +690,7 @@ namespace asvc
                 }
                 if (globe == null) return;
                 menuAxesReady = ComputeMenuAxes(globe.sharedMesh);
+                menuScreenCopy = rss ? SolScreenCopyType() : null;
                 menuSun = null;
                 foreach (Light lamp in FindObjectsOfType<Light>())
                     if (lamp.type == LightType.Directional && lamp.enabled &&
@@ -703,15 +718,19 @@ namespace asvc
             Put(12,basis*t.forward,2);
             Put(16,basis*(menuSun == null ? offset.normalized : -menuSun.transform.forward),profile.shadows);
             SetWeather(true,false);
-            if (seen.Add(cam.GetInstanceID()))
+            // Scatterer adds its camera hook after the first menu frames.
+            // Sol's scaled atmosphere samples a copy taken at AfterImageEffectsOpaque.
+            // Include clouds in that copy, still ahead of transparent submenu labels.
+            Behaviour copy = menuScreenCopy==null ? null : cam.GetComponent(menuScreenCopy) as Behaviour;
+            CameraEvent menuStage = copy!=null && copy.isActiveAndEnabled ?
+                CameraEvent.BeforeImageEffectsOpaque : CameraEvent.BeforeForwardAlpha;
+            if (seen.Add(cam.GetInstanceID()) || stage!=menuStage)
                 Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius
-                    +" stage "+CameraEvent.BeforeForwardAlpha);
+                    +" stage "+menuStage);
             ++sequence;
             Array.Copy(menuAxes,axes,12);
             SubmitWeather(0.0,globe.GetInstanceID());
-            // The submenu labels are transparent meshes on this camera.
-            // Composite after opaque globe depth but before those labels.
-            Attach(cam,false,CameraEvent.BeforeForwardAlpha);
+            Attach(cam,false,menuStage);
         }
 
         // Fit geographic axes (0E, North, 90E) in the menu globe's local mesh space
