@@ -335,6 +335,7 @@ int main(int argc, char** argv) {
     float edgeStrength = -1;
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
+    bool clearControl = false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
     bool runTemporal = false;
@@ -401,6 +402,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-range")) { capeRange = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-detail") || !strcmp(argv[ai], "--cape-detail-full")) {
             fullGrid = !strcmp(argv[ai], "--cape-detail-full");
@@ -1114,7 +1116,8 @@ int main(int argc, char** argv) {
             H.ctx->ClearRenderTargetView(rtv.p,bg);
             H.ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++H.frameId;
-            SubmitEarth(H.frameId,(float*)&p,benchUT,73129,17,axes);
+            if (axes) SubmitEarth(H.frameId,(float*)&p,benchUT,73129,17,axes);
+            else SubmitFrame(H.frameId,(float*)&p);
             drawEvent(H.frameId);
             if (outMs) {
                 H.ctx->End(H.tEnd.p); H.ctx->End(H.disjoint.p);
@@ -1274,12 +1277,17 @@ int main(int argc, char** argv) {
                 // sides of the history cut with the same 110 km camera arm.
                 {"arc",0,2,-32,0}, {"spin",0,6,-32,0},
                 {"sweep",0,0,-34,82710}, {"grazing",150,0,-12,82710}, {"down",150,0,-89,149810}, {"low",101,0,-8,5600},
-                {"grazing450",450,0,-12,82710}, {"grazing800",800,0,-12,82710}
+                {"grazing450",450,0,-12,82710}, {"grazing800",800,0,-12,82710},
+                {"below",0,0,14,300}
             };
             const float halfY=.57735027f, halfX=halfY*RW/RH;
             const bool capture = capeRange || capeDetail;
             if (capeMotion && !capture) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
             for (const auto& sc:tracks) {
+                const bool below = !strcmp(sc.name,"below");
+                if (clearControl) {
+                    if (!below && strcmp(sc.name,"still") && strcmp(sc.name,"turn") && strcmp(sc.name,"low")) continue;
+                } else if (below) continue;
                 if (capture && strcmp(sc.name,"spin")) continue;
                 const bool sweep=!strcmp(sc.name,"sweep"), turn=!strcmp(sc.name,"turn");
                 const bool pivot=!strcmp(sc.name,"arc") || !strcmp(sc.name,"spin");
@@ -1414,6 +1422,14 @@ int main(int argc, char** argv) {
                 snprintf(file,sizeof file,"%s_live.rgba",sc.name); saveBuf(file,live);
                 snprintf(file,sizeof file,"%s_set.rgba",sc.name); saveBuf(file,settled);
                 free(live); free(settled);
+                if (clearControl && below) {
+                    // Exercise a body switch outside the measured window.
+                    EXPECT(renderer.localMarch.p && renderer.localMarch.p!=renderer.march.p);
+                    renderFrame(pose(19),nullptr,nullptr);
+                    EXPECT(renderer.lastId==H.frameId && !renderer.usingEarth && renderer.previous.temporal[3]==0);
+                    renderFrame(pose(19),axes,nullptr);
+                    EXPECT(renderer.lastId==H.frameId && renderer.usingEarth && renderer.previous.temporal[3]>0);
+                }
                 if (!strcmp(sc.name,"down")) {
                     // Reuse the settled pose, UT, wind and atlas. Change only
                     // the camera mode and the configured map divisor.
@@ -1428,7 +1444,7 @@ int main(int argc, char** argv) {
                     free(orbital);
                 }
             }
-            if (capeMotion && isV2) {
+            if (capeMotion && isV2 && !clearControl) {
                 // Start just before rollover with a finished pair. Check the
                 // next map stays hidden through the last partial viewport.
                 Params view=renderer.previous;

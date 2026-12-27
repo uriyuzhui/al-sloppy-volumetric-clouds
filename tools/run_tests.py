@@ -46,6 +46,23 @@ def replay_budget(log: Path) -> list[str]:
     return rows
 
 
+def clear_budget(log: Path) -> list[str]:
+    """Use the same 16 timed frames and nearest-rank p95 as the Cape checks."""
+    tracks = {name: {} for name in ('still', 'turn', 'low', 'below')}
+    for line in log.read_text(encoding='utf-8').splitlines():
+        f = line.split()
+        if len(f) == 10 and f[0] in tracks and 4 <= int(f[1]) < 20:
+            tracks[f[0]][int(f[1])] = float(f[3]), float(f[7])
+    rows = []
+    for name, samples in tracks.items():
+        if len(samples) != 16:
+            raise ValueError(f'Incomplete clear-sky track {name}. Rebuild tests/replay_atlas.cpp.')
+        total, march = zip(*samples.values())
+        rows.append(f'CONTROL  clear_{name:15s} mean {sum(total)/16:6.2f} ms   '
+                    f'p95 {max(total):6.2f} ms   March {sum(march)/16:6.2f} ms')
+    return rows
+
+
 def run_step(name: str, cmd: list[str], log_path: Path | None = None) -> tuple[str, int, float]:
     t0 = time.perf_counter()
     with _PRINT_LOCK:
@@ -309,6 +326,16 @@ def main() -> int:
                     cmd.append('--no-ref')
                 if run_gpu('replay', cmd, 'replay.log') == 0:
                     rows = replay_budget(out_dir / 'replay.log')
+                    # Run a real empty weather stream through the normal replay shader.
+                    sys.path.insert(0, str(ROOT / 'tests'))
+                    from isolated_clouds import CASES, write_scene
+                    clear = write_scene('clear', CASES['clear'], output_dir=out_dir)
+                    if run_gpu('clear', [
+                        replay_exe, str(clear), args.tag, '--clear-control',
+                        '--out-dir', str(out_dir / 'clear'), '--steps', first_step,
+                        '--divisor', first_div, '--res', args.res, *cache_flags,
+                    ], 'clear.log') == 0:
+                        rows.extend(clear_budget(out_dir / 'clear.log'))
                     print('Replay GPU time by scene (60 FPS gives the whole frame 16.67 ms)')
                     print(*rows, sep='\n')
                     (out_dir / 'budget.txt').write_text('\n'.join(rows) + '\n', encoding='utf-8')
@@ -334,8 +361,9 @@ def main() -> int:
                     removed_bytes += p.stat().st_size
                     p.unlink(missing_ok=True)
                     removed_count += 1
-        replay_dir = out_dir / 'replay'
-        if replay_dir.exists():
+        for replay_dir in (out_dir / 'replay', out_dir / 'clear'):
+            if not replay_dir.exists():
+                continue
             for p in replay_dir.glob('*.rgba'):
                 if p.is_file():
                     removed_bytes += p.stat().st_size

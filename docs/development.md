@@ -100,6 +100,20 @@ multiple poses were saved. Prioritize scenes above 16 ms in mean or p95. A
 scene below 10 ms in both can trade some performance for a larger improvement
 in a slow view. Timing is advisory. A 60 FPS game has 16.67 ms for all work.
 
+The replay suite also writes clear.log and four CONTROL rows in budget.txt.
+It feeds the isolated two-frame clear ASVR stream through the replay shader at
+the same resolution, divisor and steps. The tracks cover a stationary camera
+and a turn at 82.71 km, translation at 5.6 km and an upward view at 300 m.
+Mean and p95 cover GPU ticks 4–19. March is the mean ray-march pass alone.
+Keep these controls separate from weather averages. Use --keep-captures
+to retain the live and settled images under clear/.
+
+Rebuild both test binaries after changing the flight shader entry points.
+Replay providers compile MarchReplay for active weather and MarchLocal for
+ordinary frames on another body. Both use the same integration loop. The
+clear check switches away from replay and back after the last capture.
+Stock and legacy providers continue to use March.
+
 ## Scaled-space solar glare
 
 Map view, tracking station and local flight use `AfterForwardAlpha` by default.
@@ -148,10 +162,15 @@ visual checks only. The harness rejects software benchmark runs.
   replay, area-weighted liquid path percentiles 10/50/90 are about 6/27/48
   for cumulus-leading grid cells with 45–55% low cover and under 10% in each
   upper layer. Compare `cu-thin`, `cumulus` and `cu-wet` at these values.
-  Only water changes, so the orbital support mask can also respond. The
-  synthetic cases are controlled probes, not observed vertical profiles.
-- The rain shield needs overlapping layers. Compare it to `dry-control`,
-  which differs only in precipitation. The towers-only shader keeps the
+  Only water changes. It can alter the atlas support mask. Flight and
+  resolved orbital detail no longer multiply local density by water a
+  second time. Use `--cu-density` to vary single-cloud extinction directly.
+- The extra rain shield is disabled. To restore it set `ASVC_RAIN_SHIELD`
+  to `1` in `asvc.hlsl` and rebuild or reload the shader. Compare
+  `rain-shield` with `dry-control`, which differs only in precipitation.
+  With the shield off the two should render identically. The original low
+  and mid decks remain visible and the atmosphere API still returns rain.
+- The towers-only shader keeps the
   low input for convective energy and hides the supporting deck in both
   density and lighting. Its shader source has a separate cache key.
 - Run `python tests/isolated_clouds.py --case towers --software` to compare
@@ -181,7 +200,7 @@ visual checks only. The harness rejects software benchmark runs.
 
 The near-field replay shader uses the residual cumulus weight, low
 cloud supply and available depth. It suppresses these thermals in
-deep convection, rain shields and dense decks. A slowly varying field
+deep convection, dense decks and any enabled rain shields. A slowly varying field
 in the advected geographic frame controls local spacing. A world-space
 lookup in the existing blue-noise tile ranks candidate centres within
 that field. Bind the tile before lighting and transmission so the sun
@@ -300,7 +319,7 @@ The horizontal crosswind is stored in east/north coordinates so two
 components remain for the open and street weights. The two patterns
 share the billow and erosion samples. The open weight takes a fraction
 of the column left by streets, with less influence in dense decks, deep
-convection and rain shields. The distant atlas keeps its own texture.
+convection and any enabled rain shields. The distant atlas keeps its own texture.
 
 ```powershell
 python tests/isolated_clouds.py --case open --case open-mixed --case open-crosswind --output .build/runs/open

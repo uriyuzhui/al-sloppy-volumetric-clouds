@@ -74,7 +74,7 @@ CASES = {
 }
 
 
-def write_scene(name, values):
+def write_scene(name, values, *, output_dir=None):
     # Two identical frames exercise normal replay blending, with no tracked
     # cyclone records or optical flow. Winds still provide shear and direction.
     width, height = (1440, 720) if name == "tower-deck" else (180, 90)
@@ -90,7 +90,7 @@ def write_scene(name, values):
         for key, channels in maps.items():
             for channel, value in zip(channels, CASES["towers"][key]):
                 channel[core] = value
-    path = OUT / (name + ".asvr")
+    path = (OUT if output_dir is None else output_dir) / (name + ".asvr")
     sizes = {k: (width, height) for k in maps}
     asvr_pack.write_asvr_v2(path, sizes, [maps, maps], [[], []], 21600, True, "zlib")
     return path
