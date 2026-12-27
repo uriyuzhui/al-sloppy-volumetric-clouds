@@ -2849,9 +2849,9 @@ float iceMask(float3 n, float3 curled) {
 }
 
 // Thin ice veil above the liquid layer. Elongate across lines of latitude.
-float4 cirrus(float3 p,float3 d,float surface,float above) {
+float4 cirrus(float3 p,float3 d,float surface,float above,out float t) {
     float2 ice = crossings(p,d,eye.w+iceHeight());
-    float t = ice.x>0 ? ice.x : ice.y;
+    t = ice.x>0 ? ice.x : ice.y;
     if (t<=0 || t>=surface) return 0;
     float3 n = normalize(p+d*t);
     float a = iceMask(n,fronts(n))*lerp(smoothstep(.075,.34,abs(dot(n,d))),1,above)
@@ -3811,7 +3811,8 @@ Result Volume(Raster r) {
     float height = length(p)-eye.w;
     float above = smoothstep(layer.y,layer.y+24000,height);
     o.guide = float4(z,0,0,0);
-    float4 ice = cirrus(p,d,surface,above);
+    float iceRange;
+    float4 ice = cirrus(p,d,surface,above,iceRange);
     float2 outer = crossings(p,d,eye.w+ceiling());
     float2 inner = crossings(p,d,eye.w);
     float4 air = style.w==0 ? shafts(p,d,crossings(p,d,eye.w+layer.x),surface) : 0;
@@ -3827,6 +3828,7 @@ Result Volume(Raster r) {
     // near cloud shell to isolate grazing paths, independent of camera FOV.
     // Cap the distance at closest approach for cirrus-only shell misses.
     float limbRange = min(start,max(0,alongRay));
+    float bankRange = 0;
     float limb = hasWeather() ? smoothstep(ceiling(),ceiling()+20000,height)
                * smoothstep(95000,330000,limbRange)
                * (1-smoothstep(.075,.37,saturate((alongRay-limbRange)/(eye.w+ceiling())))) : 0;
@@ -3853,7 +3855,11 @@ Result Volume(Raster r) {
             float t = min(bank.x,closest);
             float tangent = length(p+d*closest)-eye.w;
             float visible = 1-smoothstep(mid,layer.y,tangent);
-            distant = distantDeck(p+d*clamp(t,start,end),d,refFootprint)*visible;
+            float range = clamp(t,start,end);
+            distant = distantDeck(p+d*range,d,refFootprint)*visible;
+#ifdef ASVC_REPLAY
+            if (distant.a>0) bankRange = range;
+#endif
         }
         [branch] if (farBlend>=1) {
             distant += air*(1-distant.a);
@@ -3895,6 +3901,14 @@ Result Volume(Raster r) {
     jitter = lerp(jitter,.5,.965*overhead);
     float span = end-start;
     float budget = lerp(style.y,max(12,style.y*.38),orbit.x);
+#if defined(ASVC_REPLAY) && !defined(ASVC_FULL_HORIZON_SAMPLING)
+    // Only thin shallow rays when even the nearest possible hit is
+    // distant and unresolved. Zoom and reference renders keep full steps.
+    float footprint = start*2*length(dy.xyz)/ceil(target.y/options.x);
+    float unresolved = smoothstep(80000,180000,start)*smoothstep(80,220,footprint)
+                     * (1-smoothstep(.12,.24,-slope))*horizonSettings.y;
+    budget -= min(.25*budget,max(0,budget-24))*unresolved*(1-smoothstep(48,64,style.y));
+#endif
     float stepCount = min(budget,max(1,span/(style.x*42)));
     // For long paths starting in cloud, shorten the first steps even
     // further. Otherwise the near wall is lit in visible horizontal slices.
@@ -4284,16 +4298,32 @@ Result Volume(Raster r) {
     }
     float castContrast = 1;
 #ifdef ASVC_REPLAY
-    // Soften the cloud's own shadows and let the atmospheric background
-    // show through. Scale premultiplied colour and opacity together.
-    if (limb>0 && o.light.a>0) {
+    // The shell entrance approaches zero on descent even when a bank is
+    // hundreds of kilometres away. Estimate the air in front of the actual
+    // cloud. Simpson integration follows the curved altitude along the ray
+    // using SkyView's 8 km gas scale height and green Rayleigh coefficient.
+    float veil = 0;
+    [branch] if (horizonSettings.y>0 && o.light.a>0) {
+        float range = o.guide.z;
+        if (bankRange>0) range = range>0 ? lerp(range,bankRange,farBlend) : bankRange;
+        if (ice.a>0) range = lerp(range,iceRange,saturate(ice.a/o.light.a));
+        float grazing = 1-smoothstep(.10,.24,abs(alongRay)/length(p));
+        float weight = horizonSettings.y*grazing*smoothstep(65000,165000,range);
+        if (weight>0) {
+            float3 h = float3(height,length(p+d*(range*.5))-eye.w,length(p+d*range)-eye.w);
+            float column = range*dot(exp(-max(0,h)/8000),float3(1,4,1))/6;
+            veil = weight*(1-exp(-column*.00001356));
+        }
+    }
+    if ((limb>0 || veil>0) && o.light.a>0) {
         float e = dot(normalize(p+d*limbRange),sun.xyz);
         float3 sky = display(replayHazeCol(e,dot(d,sun.xyz))*smoothstep(-.10,.13,e)+.003);
         if (horizonSettings.y>0) {
             float4 scatter = skyAlong(d,dot(normalize(p),d),horizonCos(eye.w,length(p)));
             sky = lerp(sky,scatter.rgb,horizonSettings.y);
         }
-        o.light.rgb = lerp(o.light.rgb,sky*o.light.a,.48*limb);
+        // In-scatter replaces contrast without thinning the cloud again.
+        o.light.rgb = lerp(o.light.rgb,sky*o.light.a,max(.48*limb,veil));
         o.light *= 1-horizonSettings.x*limb;
     }
     // Surface shadows lose contrast sooner than the bank above them.
@@ -4435,6 +4465,20 @@ Result Accumulate(Raster r) {
     // A sparse spin can cross the camera cut. Fill missing pixels from
     // this frame alone before returning, without reading invalid history.
     if (temporal.x==0 && fresh) return o;
+    float kernel = 3;
+#ifdef ASVC_REPLAY
+    // Use the same footprint for traced and reconstructed pixels. A
+    // rotating 2x2 grid otherwise flashes as a thin bank passes through
+    // the centre tap. Keep the narrow kernel on misses and close hits.
+    float blur = 0;
+    if (orbit.z==2 && horizonSettings.y>0) {
+        float slope = abs(dot(normalize(eye.xyz),rayAt(r.uv)));
+        float pitch = guide.z*2*length(dy.xyz)/size.y;
+        blur = smoothstep(120000,240000,guide.z)*smoothstep(90,210,pitch)
+             * (1-smoothstep(.10,.20,slope))*horizonSettings.y;
+        kernel = lerp(3,.5,blur);
+    }
+#endif
     float4 estimate=0;
     float2 guides=0;
     float spreadSum=0;
@@ -4467,7 +4511,7 @@ Result Accumulate(Raster r) {
         // Spatial fallback for a newly uncovered pixel. Reject samples
         // on the opposite side of a depth discontinuity, even on a cut.
         float2 delta = float2(i,j)-residualPixel;
-        float k = exp2(-3*dot(delta,delta));
+        float k = exp2(-kernel*dot(delta,delta));
         // A sky/terrain discontinuity behind a cloud or across the distant planet
         // limb does not invalidate the cloud; rejecting empty sky above the limb
         // would give a lower cloud neighbour 100% weight and clone it into clear sky.
@@ -4485,6 +4529,10 @@ Result Accumulate(Raster r) {
         if (range>0) nearest=min(nearest,range);
     }
     current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
+#ifdef ASVC_REPLAY
+    if (fresh && blur>0 && total>.0001)
+        current = lerp(current,estimate/total,blur);
+#endif
     if (!fresh) {
         if (total<.0001) {
             // A steep depth gradient at the limb can reject every sparse
