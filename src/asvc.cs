@@ -350,7 +350,7 @@ namespace asvc
                 Camera.onPreCull += Prepare;
                 Camera.onPreRender += DrawMapOverlays;
                 Camera.onPostRender += RestoreMapOverlays;
-                Debug.Log(Prefix + "Ready. Alt+C toggles clouds. Color space " + QualitySettings.activeColorSpace);
+                Debug.Log(Prefix + "Ready. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) {
                 startupError="Clouds unavailable. Check settings.cfg and the bundled ERA5 file, then restart KSP.\n"+ex.Message;
@@ -402,11 +402,6 @@ namespace asvc
         {
             EnsureToolbar();
             if (startupError!=null) return;
-            if ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.C))
-            {
-                SelectPreset(active ? "NONE" : lastPreset);
-                Debug.Log(Prefix + "Active " + active);
-            }
             UpdateScreenshot();
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
             if (backdrop != null && Time.realtimeSinceStartup-lastParticles>2) ReleaseBackdrop();
@@ -470,7 +465,6 @@ namespace asvc
         string notice = "";
         SettingsFile defaults;
         Dictionary<string,string> original, values;
-        string lastPreset="BALANCED";
         readonly HashSet<string> expanded=new HashSet<string>{"QUALITY"};
         static readonly string[] Groups={"QUALITY","GENERAL","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
 
@@ -488,7 +482,6 @@ namespace asvc
             if (profile!=null && profile.preset!=next.preset) ++sequence;
             profile=next;
             active=next.preset!="NONE";
-            if (active) lastPreset=next.preset;
         }
 
         void SelectPreset(string preset)
@@ -577,7 +570,7 @@ namespace asvc
                 GUI.DragWindow();
                 return;
             }
-            GUILayout.Label("Quality"+(profile.preset!=original[SettingsFile.Selection] ? " *" : "")+"     Alt+C toggles clouds");
+            GUILayout.Label("Quality"+(profile.preset!=original[SettingsFile.Selection] ? " *" : "")+"     Select NONE to turn off clouds");
             int current=Array.IndexOf(SettingsFile.Presets,profile.preset);
             int choice=GUILayout.Toolbar(current,SettingsFile.Presets);
             if (choice!=current && choice>=0) SelectPreset(SettingsFile.Presets[choice]);

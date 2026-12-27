@@ -65,6 +65,14 @@ static class SettingsTests
             Check(frame[28]==row[1],name+" map");
         }
         Check(File.ReadAllText(path)==template,"Screenshot changed file");
+        var applied=file.WithDefaults(defaults);
+        foreach (string choice in new[]{"NONE","BALANCED"}) {
+            var selection=new Dictionary<string,string>(applied);
+            selection[SettingsFile.Selection]=choice;
+            var selected=defaults.Apply(path,applied,selection,true,out applied);
+            var reopened=SettingsFile.Open(path,defaults,true).WithDefaults(defaults);
+            Check(selected.preset==choice && reopened[SettingsFile.Selection]==choice,"Save preset "+choice);
+        }
         string partial="ASVC\n{\n    QUALITY\n    {\n        preset = bALanCed // keep\n    }\n}\n";
         File.WriteAllText(path,partial);
         var original=SettingsFile.Open(path,defaults,true).WithDefaults(defaults);

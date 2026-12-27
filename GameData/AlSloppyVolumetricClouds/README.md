@@ -11,7 +11,7 @@ An open-source project that adds volumetric clouds and other visual effects to K
 - A separate orbital rendering mode for distant views and the main menu.
 - Independent flight and map resolution settings. Flight defaults to half width and height (divisor `2`, 32 steps). Map view stays at full resolution.
 - On Kerbin or RSS Earth, open **SLOP** and enable **Show regional cloud cover**. The temporary map estimates visible sky cover. Dark = clear, blue = few, green = scattered, orange = broken and white = overcast. Switch it off to resume normal rendering. These are model categories, not observed airport reports.
-- In-game settings via the **SLOP** toolbar button. **Alt+C** switches between clouds off and the last active quality preset.
+- Open **SLOP** on the toolbar. Select **NONE** to turn clouds off or any other quality preset to turn them on.
 
 ## Installation
 
