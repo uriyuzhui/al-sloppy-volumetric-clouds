@@ -135,6 +135,7 @@ def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, 
     if single:
         poses = ["front", "quarter", "profile", "back", "reverse", "top", "down", "up"]
     if name == "towers":
+        poses.extend(["runway", "cross", "sunlit", "plan"])
         poses.extend(f"cell{i:02d}" for i in range(12))
     if name == "tower-deck":
         poses = ["flank", "wide", "high"]

@@ -154,6 +154,13 @@ visual checks only. The harness rejects software benchmark runs.
   which differs only in precipitation. The towers-only shader keeps the
   low input for convective energy and hides the supporting deck in both
   density and lighting. Its shader source has a separate cache key.
+- Run `python tests/isolated_clouds.py --case towers --software` to compare
+  both planets. The `runway`, `cross`, `sunlit` and `plan` cameras circle
+  the same mature storm on each planet with time and sunlight fixed.
+  Check for a wide base, distinct feeder turrets, a continuous connection
+  to the ice fan and fine speckle on sunlit walls. Use `cell00` through
+  `cell11` to judge variation across tiles. These are synthetic high-energy
+  conditions and cannot measure how often storms occur in the replay.
 - Run `python tests/isolated_clouds.py --case tower-deck --body kerbin --software`
   after changing interval skipping or storm bounds. A narrow convective
   source sits about 25 km northeast of the camera, surrounded by a stable

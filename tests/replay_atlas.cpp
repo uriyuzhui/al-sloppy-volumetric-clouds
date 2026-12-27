@@ -688,6 +688,35 @@ int main(int argc, char** argv) {
                 EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true));
             }
             if (towersOnly) {
+                // Circle one mature cell at t=0. The sightline targets a
+                // fixed level above the core while the sun stays body-fixed.
+                // Reference tiles are (12,0,1) on Kerbin and (63,-1,0) on Earth.
+                float basis[12], unused[3];
+                geoBasis(kerbin ? 6.48433f : .31932f,kerbin ? 1.31582f : -.62512f,basis,unused);
+                float target = radius+(kerbin ? 4400.f : 6200.f);
+                float scale = kerbin ? 1.f : 1.5f;
+                struct Portrait { const char* name; float bearing, range, altitude; };
+                Portrait portraits[]={{"runway",40,21000,220},{"cross",170,21000,2700},
+                                      {"sunlit",-95,21000,3700},{"plan",0,0,33000}};
+                for (auto v:portraits) {
+                    float a=v.range*scale/radius, b=v.bearing*.017453293f;
+                    float h=v.altitude*scale;
+                    float pitch=atan2f(target*cosf(a)-(radius+h),target*sinf(a));
+                    Params cam=pose(h,pitch*57.29578f,0);
+                    for (int k=0;k<3;k++) {
+                        float* row=basis+4*k;
+                        float along=row[1]*cosf(b)+row[2]*sinf(b);
+                        float radial=row[0]*cosf(a)-along*sinf(a);
+                        float tangent=row[0]*sinf(a)+along*cosf(a);
+                        cam.camera[k]=(radius+h)*radial;
+                        cam.right[k]=(row[2]*cosf(b)-row[1]*sinf(b))*.32f*fbW/fbH;
+                        cam.up[k]=(radial*cosf(pitch)-tangent*sinf(pitch))*.32f;
+                        cam.forward[k]=radial*sinf(pitch)+tangent*cosf(pitch);
+                    }
+                    H.frameId+=10;
+                    snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
+                    EXPECT(H.renderToFileAt(fbW,fbH,cam,axes,ut,16,out,&ms,nullptr,true));
+                }
                 // Move the rig through distinct body-fixed tiles. Changing
                 // only geoBasis would resample weather over identical cores.
                 for (int i=0;i<12;i++) {
