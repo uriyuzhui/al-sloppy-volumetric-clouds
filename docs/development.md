@@ -1023,7 +1023,7 @@ phase of the 2 × 2 trace grid. The test measures red-channel changes on
 the translucent foreground bank. Subtracting the average change four
 pixels to either side and above and below isolates fine shimmer. The
 limit is 2.1 levels RMS on a 0–255 scale. The same spatial filter must
-retain more than 3.6 levels RMS of contrast in the individual frames.
+retain more than 4.0 levels RMS of contrast in the individual frames.
 This guards against passing by blurring the cloud bank.
 Compare `grain_00.rgba` and `grain_03.rgba` at native size. For a live
 check, zoom from 74 to 31 km and back. Watch the translucent cloud edges

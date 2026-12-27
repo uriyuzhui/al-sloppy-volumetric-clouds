@@ -794,7 +794,7 @@ int main(int argc, char** argv) {
             printf("Cape zoom grain RMS %.3f / 255, detail RMS %.3f, bright pixels %.1f%%\n",rms,texture,100.*bright/count);
             free(src); free(snap); free(shader); free(noise);
             // A flat or excessively blurred bank must not pass on stability alone.
-            EXPECT(bright>count/10 && texture>3.6 && rms<2.1);
+            EXPECT(bright>count/10 && texture>4.0 && rms<2.1);
             return 0;
         }
         if (zoomContinuity) {

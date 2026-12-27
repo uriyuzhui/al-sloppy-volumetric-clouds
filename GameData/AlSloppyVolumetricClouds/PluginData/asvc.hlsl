@@ -4584,7 +4584,10 @@ Result Accumulate(Raster r) {
     float4 prior = history.SampleLevel(wrapLinear,uv,0);
     float motion = length((uv-r.uv)*size);
     float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
-    [branch] if (orbit.z>=2 && motion>.005 && old.w>=1.25 && (old.z<.8*old.x || distant)) {
+    // Fast translation shortens the range history even where we reuse
+    // cloud light. Keep cubic reconstruction there to preserve fine detail.
+    bool smoothZoom = smoothing>.5 && distant;
+    [branch] if (orbit.z>=2 && motion>.005 && (old.w>=1.25 || smoothZoom) && (old.z<.8*old.x || distant)) {
         float4 cubic = sampleHistory(uv,size);
         // Limit ringing and keep empty pixels transparent.
         prior += clamp(cubic-prior,-.025,.025);
