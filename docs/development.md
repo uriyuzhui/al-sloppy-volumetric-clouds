@@ -72,7 +72,8 @@ message. The standalone build validation uses different shader variants.
 | `render.exe` | For tests | Built by `python build.py --test` or directly via `zig c++` (below) |
 | `replay_atlas.exe` | Optional | Built directly via `zig c++` (below); needed only for replay tests |
 | `shader_cache/` | Optional | Auto-populated on first compile by `build.py`, `asvc-native.dll`, and `tools/run_tests.py` (safe to delete) |
-| `replay/earth.bin` | Optional | `python tools/build_replay_snapshot.py` (needed only for replay tests; otherwise pass `--skip-replay`) |
+| `replay/earth_1962_1963.asvr` | For annual replay | Use the bundled 1962-63 stream. Pass `--skip-replay` for procedural tests only. |
+| `replay/earth.bin` | Optional | Legacy snapshot from `python tools/build_replay_snapshot.py` |
 | `weather/climate/earth.bin` | Optional | `python tools/weather/climate.py --fetch` (legacy weather research) |
 
 Direct harness build commands (PowerShell):
@@ -91,15 +92,66 @@ $zig = ".build\deps\ziglang\zig.exe"  # or python -m ziglang
 python tools/run_tests.py
 ```
 
-Common flags:
-- `--divisor 2 --steps 32` (defaults) â€” override resolution divisor or step budget (comma-separated lists supported).
-- `--skip-replay` â€” skip replay checks when no replay stream or snapshot is available.
-- `--snapshot <path>` â€” specify an alternate replay snapshot path.
-- `--keep-captures` â€” retain raw `.rgba`/`.png` captures under `.build/` after checks finish.
-- `--workers <N>` â€” control Phase 1 CPU worker count (`1` for sequential). Phase 2 timing benchmarks always run sequentially on an idle GPU.
+For a quick check of recent fixes, build the native plugin and replay harness,
+then run the following with the bundled annual weather stream available.
 
-The runner prefers the local 1962-63 annual ASVR stream and falls back to
-.build/replay/earth.bin. An explicit --snapshot takes precedence. The replay
+```powershell
+python tools/run_tests.py --regressions-only --tag fixes
+```
+
+This subset also runs in the default suite. It compiles and tests settings,
+checks the shader loading cache, and runs the following replay cases with
+fresh history in each process. Inspect the native-size comparison crops in
+`.build/runs/fixes/regressions/review.png` alongside the individual logs
+and `suite_status.txt`. Use `--keep-captures` for the original frames.
+
+| Case | What it checks |
+|---|---|
+| foreground-trails | Moving foreground objects against a synthetic closed cloud deck |
+| low-map | Sky and underground leaks, with cloud and shadow controls |
+| zoom-continuity, horizon-gaps | Low flight at 32 steps against matched 160-step strips |
+| zoom-grain | Shimmer and retained detail at the same pose |
+| horizon-descent | Low-sun flashes, bank detail and optical depth changes at 670 m |
+| bank-shadow | A weak bank, its footprint and a nearby dense shadow at the Cape |
+| flight-warp | Foreground weather through warp exit at three latitudes |
+
+The warp check uses `--warp-masks-only` with a 320 × 180 framebuffer. It
+compares the full 512 × 512 masks through acceleration and recovery at each
+latitude. Use standalone `--flight-warp` at 1440p for the additional timed
+video sequence. Offscreen tests cannot verify the live RSS terrain depth
+handoff or Principia and Scatterer render order. Check those in KSP.
+
+Add `--with-soft-mix` to check the optional `weakLayerCut = 3` shader.
+At UT 681646 the weak bank should fade together with its shadow while
+the dense shadow remains. Both variants use the same 172 seconds of wind
+history. This variant has a separate shader cache and can be slow on first use.
+
+The fast procedural consistency check retains the frame-12 settled 160-step
+divisor-2 reference and all moving frames. It also reads older five-pose
+captures. Use `--with-ref160` to generate all five poses at both resolutions.
+Keep the motion gates separate from the replay checks. The procedural
+zoom and shadow tests can expose blur during fast movement even when
+the annual replay fixtures pass.
+
+Common flags
+
+- `--divisor 2 --steps 32` sets the default benchmark budget. Both accept comma-separated lists.
+- `--skip-replay` runs without replay weather.
+- `--snapshot <path>` selects an alternate stream.
+- `--keep-captures` retains raw images under `.build/`.
+- `--workers <N>` sets the CPU worker limit. Profiling runs sequentially after these workers finish.
+
+Use `--skip-regressions` for the original suite without the dedicated cases.
+With a shared shader cache, up to four workers can compile expensive replay
+passes concurrently before the device checks the whole pipeline. Use
+`--workers 1` for serial compilation. `--no-shader-cache` skips the dedicated
+replay cases to avoid a full compile for each process.
+
+The runner prefers the local 1962-63 annual ASVR stream, then the bundled
+GameData copy, then `.build/replay/earth.bin`. An explicit `--snapshot` takes
+precedence. The Cape fixtures depend on exact weather data. A different
+stream skips those cases in a general run and fails an explicit
+`--regressions-only` or `--with-soft-mix` request. The replay
 --all pass uses the warm atlas at UT 0 for four short motion checks. A 1.5 degree
 per frame pan guards against both full refresh stalls and excessive history
 reuse. One speed sweep crosses 59/61 and 99/101 m per frame and checks both
@@ -993,7 +1045,7 @@ centre ray must hit a bank beyond 120 km with a trace footprint above
 90 m. Misses, nearby clouds and narrow views with smaller footprints
 keep the narrow kernel.
 
-To check the Cape descent in isolation, run the optional annual replay test.
+To check the Cape descent in isolation, run the annual replay test.
 
 ```powershell
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --horizon-descent --out-dir .build/runs/descent/check --shader-cache .build/shader_cache

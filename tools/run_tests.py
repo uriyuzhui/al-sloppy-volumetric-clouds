@@ -1,11 +1,11 @@
 """Unified test runner for ASVC with explicit CLI shader cache and CPU/GPU pipelining.
 
-Defaults to `--divisor 2 --steps 32` without 160-step ground-truth or deprecated
-legacy procedural Earth checks unless explicitly requested. Uses no system-level
-environment variables.
+Defaults to `--divisor 2 --steps 32` without full native reference sweeps or deprecated
+legacy procedural Earth checks unless explicitly requested.
 
 Examples:
     python tools/run_tests.py
+    python tools/run_tests.py --regressions-only
     python tools/run_tests.py --workers 1
     python tools/run_tests.py --divisor 1,2,3,4 --steps 32,48,96 --with-ref160
     python tools/run_tests.py --only-replay --res 1920x1080 --tag laptop
@@ -14,6 +14,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 from concurrent.futures import Future, ThreadPoolExecutor
 import subprocess
 import sys
@@ -24,6 +26,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / '.build'
 _PRINT_LOCK = threading.Lock()
+# Cape ROIs depend on the specific weather and start date, not just ASVR format.
+ANNUAL_SHA256 = '1e65c1f60a3fc709e15833fecf9bbaf86edaec1d6eaf49d5a24543ca20968b6b'
+
+
+def annual_weather(path: Path) -> bool:
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest() == ANNUAL_SHA256
+
+
+def default_snapshot() -> Path:
+    for path in (BUILD / 'replay/earth_1962_1963.asvr',
+                 ROOT / 'GameData/AlSloppyVolumetricClouds/PluginData/Weather/era5_1962_1963.asvr'):
+        if path.is_file():
+            return path
+    return BUILD / 'replay/earth.bin'
 
 
 def replay_budget(log: Path) -> list[str]:
@@ -121,14 +141,28 @@ def main() -> int:
     ap.add_argument('--tag', default='latest', help='Output tag under .build/runs/<tag>/ (default: latest).')
     ap.add_argument('--keep-captures', action='store_true',
                     help='Keep disposable raw .rgba/.png captures after checks finish (default: auto-prune).')
-    annual = BUILD / 'replay' / 'earth_1962_1963.asvr'
-    ap.add_argument('--snapshot', default=annual if annual.is_file() else BUILD / 'replay' / 'earth.bin',
-                    help='Replay path (prefers the local 1962-63 annual stream, then earth.bin).')
+    ap.add_argument('--snapshot', type=Path,
+                    help='Replay path (local annual stream, bundled stream, then earth.bin).')
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument('--regressions-only', action='store_true',
+                       help='Run settings, shader loading and recent flight/map regressions only.')
+    group.add_argument('--skip-regressions', action='store_true',
+                       help='Skip settings, loading and dedicated replay regressions.')
+    ap.add_argument('--with-soft-mix', action='store_true',
+                    help='Also check the opt-in mode 3 bank and shadow (separate shader cache entries).')
     ap.add_argument('--baseline-bench', type=Path, default=None,
                     help='Optional baseline bench.log for delta comparison summary.')
     ap.add_argument('--qa', action='store_true',
                     help='Run optional non-gating Decision 2 visual triage on <out_dir>/panel if present.')
     args = ap.parse_args()
+    if args.skip_replay and (args.only_replay or args.regressions_only or args.with_soft_mix):
+        ap.error('Requested replay tests conflict with --skip-replay')
+    if args.skip_regressions and args.with_soft_mix:
+        ap.error('--with-soft-mix requires regression checks')
+    if args.regressions_only and (args.only_replay or args.with_ref160 or args.with_legacy_earth):
+        ap.error('--regressions-only is a standalone suite')
+    if args.no_shader_cache and (args.regressions_only or args.with_soft_mix):
+        ap.error('Dedicated replay cases require the shared shader cache')
 
     BUILD.mkdir(parents=True, exist_ok=True)
     if (BUILD / 'deps').is_dir():
@@ -139,6 +173,8 @@ def main() -> int:
     out_dir = BUILD / 'runs' / args.tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Nested output tags are useful for comparisons. Filenames only use the leaf.
+    tag = out_dir.name
     noise_path = BUILD / 'billow.raw'
     expected_noise_size = 128 ** 3 * 4
     if not noise_path.is_file() or noise_path.stat().st_size != expected_noise_size:
@@ -165,19 +201,20 @@ def main() -> int:
     replay_exe = str(replay_path)
     first_step = args.steps.split(',')[0].strip() or '32'
     first_div = args.divisor.split(',')[0].strip() or '2'
-    snap = Path(args.snapshot)
+    snap = args.snapshot or default_snapshot()
     if not snap.is_absolute():
         snap = ROOT / snap
 
-    need_stock = not args.only_replay
+    need_stock = not (args.only_replay or args.regressions_only)
     need_replay = not args.skip_replay
 
     missing_bins: list[str] = []
     if need_stock and not render_path.is_file():
         missing_bins.append('.build/render.exe (build via `python build.py --test` or zig c++ — see docs/development.md)')
-    if need_replay and not replay_path.is_file():
+    if need_replay and snap.is_file() and not replay_path.is_file():
         missing_bins.append('.build/replay_atlas.exe (build via zig c++ or pass --skip-replay — see docs/development.md)')
-    if args.with_legacy_earth and not native_path.is_file():
+    check_setup = not (args.only_replay or args.skip_regressions)
+    if (args.with_legacy_earth or check_setup) and not native_path.is_file():
         missing_bins.append('.build/asvc-native.dll (build via `python build.py --ksp "<KSP_DIR>"`)')
     if missing_bins:
         print('ERROR: missing required build output(s):', file=sys.stderr)
@@ -188,39 +225,76 @@ def main() -> int:
 
     if need_replay and not snap.is_file():
         msg = (f'replay snapshot not found at {snap} '
-               '(generate via `python tools/build_replay_snapshot.py`, pass --snapshot <path>, '
+               '(supply the bundled annual stream with --snapshot <path>, '
                'or pass --skip-replay; see docs/development.md)')
-        if args.only_replay:
+        if args.only_replay or args.regressions_only or args.with_soft_mix or args.snapshot is not None:
             print(f'ERROR: {msg}', file=sys.stderr)
             return 1
         print(f'SKIP replay: {msg}', flush=True)
         need_replay = False
 
+    regression_checks = need_replay and not args.skip_regressions and cache_dir is not None
+    if regression_checks and replay_path.stat().st_mtime < (ROOT / 'tests/replay_atlas.cpp').stat().st_mtime:
+        print('ERROR: rebuild .build/replay_atlas.exe for the current fixtures (see docs/development.md).', file=sys.stderr)
+        return 1
+
     t_all = time.perf_counter()
     results: list[tuple[str, int, float]] = []
     cpu_futures: list[Future[tuple[str, int, float]]] = []
 
-    def run_gpu(name: str, cmd: list[str], log_name: str) -> int:
+    # Stock captures are shared with standalone diagnostics. Preserve files
+    # which this invocation did not write, especially on replay-only runs.
+    stock_patterns = ('*.rgba', 'view*.png', 'detail*.png') if need_stock else ()
+    unchanged = {p: p.stat().st_mtime_ns for pattern in stock_patterns for p in BUILD.glob(pattern)}
+
+    def run_logged(name: str, cmd: list[str], log_name: str) -> int:
         res = run_step(name, cmd, out_dir / log_name)
         results.append(res)
         return res[1]
 
-    # Phase 0: Pre-warm shader cache (parallel when --workers >= 2).
+    annual = regression_checks and annual_weather(snap)
+    if not annual and (args.regressions_only or args.with_soft_mix):
+        print('ERROR: Cape fixtures require the bundled 1962-63 weather stream.', file=sys.stderr)
+        return 1
+
+    if check_setup:
+        csc = Path(os.environ['WINDIR']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        settings = out_dir / 'settings.exe'
+        compile_settings = [str(csc), '/nologo', '/optimize+', f'/out:{settings}',
+                            r'src\settings.cs', r'tests\settings.cs']
+        if run_logged('settings_build', compile_settings, 'settings_build.log') == 0:
+            run_logged('settings', [str(settings)], 'settings.log')
+        run_logged('shader_loading', [sys.executable, 'tests/check_shader_loading.py'], 'shader_loading.log')
+
+    # Start the longest replay compilations first. One compiler per process
+    # keeps the native compiler's error buffer private. Always finish with
+    # normal device setup so new passes and missing cache entries get checked.
     workers = max(1, args.workers)
-    if cache_dir is not None and need_stock and need_replay and snap.exists():
-        if workers >= 2:
-            with ThreadPoolExecutor(max_workers=2) as pre:
-                f_stock = pre.submit(run_step, 'prewarm_stock',
-                                     [render_exe, '--compile-only', *cache_flags], out_dir / 'prewarm_stock.log')
-                f_replay = pre.submit(run_step, 'prewarm_replay',
-                                      [replay_exe, str(snap), args.tag, '--compile-only', *cache_flags],
-                                      out_dir / 'prewarm_replay.log')
-                results.append(f_stock.result())
-                results.append(f_replay.result())
-        else:
-            run_gpu('prewarm_stock', [render_exe, '--compile-only', *cache_flags], 'prewarm_stock.log')
-            run_gpu('prewarm_replay', [replay_exe, str(snap), args.tag, '--compile-only', *cache_flags],
-                    'prewarm_replay.log')
+    if cache_dir is not None and need_replay:
+        warm_start = time.perf_counter()
+        replay_compile = [replay_exe, str(snap), tag, '--compile-only', *cache_flags]
+        with ThreadPoolExecutor(max_workers=min(4, workers)) as pre:
+            jobs = []
+            if workers >= 2 and regression_checks:
+                for entry in ('MarchReplay', 'Orbit', 'DirectOrbit', 'MarchLocal',
+                              'Transmission', 'BakeWeather', 'LightSlice'):
+                    jobs.append(pre.submit(run_step, 'warm_' + entry,
+                                           [*replay_compile, '--warm-pass', entry],
+                                           out_dir / f'warm_{entry}.log'))
+            if need_stock:
+                jobs.append(pre.submit(run_step, 'prewarm_stock',
+                                       [render_exe, '--compile-only', *cache_flags],
+                                       out_dir / 'prewarm_stock.log'))
+            for job in jobs:
+                result = job.result()
+                if result[1] or not result[0].startswith('warm_'):
+                    results.append(result)
+        if not any(rc for _, rc, _ in results):
+            run_logged('prewarm_replay', replay_compile, 'prewarm_replay.log')
+        print(f'Shader setup wall time {time.perf_counter() - warm_start:.1f}s')
+        if any(rc for _, rc, _ in results):
+            print('Setup failed. Stopping before repeated shader loads.')
+            return finish(results, out_dir, t_all)
 
     # Phase 1: Quality / correctness checks (CPU checkers pipelined with --workers workers).
     # Drain ALL Phase 1 workers completely before Phase 2 so timing measurements run on an idle system.
@@ -241,20 +315,20 @@ def main() -> int:
                     results.append(validate_legacy_earth(cache_dir, out_dir / 'legacy_earth.log'))
 
             if not args.skip_views:
-                rc1 = run_gpu('views', [render_exe, *cache_flags], 'views.log')
-                rc2 = run_gpu('detail', [render_exe, '--detail', *cache_flags], 'detail.log')
+                rc1 = run_logged('views', [render_exe, *cache_flags], 'views.log')
+                rc2 = run_logged('detail', [render_exe, '--detail', *cache_flags], 'detail.log')
                 if rc1 == 0 and rc2 == 0:
                     _submit_cpu(pool, 'check_py', [sys.executable, 'tests/check.py'], 'check.log')
 
             if args.with_ref160:
-                rc = run_gpu('consistency_ref',
+                rc = run_logged('consistency_ref',
                              [render_exe, '--consistency', '--steps', first_step, '--divisor', first_div, *cache_flags],
                              'consistency_ref.log')
                 if rc == 0:
                     _submit_cpu(pool, 'consistency_py',
                                 [sys.executable, 'tests/check_consistency.py'], 'consistency.log')
             else:
-                rc = run_gpu('consistency_fast',
+                rc = run_logged('consistency_fast',
                              [render_exe, '--consistency-fast', '--steps', first_step, '--divisor', first_div, *cache_flags],
                              'consistency_fast.log')
                 if rc == 0:
@@ -263,16 +337,17 @@ def main() -> int:
                                 'consistency.log')
 
             if not args.skip_flight:
-                rc = run_gpu('flight', [render_exe, '--flight', *cache_flags], 'flight_run.log')
+                rc = run_logged('flight', [render_exe, '--flight', *cache_flags], 'flight_run.log')
                 if rc == 0:
-                    _submit_cpu(pool, 'flight_py', [sys.executable, 'tests/check_flight.py'], 'flight.log')
+                    _submit_cpu(pool, 'flight_py', [sys.executable, 'tests/check_flight.py',
+                                                    str(BUILD), str(out_dir / 'flight_run.log')], 'flight.log')
 
             if not args.skip_seq:
-                rc = run_gpu('sequences', [render_exe, '--all-seq', '--steps', args.steps, *cache_flags],
+                rc = run_logged('sequences', [render_exe, '--all-seq', '--steps', args.steps, *cache_flags],
                              'sequences.log')
                 if rc == 0:
                     _submit_cpu(pool, 'seq_py',
-                                [sys.executable, 'tests/check_sequence.py', '--steps', args.steps], 'seq.log')
+                                [sys.executable, 'tests/check_sequence.py', '--require-all', '--steps', args.steps], 'seq.log')
 
         if workers >= 2:
             with ThreadPoolExecutor(max_workers=workers) as cpu_pool:
@@ -283,14 +358,47 @@ def main() -> int:
         else:
             _run_phase1(None)
 
+    # Each case starts with fresh history. Use the existing shader cache, never
+    # multiply the cold compilation cost of --no-shader-cache by the case count.
+    regression_dirs = []
+    if need_replay and not args.skip_regressions and cache_dir is None:
+        print('SKIP dedicated replay regressions with --no-shader-cache')
+    if regression_checks:
+        sys.path.insert(0, str(ROOT / 'tests'))
+        from isolated_clouds import CASES, write_scene
+
+        def regression(case, weather, *flags, label=None):
+            name = label or case
+            folder = out_dir / 'regressions' / name
+            regression_dirs.append(folder)
+            run_logged(name, [replay_exe, str(weather), name, '--' + case,
+                              '--out-dir', str(folder), *flags, *cache_flags], name + '.log')
+
+        first_regression = len(results)
+        closed = write_scene('closed', CASES['closed'], output_dir=out_dir)
+        regression('foreground-trails', closed)
+        if annual:
+            for case in ('low-map', 'zoom-continuity', 'zoom-grain', 'horizon-gaps',
+                         'horizon-descent', 'bank-shadow'):
+                regression(case, snap)
+            # Preserve all three acceleration and recovery tests at full mask resolution.
+            regression('flight-warp', snap, '--warp-masks-only', '--res', '320x180')
+            if args.with_soft_mix:
+                regression('bank-shadow', snap, '--soft-mix', label='bank-shadow-mix')
+            if not any(rc for _, rc, _ in results[first_regression:]):
+                from panels import regression_panel
+                regression_panel(out_dir / 'regressions', args.with_soft_mix)
+        else:
+            print('SKIP Cape fixtures: expected the bundled 1962-63 weather stream')
+
     # Phase 2: Isolated profiling & timing benchmarks (strictly sequential, zero background workers).
-    has_phase2 = (need_stock and (not args.skip_bench or not args.skip_motion)) or need_replay
+    has_phase2 = (need_stock and (not args.skip_bench or not args.skip_motion)) or (need_replay and not args.regressions_only)
     if has_phase2:
         with _PRINT_LOCK:
             print('--- Phase 2: isolated profiling (sequential, idle CPU/GPU) ---', flush=True)
         if need_stock:
             if not args.skip_bench:
-                rc = run_gpu('benchmark', [render_exe, '--benchmark', '--divisor', args.divisor, *cache_flags],
+                rc = run_logged('benchmark', [render_exe, '--benchmark', '--divisor', args.divisor, *cache_flags],
                              'bench.log')
                 bench_summary = BUILD / 'runs' / 'r4' / 'bench_summary.py'
                 if rc == 0 and args.baseline_bench and args.baseline_bench.exists() and bench_summary.exists():
@@ -299,18 +407,18 @@ def main() -> int:
                         [sys.executable, str(bench_summary), str(args.baseline_bench), str(out_dir / 'bench.log')],
                         out_dir / 'bench_cmp.log'))
             if not args.skip_motion:
-                run_gpu('motion', [render_exe, '--motion', *cache_flags], 'motion.log')
+                run_logged('motion', [render_exe, '--motion', *cache_flags], 'motion.log')
 
         if need_replay:
             if not snap.exists():
                 print(f'ERROR: replay snapshot not found: {snap}', file=sys.stderr)
                 results.append(('replay', 1, 0.0))
             else:
-                run_gpu('kerbin', [replay_exe, str(snap), args.tag, '--kerbin',
+                run_logged('kerbin', [replay_exe, str(snap), tag, '--kerbin',
                                    '--out-dir', str(out_dir / 'replay'), *cache_flags], 'kerbin.log')
                 replay_out = out_dir / 'replay'
                 cmd = [
-                    replay_exe, str(snap), args.tag, '--all',
+                    replay_exe, str(snap), tag, '--all',
                     '--out-dir', str(replay_out),
                     '--steps', first_step,
                     '--divisor', first_div,
@@ -319,7 +427,7 @@ def main() -> int:
                 ]
                 if not args.with_ref160:
                     cmd.append('--no-ref')
-                if run_gpu('replay', cmd, 'replay.log') == 0:
+                if run_logged('replay', cmd, 'replay.log') == 0:
                     rows = replay_budget(out_dir / 'replay.log')
                     # Keep compiler counts separate from GPU timing rows.
                     lines = (out_dir / 'replay.log').read_text(encoding='utf-8').splitlines()
@@ -328,8 +436,8 @@ def main() -> int:
                     sys.path.insert(0, str(ROOT / 'tests'))
                     from isolated_clouds import CASES, write_scene
                     clear = write_scene('clear', CASES['clear'], output_dir=out_dir)
-                    if run_gpu('clear', [
-                        replay_exe, str(clear), args.tag, '--clear-control',
+                    if run_logged('clear', [
+                        replay_exe, str(clear), tag, '--clear-control',
                         '--out-dir', str(out_dir / 'clear'), '--steps', first_step,
                         '--divisor', first_div, '--res', args.res, *cache_flags,
                     ], 'clear.log') == 0:
@@ -353,13 +461,15 @@ def main() -> int:
     if not args.keep_captures:
         removed_count = 0
         removed_bytes = 0
-        for pattern in ('*.rgba', '*.png', '*.lib', '*.pdb'):
+        for pattern in stock_patterns:
             for p in BUILD.glob(pattern):
-                if p.is_file():
+                if p.is_file() and unchanged.get(p) != p.stat().st_mtime_ns:
                     removed_bytes += p.stat().st_size
                     p.unlink(missing_ok=True)
                     removed_count += 1
-        for replay_dir in (out_dir / 'replay', out_dir / 'clear'):
+        if need_replay and has_phase2:
+            regression_dirs.extend([out_dir / 'replay', out_dir / 'clear'])
+        for replay_dir in regression_dirs:
             if not replay_dir.exists():
                 continue
             for p in replay_dir.glob('*.rgba'):
@@ -372,6 +482,10 @@ def main() -> int:
         if removed_count:
             print(f'Cleaned {removed_count} disposable capture/build files ({removed_bytes / (1024 * 1024):.1f} MB)')
 
+    return finish(results, out_dir, t_all)
+
+
+def finish(results, out_dir, t_all):
     total_s = time.perf_counter() - t_all
     print('\n=== SUMMARY ===')
     status_lines = []

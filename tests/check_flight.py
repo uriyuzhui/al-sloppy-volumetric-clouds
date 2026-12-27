@@ -18,13 +18,12 @@ LUMA = np.array([.21, .72, .07], dtype='f')
 
 
 def load(folder, case):
-    moving = np.fromfile(folder / f'flight_{case}.rgba', np.uint8).reshape(-1, 720, 1280, 4)
-    still = np.fromfile(folder / f'flight_{case}_ref.rgba', np.uint8).reshape(-1, 720, 1280, 4)
+    moving = np.fromfile(folder / f'flight_{case}.rgba', np.uint8).reshape(36, 720, 1280, 4)
+    still = np.fromfile(folder / f'flight_{case}_ref.rgba', np.uint8).reshape(len(REFS), 720, 1280, 4)
     return moving[..., :3] @ LUMA, still[..., :3] @ LUMA
 
 
-def timings(folder):
-    log = folder / 'flight.log'
+def timings(log):
     rows = {}
     if not log.exists():
         return rows
@@ -69,9 +68,11 @@ def metrics(moving, still):
     return np.array(out)
 
 
-def main(folder):
+def main(folder, log=None):
     folder = Path(folder)
-    times = timings(folder)
+    times = timings(Path(log) if log else folder / 'flight.log')
+    if log and any(len(times.get(case, [])) != 36 for case in CASES):
+        raise ValueError(f'Incomplete flight timings in {log}')
     print('case        mae   p99  blotch speck  ecorr  edge   ssim   ms_mean strides')
     summary = {}
     for case in CASES:
@@ -90,4 +91,4 @@ def main(folder):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1] if len(sys.argv) > 1 else '.build')
+    main(sys.argv[1] if len(sys.argv) > 1 else '.build', sys.argv[2] if len(sys.argv) > 2 else None)
