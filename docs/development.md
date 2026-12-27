@@ -154,6 +154,12 @@ visual checks only. The harness rejects software benchmark runs.
   which differs only in precipitation. The towers-only shader keeps the
   low input for convective energy and hides the supporting deck in both
   density and lighting. Its shader source has a separate cache key.
+- Run `python tests/isolated_clouds.py --case tower-deck --body kerbin --software`
+  after changing interval skipping or storm bounds. A narrow convective
+  source sits about 25 km northeast of the camera, surrounded by a stable
+  low deck. This case uses the production replay shader. Inspect `wide` and
+  `high` for gaps in the tower where it extends beyond the source. Compare
+  with `flank`, which looks across the edge of the deck.
 - Compare `closed-0`, `closed-0.6` and `closed-1` at the same pose.
   `--closure` on the harness also works with ordinary replay morphology views.
   `--measure-holds` measures 48 frames after warmup on the standard settled
@@ -254,8 +260,9 @@ They do not measure the ERA5 cover fraction.
 
 For cloud streets use the same climb with a pure low layer and fixed wind.
 The flight volume and nearby orbital shell share broken bands in the
-advected low layer. Their axis follows the local low wind. The nominal
-spacing is 5.5 km times the horizontal style scale. Street affinity,
+advected low layer. Their axis follows the local low wind. Each anchor
+contributes a spacing of 4.6–6.9 km times the horizontal style scale.
+The local weather displacement bends the rows together. Street affinity,
 wind speed, deep convection and precipitation determine how much of
 the low layer organizes into rows. The distant atlas retains its own
 weather texture.
@@ -291,6 +298,16 @@ It allows one display pixel of displacement error for projection,
 wind quantization and shadow occlusion. Inspect `panel/cumulus-drift.png`
 for edges that smear or keep moving during the hold. The thresholds
 are specific to this sky, ocean, resolution and wind fixture.
+
+For streets, repeat the same motion with the street layer and check
+both the displacement and the orientation of the rows in all 18 frames.
+The renderer uses the same `--cu-drift` camera path.
+
+```powershell
+python tests/isolated_clouds.py --case streets-crosswind --output .build/runs/street-wind
+.build/replay_atlas.exe .build/runs/street-wind/streets-crosswind.asvr cu --kerbin --cu-field --cu-drift --software --steps 32 --divisor 2 --res 640x360 --out-dir .build/runs/street-wind/frames --shader-cache .build/shader_cache
+python tests/check_advection.py --streets-drift --dir .build/runs/street-wind/frames
+```
 
 Run `python tests/isolated_clouds.py --render --body kerbin --case cu-sparse --case cumulus --case cu-developing`.
 Alongside the usual views, these cases produce three vertical views

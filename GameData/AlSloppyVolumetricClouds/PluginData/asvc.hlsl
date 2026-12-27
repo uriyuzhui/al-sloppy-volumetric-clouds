@@ -1888,11 +1888,13 @@ float streetRoll(float3 site, float3 axis) {
     float4 weights=float4(1-hi,hi-mid,mid-lo,lo);
     weights*=weights*(3-2*weights);
     float3 key=float3(.75488,.56984,.43829);
-    // Four periods per 22 km cell. Each lattice point has a fixed
-    // phase shared by its neighbours, even across geographic seams.
-    float3 wave=4*axis-key;
-    float4 phase=dot(site,key)+dot(f,wave)
-                -float4(0,dot(a,wave),dot(b,wave),dot(float3(1,1,1),wave));
+    // Give each anchor its own spacing and phase. Only the distance
+    // from that anchor is scaled so changes in local wind stay local.
+    float3 tile=floor(site);
+    float4 seed=float4(dot(tile,key),dot(tile+a,key),dot(tile+b,key),dot(tile+1,key));
+    float4 cycles=3.18+1.64*frac(seed*5.73);
+    float4 across=dot(f,axis)-float4(0,dot(a,axis),dot(b,axis),dot(float3(1,1,1),axis));
+    float4 phase=seed+cycles*across;
     float4 ridge=abs(frac(phase)-.5)*2;
     return dot(weights,2*ridge*ridge*(3-2*ridge)-1)*rsqrt(dot(weights,weights));
 }
@@ -1902,7 +1904,8 @@ float streetDensity(float3 low, float3 offset, float4 rows, float z, float suppl
     relief=0;
     if (z>=1.05) return 0;
     float3 site=normalize(low)*(eye.w/(22000*style.x))+float3(.32,.48,.67);
-    float roll=streetRoll(site,rows.xyz*rsqrt(max(.001,dot(rows.xyz,rows.xyz))));
+    // Reuse the advected weather displacement to bend nearby rows together.
+    float roll=streetRoll(site+.20*offset,rows.xyz*rsqrt(max(.001,dot(rows.xyz,rows.xyz))));
     float3 uv=low/(29300*style.x)+offset;
     float4 n=noise3(uv);
     float4 m=noise3(uv*2.65+.065*n.abr);
@@ -3630,21 +3633,43 @@ Result Volume(Raster r) {
             hMin = min(hMin, (rMid - eye.w - layer.x) / (layer.y - layer.x));
         bool longWeather = (tb - ta) > 8000*style.x;
         bool mayLow = (longWeather || max(wa[0].x, wb[0].x) >= .035) && hMax > min(wa[0].z, wb[0].z) + .005 && hMin < max(wa[0].z, wb[0].z) + 1.16;
+        bool aboveLow = false;
+#if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS)
+        // Short intervals have linear weather. Bound the whole low
+        // profile with the maximum depth and cellular relief, or the
+        // tighter street top when both anchors are fully organized.
+        float depthLimit = max(wa[1].x,wb[1].x);
+        float maxHeight = min(wa[3].w,wb[3].w)>=1 ? 1.05 : 1.55*(1+.42*max(wa[1].w,wb[1].w));
+        aboveLow = tb-ta<=2500*style.x && hMin>=max(wa[0].z,wb[0].z)+maxHeight*depthLimit+.001;
+#endif
         // Mid-level envelope: level <= 1.09 + .29*.5 and thickness <= .195.
         bool mayMid = hMin < 1.431 && hMax > .65 && (longWeather || max(wa[0].w, wb[0].w) > .54);
         bool mayStorm = options.w > layer.y && hMin < (options.w - layer.x) / (layer.y - layer.x) && (longWeather || min(wa[0].y, wb[0].y) < .96);
         // A cached inactive storm tile can be skipped only while the entire
         // ray segment stays inside it. At radius >= eye.w the normalized tile
         // coordinate moves by at most stride / tile pitch in any direction.
-        [branch] if (!mayLow && !mayMid && mayStorm && cell.energy>=0 && cell.energy<.10) {
+        // A neighbouring stable column may still sit under an active
+        // anvil. Prove clearance for the extra skip from tile geometry,
+        // independently of the coarse stability test above.
+        bool stormFree = options.w<=layer.y;
+        bool cachedInactive = cell.energy>=0 && cell.energy<.10;
+        [branch] if (!mayMid && ((!mayLow && mayStorm && cachedInactive) ||
+                    (aboveLow && cell.energy<.10))) {
             float3 midpoint = p+d*(t+.5*stride);
 #ifdef ASVC_REPLAY
-            // Match convection's tile frame. The rotation preserves arc length.
             midpoint = flightAdvectLow(midpoint);
 #endif
-            float3 tilePos = normalize(midpoint)*(eye.w/cellPitch());
-            float3 delta = abs(tilePos+cellOrigin()-.5-cell.tile);
-            mayStorm = max(delta.x,max(delta.y,delta.z)) + .5*stride/cellPitch() >= .499;
+            float3 delta = normalize(midpoint)*(eye.w/cellPitch())+cellOrigin()-.5-cell.tile;
+            float radius = .5*stride/cellPitch();
+            bool sameTile = max(abs(delta.x),max(abs(delta.y),abs(delta.z))) + radius < .499;
+            mayStorm = mayStorm && !(sameTile && cachedInactive);
+#ifdef ASVC_REPLAY
+            // Outside the core the cached tile may still be unevaluated.
+            // Only skip if the whole segment misses convection's .14 test.
+            float3 core = delta-(cell.seed.rga-.5)*.16;
+            float reach = .375+radius;
+            stormFree = stormFree || (sameTile && (cachedInactive || dot(core,core)>=reach*reach));
+#endif
         }
         if (!mayLow && !mayMid && !mayStorm) {
             prevT = next;
@@ -3699,8 +3724,9 @@ Result Volume(Raster r) {
 #ifdef ASVC_REPLAY
         // The midpoint correction is nonnegative in weight. Bound it separately
         // so the clear test covers every subprobe, including the far end.
-        [branch] if (wa[0].x==0 && wb[0].x==0 && curve[0].x<=0 &&
-                     max(wa[0].w,wb[0].w)+max(0,curve[0].w)<.53999) {
+        [branch] if ((aboveLow && !mayMid && stormFree) ||
+                     (wa[0].x==0 && wb[0].x==0 && curve[0].x<=0 &&
+                      max(wa[0].w,wb[0].w)+max(0,curve[0].w)<.53999)) {
             // Preserve the actual last probe for entry refinement, not the cell end.
             prevT = t+((samples-1)+offset)*ds;
             prevEmpty = true;
