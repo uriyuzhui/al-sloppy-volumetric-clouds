@@ -4463,6 +4463,9 @@ float previousShadow(float2 uv, float2 size, float depthZ, float fallback) {
     return abs(oldDepth-expected)<.08*expected ? oldShade : fallback;
 }
 
+// Fractional stride tags retain the same integer 2x2 trace lattice.
+bool proceduralDolly() { return orbit.z==2.25; }
+
 Result Accumulate(Raster r) {
     int2 pixel = int2(r.pos.xy);
     float2 size = ceil(target.xy/options.x);
@@ -4690,7 +4693,7 @@ Result Accumulate(Raster r) {
     float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
     // Fast translation shortens the range history even where we reuse
     // cloud light. Keep cubic reconstruction there to preserve fine detail.
-    bool smoothZoom = smoothing>.5 && distant;
+    bool smoothZoom = (smoothing>.5 || proceduralDolly()) && distant;
     // The centre passed the depth check, but filtering can still pull a
     // tower or vessel into the sky. Test the full cubic footprint, including
     // its outer lobes. At an edge reuse only the validated centre texel.
@@ -4758,6 +4761,15 @@ Result Accumulate(Raster r) {
         weight = max(weight,smoothing*reuse*(fresh ? .82 : .90));
     }
 #endif
+    if (proceduralDolly() && distant) {
+        // Axial motion near the centre causes little screen displacement.
+        // Keep edge detail there, but shorten history for close clouds and
+        // reject mismatched silhouettes when their projected ranges diverge.
+        float travel = smoothstep(.025,.08,length(shift)/guide.z);
+        float conflict = smoothstep(.10,.36,abs(prior.a-current.a))
+                       * smoothstep(.25,1.5,motion*mismatch);
+        weight = (fresh ? .40 : .77)*(1-.80*travel)*(1-.95*conflict);
+    }
     o.light = lerp(current,prior,weight);
     return o;
 }
@@ -4916,6 +4928,23 @@ float4 GlobalAtlas(Raster r) : SV_Target {
 }
 #endif
 
+// Both reduced-resolution filters respect the same terrain boundaries.
+void resolveTap(float z, float4 g, float4 sampleCloud, float k,
+                inout float4 sum, inout float weight, inout float shade, inout float shadeWeight) {
+    float delta = abs(z-g.x)/max(1,min(z,g.x));
+    float surfaceWeight = k/(1+min(delta,1000)*24);
+    float sw = surfaceWeight*(style.w==3 ? 1 : 1-smoothstep(.95,.995,sampleCloud.a));
+    shade += sw*g.y;
+    shadeWeight += sw;
+    // When dense cloud sits well in front of both surfaces, a depth
+    // discontinuity behind it should only affect the ground shadow.
+    float zLow = min(z,g.x);
+    float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,zLow)) : 0;
+    k = lerp(surfaceWeight,k,max(smoothstep(60000,100000,zLow),foreground*smoothstep(.65,.95,sampleCloud.a)));
+    sum += k*sampleCloud;
+    weight += k;
+}
+
 float4 Resolve(Raster r) : SV_Target {
     [branch] if (foregroundFX.y>0)
         return cloud.Load(int3(int2(r.uv*ceil(target.xy/options.x)),0));
@@ -4995,30 +5024,32 @@ float4 Resolve(Raster r) : SV_Target {
             float coherence = smoothstep(.28,.98,strength/(.00021+variance));
             sum = lerp(sum,inner/innerWeight,coherence*detail*.8);
         }
+    } else if (proceduralDolly()) {
+        // A fixed footprint avoids widening opaque edges as sample age
+        // changes. At this falloff the two nearest taps per axis suffice.
+        int2 origin = int2(floor(f));
+        [unroll] for(int j=0;j<2;j++) [unroll] for(int i=0;i<2;i++) {
+            int2 pix = clamp(origin+int2(i,j),0,maxPix);
+            float4 g = info.Load(int3(pix,0));
+            float4 sampleCloud = cloud.Load(int3(pix,0));
+            float2 filter = float2(origin+int2(i,j))-f;
+            float k = exp2(-2.65*dot(filter,filter));
+            resolveTap(z,g,sampleCloud,k,sum,weight,shade,shadeWeight);
+        }
+        sum /= max(weight,1e-6);
     } else {
         // Widen the existing footprint for noisy, thin wisps only.
         float lowBudget = orbit.z>=3 ? 1-smoothstep(48,80,style.y) : 0;
         [unroll] for(int j=-1;j<=1;j++) [unroll] for(int i=-1;i<=1;i++) {
             int2 pix = clamp(center+int2(i,j),0,maxPix);
             float4 g = info.Load(int3(pix,0));
-            float delta = abs(z-g.x)/max(1,min(z,g.x));
             float2 filter = float2(i,j)-uv;
             float4 sampleCloud = cloud.Load(int3(pix,0));
             float radius = lerp(2.1,1.12,smoothstep(.2,.86,sampleCloud.a));
             radius *= 1+1.2*saturate(min(temporal.x,g.w)/6);
             radius = lerp(radius,1.4,lowBudget*(1-smoothstep(.08,.45,sampleCloud.a)));
             float k = exp2(-radius*dot(filter,filter));
-            float surfaceWeight = k/(1+min(delta,1000)*24);
-            float sw = surfaceWeight*(style.w==3 ? 1 : 1-smoothstep(.95,.995,sampleCloud.a));
-            shade += sw*g.y;
-            shadeWeight += sw;
-            // When dense cloud sits well in front of both surfaces, a depth
-            // discontinuity behind it should only affect the ground shadow.
-            float zLow = min(z,g.x);
-            float foreground = g.z>0 ? 1-smoothstep(.5,.75,g.z/max(1,zLow)) : 0;
-            k = lerp(surfaceWeight,k,max(smoothstep(60000,100000,zLow),foreground*smoothstep(.65,.95,sampleCloud.a)));
-            sum += k*sampleCloud;
-            weight += k;
+            resolveTap(z,g,sampleCloud,k,sum,weight,shade,shadeWeight);
         }
         sum /= max(weight,1e-6);
     }
