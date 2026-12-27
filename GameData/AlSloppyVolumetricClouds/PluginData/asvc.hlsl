@@ -3797,6 +3797,15 @@ Result Volume(Raster r) {
     // Reduce displacement on the shared grid smoothly (exponential falloff avoids
     // a sharp warp cliff just below the sea horizon as grid leaves 1.0).
     warp *= exp2(-6.26*grid);
+#ifdef ASVC_REPLAY
+    // Stagger lighting intervals across shallow low-flight rays. Keep the
+    // shared grid at the sea tangent and fade out before the descent schedule.
+    if (hasWeather()) {
+        float lowFlight = 1-smoothstep(.35*layer.y,.72*layer.y,height);
+        float grazing = smoothstep(0,.012,groundCos)*(1-smoothstep(.06,.12,groundCos));
+        shift += grid*(jitter-.5)*grazing*lowFlight;
+    }
+#endif
     float stable = inside*smoothstep(700,1700,span/style.x)*smoothstep(12,24,stepCount);
     stable *= 1-descent;
     // Long grazing paths are not near-field rays: forcing the first intervals onto
