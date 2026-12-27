@@ -1010,11 +1010,13 @@ namespace asvc
             float tan = Mathf.Tan(cam.fieldOfView * Mathf.Deg2Rad * .5f);
             Put(0, basis * (Vector3)offset, (float)body.Radius);
             float near = cam.nearClipPlane, far = cam.farClipPlane;
-            if (!rss && !scaled)
+            if (!scaled)
             {
                 // Reconstruct the clip pair encoded in the actual reversed-Z
                 // projection. Rounding m22 at a high far/near ratio can move
                 // terrain kilometres in front of an orbital cloud deck.
+                // On RSS this clips low clouds until local terrain switches
+                // off and the shader falls back to the planet sphere.
                 Matrix4x4 gpu = GL.GetGPUProjectionMatrix(cam.projectionMatrix, false);
                 if (gpu.m22 >= 0 && gpu.m23 > 0 && gpu.m32 == -1 && gpu.m33 == 0)
                 {
