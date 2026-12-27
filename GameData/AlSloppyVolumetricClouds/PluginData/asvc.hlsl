@@ -3928,6 +3928,12 @@ Result Volume(Raster r) {
         float grazing = smoothstep(0,.012,groundCos)*(1-smoothstep(.06,.12,groundCos));
         shift += grid*(jitter-.5)*grazing*lowFlight;
     }
+    // A camera pullback can slide widely spaced weather anchors across
+    // a whole low cloud. Use the existing midpoint correction sooner
+    // on shallow rising rays, fading out at the tangent and at high quality.
+    float risingDeck = hasWeather() ? grid*(1-smoothstep(.35*layer.y,.72*layer.y,height))
+                     * smoothstep(0,.02,slope)*(1-smoothstep(.12,.24,slope))
+                     * (1-smoothstep(32,64,style.y)) : 0;
 #endif
     float stable = inside*smoothstep(700,1700,span/style.x)*smoothstep(12,24,stepCount);
     stable *= 1-descent;
@@ -4049,6 +4055,12 @@ Result Volume(Raster r) {
         // Integrate a piecewise linear envelope through one shared midpoint.
         // Fade the correction in continuously as the span grows.
         float weatherBlend = longWeight*smoothstep(2500,6500,(tb-ta)/style.x);
+#ifdef ASVC_REPLAY
+        // Resolve the low-deck profile before interpolating density. Keep
+        // the linear weather bounds used to reject clear intervals intact.
+        if (mayLow && !aboveLow)
+            weatherBlend = max(weatherBlend,risingDeck*smoothstep(600,1800,(tb-ta)/style.x));
+#endif
         FlightWeather curve = 0;
         [branch] if (weatherBlend>0)
             curve = weatherBlend*(weather(p+d*(.5*(ta+tb))) - .5*(wa+wb));
