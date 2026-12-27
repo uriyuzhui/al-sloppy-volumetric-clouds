@@ -419,6 +419,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
+    bool zoomGrain = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
     bool zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
@@ -453,6 +454,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--foreground-trails")) { morphology = foregroundTrails = true; }
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
+        else if (!strcmp(argv[ai], "--zoom-grain")) { morphology = zoomGrain = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
         else if (!strcmp(argv[ai], "--horizon-descent")) { morphology = horizonDescent = true; }
         else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
@@ -883,6 +885,59 @@ int main(int argc, char** argv) {
             free(src); free(snap); free(shader); free(noise);
             EXPECT(flashes[0]<250 && flashes[1]<250 && flashes[2]<250);
             EXPECT(peak[0]<40*32 && peak[1]<25*32 && peak[2]<20*32 && contrast<35 && detail>.5);
+            return 0;
+        }
+        if (zoomGrain) {
+            // Repeat the same three camera positions against frozen weather.
+            // Each return lands on a different phase of the 2x2 update grid.
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=2560, h=1440;
+            const float bg[]={.07f,.16f,.27f,1};
+            ut=996402;
+            y=.57735027f; x=y*w/h;
+            unsigned char* previous[3]={};
+            double squares=0, contrast=0;
+            int bright=0, count=0;
+            for (int i=-1;i<12;i++) {
+                Params p=pose(44000,-30,260);
+                float distance=1400.f*(i%3);
+                p.camera[0]+=distance*p.forward[0];
+                for (int k=1;k<3;k++) p.camera[k]=(distance-88000)*p.forward[k];
+                p.style[1]=32; p.options[0]=2;
+                p.effects[2]=8; p.effects[3]=.03f;
+                p.sun[0]=.085f; p.sun[1]=-.48f; p.sun[2]=.8731f;
+                snprintf(out,sizeof out,"%s/grain_%02d.rgba",outDir,i);
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,i<0 ? 60 : 0,out,&ms,bg));
+                if (i<0) continue;
+                EXPECT(renderer.previous.orbit[2]==2 && renderer.age>1);
+                auto pixels=(unsigned char*)loadFile(out);
+                auto& last=previous[i%3];
+                if (last) {
+                    // Isolate shimmer on the translucent foreground bank.
+                    // Remove broad lighting changes at one compact-grid pitch.
+                    auto detail=[](const unsigned char* frame,int k) {
+                        auto red=[&](int i) { return frame[4*i]; };
+                        return red(k)-.25*(red(k-4)+red(k+4)+red(k-4*w)+red(k+4*w));
+                    };
+                    for (int row=1024;row<1386;row++) for (int col=654;col<1446;col++) {
+                        int k=row*w+col;
+                        double signal=detail(pixels,k);
+                        double grain=signal-detail(last,k);
+                        contrast+=signal*signal;
+                        squares+=grain*grain;
+                        bright+=pixels[4*k]>120;
+                        count++;
+                    }
+                    free(last);
+                }
+                last=pixels;
+            }
+            for (auto pixels:previous) free(pixels);
+            double rms=sqrt(squares/count), texture=sqrt(contrast/count);
+            printf("Cape zoom grain RMS %.3f / 255, detail RMS %.3f, bright pixels %.1f%%\n",rms,texture,100.*bright/count);
+            free(src); free(snap); free(shader); free(noise);
+            // A flat or excessively blurred bank must not pass on stability alone.
+            EXPECT(bright>count/10 && texture>4.0 && rms<2.1);
             return 0;
         }
         if (zoomContinuity) {
