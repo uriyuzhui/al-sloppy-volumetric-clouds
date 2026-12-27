@@ -1529,6 +1529,7 @@ struct Cell {
 #ifdef ASVC_REPLAY
     float3 shear;
     float2 growth;
+    float convective; // Storm density at the last nonempty view sample.
 #endif
 };
 
@@ -1635,7 +1636,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float footprint = (eye.w < 1000000 ? 23500 : 39000)*lerp(.72,1.34,cell.growth.y);
     delta *= cellPitch()/footprint;
     d2 = dot(delta,delta);
-    if (d2>=.14) return 0;
+    if (d2>=.169) return 0;
 #endif
     float pulse = cell.pulse;
     float mature = smoothstep(.56,.823,energy);
@@ -1658,7 +1659,13 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #endif
     float3 uv = pL/(16900*style.x)-up*.032*sin(6*style.z);
     float4 shape = noise3(uv);
+#ifdef ASVC_REPLAY
+    // Larger coherent billows carry the outline. Reserve the finest
+    // erosion for the growing edge of a turret.
+    float4 detail = noise3(uv*2.77+.038*shape.abr);
+#else
     float4 detail = noise3(uv*3.61+.038*shape.abr);
+#endif
     float folds = (detail.g-.5)*.063+(detail.r-.5)*.032;
     if (fine>0) {
         float4 tuft = noise3(uv*11.8+.036*detail.abr);
@@ -1668,11 +1675,16 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         float4 bead = noise3(uv*38+.045*tuft.abr);
         folds += saturate(fine*2-1)*(bead.g-.5)*lerp(.003,.008,relief);
     }
-    float edge = (shape.r-.5)*.094+(shape.g-.5)*.068+folds;
     // A mature column loses its smaller protrusions as it feeds
     // the ice outflow. Young towers keep their rounded growing tips.
     float column = mature*smoothstep(.15,.66,z);
+#ifdef ASVC_REPLAY
+    float edge = (shape.r-.5)*.096+(shape.g-.5)*.081+folds*.70;
+    edge *= 1-.40*column*smoothstep(.47,.82,z);
+#else
+    float edge = (shape.r-.5)*.094+(shape.g-.5)*.068+folds;
     edge = lerp(edge, (shape.a-.5)*.046+(shape.r-.5)*.05+folds*.32,column);
+#endif
     float rise = smoothstep(.08,.9,z);
     float3 axis = delta-wind*.022*rise;
 #ifdef ASVC_REPLAY
@@ -1685,9 +1697,15 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #endif
     float r = length(axis);
     float width = .071+.040*energy+.081*(1-smoothstep(.14,.60,z));
-    width += column*(.091*smoothstep(.47,.82,z)-.027);
 #ifdef ASVC_REPLAY
-    width *= .72+.50*cell.growth.y;
+    // A shallow spreading root feeds the column from below. Let the
+    // ice sheet form the overhang, leaving the updraft narrower.
+    width += column*(.018*smoothstep(.47,.82,z)-.003);
+    width *= .76+.43*cell.growth.y;
+    float root = 1-smoothstep(.06,.27+.12*cell.growth.x,z);
+    width += root*(.014+.034*mature+.05*(shape.b-.5));
+#else
+    width += column*(.091*smoothstep(.47,.82,z)-.027);
 #endif
     float dome = .145*smoothstep(.69+.14*mature,1,z);
     float core = width-r+edge-dome;
@@ -1702,6 +1720,11 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float sa,ca;
     sincos(13*seed.g,sa,ca);
     float2 local = float2(dot(axis,east),dot(axis,north));
+#ifdef ASVC_REPLAY
+    // Keep the feeders more upright than the sheared core.
+    local += .04*rise*rise*mature*float2(dot(wind,east),dot(wind,north))+.026*(shape.gb-.5);
+    float skin = (shape.r-.5)*.075+(shape.g-.5)*.053+folds*.69;
+#endif
     float2 side = float2(ca,sa);
     [unroll] for (int k=0;k<3;k++) {
         float vigor = seed[k];
@@ -1713,9 +1736,17 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_REPLAY
         // Different feeder strengths break up the threefold symmetry.
         float feeder = frac(cell.growth.x*7.13+cell.growth.y*(k+1)*3.71);
-        girth *= lerp(.58,1.18,feeder);
-        summit *= lerp(.68,1.04,feeder);
-#endif
+        girth *= lerp(.68,1.16,feeder);
+        summit *= lerp(.68,1.07,feeder);
+        float reach = lerp(.094,.175+.068*mature,frac(cell.growth.y*4.7+seed[k]*7.1));
+        float2 lateral = local-side*(reach*(.88+.22*root)+.014*rise);
+        summit = lerp(summit,.38+.41*feeder,mature*.64);
+        girth += mature*.009;
+        float3 cap = float3(lateral,max(z-summit+.19,0)*girth/.19);
+        turrets = max(turrets,girth*(1+.36*root)-length(cap)+skin);
+        float turn = .41*(feeder-.5);
+        side = normalize(float2(-.5*side.x-.866*side.y,.866*side.x-.5*side.y)+turn*side);
+#else
         float2 lateral = local-side*(.107+.090*vigor+.016*rise)*(1-.34*mature);
         float3 cap = float3(lateral,max(z-summit+.17,0)*girth/.17);
         // Keep strong billows attached to the feeder column. The
@@ -1724,9 +1755,13 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         float skin = (edge*.49+folds*.19)*(1-.38*mature);
         turrets = max(turrets,girth-length(cap)+skin);
         side = float2(-.5*side.x-.866*side.y,.866*side.x-.5*side.y);
+#endif
     }
     float crisp = smoothstep(.12,.70,pulse*.36+energy*.64)*smoothstep(.02,.31,z);
     crisp *= 1-.45*column;
+#ifdef ASVC_REPLAY
+    crisp *= .93;
+#endif
     float tower = smoothstep(lerp(-.024,.009,crisp),lerp(.069,.017,crisp),max(core,turrets));
     // A broad skylight probe covers both sides of a narrow boundary.
     if (cone>0) tower = smoothstep(.012-cone,.012+cone,max(core,turrets));
@@ -1735,11 +1770,17 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float spread = mature*lerp(.71,1,smoothstep(.18,.81,seed.r));
 #ifdef ASVC_REPLAY
     spread *= .31+.90*cell.growth.x;
-#endif
+    float3 fan = delta-wind*(.050+.059*spread);
+#else
     float3 fan = delta-wind*(.054+.071*spread);
+#endif
     fan += north*(shape.b-.5)*.064;
     float outflow = length(fan-.37*wind*dot(fan,wind));
+#ifdef ASVC_REPLAY
+    float rim = outflow/(.119+.176*spread);
+#else
     float rim = outflow/(.126+.159*spread);
+#endif
     // The spreading ice has a common upper boundary. Stretch the
     // fine structure downwind and put most relief on the underside.
     float downwind = smoothstep(-.14,.18,dot(fan,wind));
@@ -1762,6 +1803,9 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     lid += (.016+.052*pulse)*exp(-100*r*r)-.052*(1-cell.growth.y)*rim;
 #endif
     float base = .723+.136*smoothstep(.06,.85,rim)+.075*(shape.a-.5)+.052*feather+.051*fiber;
+#ifdef ASVC_REPLAY
+    base -= .021*mature*(1-smoothstep(.18,.74,rim));
+#endif
     float fringeWidth = .044+.106*downwind;
     float edgeIce = 1-smoothstep(.76-fringeWidth,1+fringeWidth,fringe);
     float fade = .011+.013*downwind+.012*smoothstep(.44,1,fringe);
@@ -1769,12 +1813,19 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float anvil = edgeIce*slab*lerp(1.15,.265,downwind)*saturate(.74+.81*feather+.56*fiber);
 #ifdef ASVC_REPLAY
     // Hold the ice fan back until the rising core actually reaches it.
-    anvil *= smoothstep(.32,.83,mature);
+    anvil *= 1.27*smoothstep(.32,.83,mature);
 #endif
     tower *= (1-mature*smoothstep(.81,.86,z))*(1-.25*column);
     float taper = smoothstep(.015,.12,h)*(1-smoothstep(.96,1,z));
+#ifdef ASVC_REPLAY
+    taper *= smoothstep(.005,.067,z+.062*(shape.g-.53));
+    tower *= 1-.29*crisp;
+    float falloff = 1-smoothstep(.095,.169,d2);
+#else
+    float falloff = 1-smoothstep(.09,.14,d2);
+#endif
     return max(tower*(1+4.65*crisp*crisp),anvil*mature)*taper*
-        smoothstep(.10,.38,energy)*(1-smoothstep(.09,.14,d2));
+        smoothstep(.10,.38,energy)*falloff;
 }
 
 #ifdef ASVC_SINGLE_CUMULUS
@@ -2047,6 +2098,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float tower = convection(p,h,fine,cell,cone);
 #ifdef ASVC_REPLAY
     tower *= smoothstep(0,.035,w.x)*parcel[2].z;
+    cell.convective = tower;
 #ifdef ASVC_TOWER_FIXTURE
     // Test harness only. Condensate still feeds the updraft but the
     // supporting sheet is invisible to view and lighting rays alike.
@@ -2539,7 +2591,7 @@ float4 LightSlice(Raster r) : SV_Target {
     return float4(exp(-.65*path.x), exp(-path.y), cover, openUnder);
 }
 
-float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, float geomDist, Cell cell, float sunPhase) {
+float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, float geomDist, Cell cell, float sunPhase, float towerWeight) {
     float elev = dot(normalize(p),sun.xyz);
     float day = smoothstep(-.105,.10,elev);
     float warm = 1-smoothstep(.045,.30,elev);
@@ -2563,8 +2615,9 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     }
     float2 path = -log(max(cached.rg, 1e-4)) * float2(1.0/.65, 1);
     [branch] if (fade < 1) {
-        float2 direct = optical(p,w,cell,orbit.x,
-                                sunPhase,.3*smoothstep(1500,5500,geomDist/style.x),
+        // Broad, steep storm walls expose phase noise in the light march.
+        float jitter = lerp(.3,.09,towerWeight)*smoothstep(1500,5500,geomDist/style.x);
+        float2 direct = optical(p,w,cell,orbit.x,sunPhase,jitter,
                                 effects.z > 0 ? int(effects.z) : 8);
         float2 blendT = lerp(exp(-direct * float2(.65, 1)), cached.rg, fade);
         path = -log(max(blendT, 1e-4)) * float2(1.0/.65, 1);
@@ -2627,6 +2680,11 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     float sideLight=lerp(.14,1,smoothstep(.04,.47,rise));
     float indirect=cu*sideLight*(1-warm)*smoothstep(.21,2.3,tau);
     c+=float3(.29,.30,.33)*indirect*(1-smoothstep(.40,.95,c.g))*saturate(.57+.43*sky-.61*cast);
+    // Diffuse light escapes through the sides and the thin ice sheet.
+    // Apply only to the part of the visible segment fed by the updraft.
+    float wall = smoothstep(.02,.71,h-w[0].z);
+    float stormFill = towerWeight*(1-warm)*smoothstep(.15,1.7,tau)*(1-smoothstep(.40,.93,c.g));
+    c += float3(.19,.19,.21)*stormFill*lerp(.20,1,wall)*saturate(.24+.76*sky-.38*cast);
 #endif
     // Diffuse return from a mixed land/ocean surface. Exposed bases
     // see the ground, while intervening cloud absorbs the return path.
@@ -3826,6 +3884,9 @@ Result Volume(Raster r) {
         }
 #endif
         float travel = 0, opacity = 0, litTravel = 0, litWeight = 0;
+        // Match the lighting centroid. A single segment can cross both
+        // the convective core and an unrelated sheet of cloud.
+        float litStorm = 0;
         bool needFine = transmission>.15;
         float stepEnd = next;
         bool split = false;
@@ -3866,6 +3927,9 @@ Result Volume(Raster r) {
                             float lw = weight*remain*remain;
                             travel += pos*weight;
                             litTravel += pos*lw;
+#ifdef ASVC_REPLAY
+                            litStorm += lw*(cell.convective/local);
+#endif
                             litWeight += lw;
                             opacity += weight;
                             if (opacity>.96) break;
@@ -3878,6 +3942,9 @@ Result Volume(Raster r) {
                     float lw = weight*remain;
                     travel += sampleT*weight;
                     litTravel += sampleT*lw;
+#ifdef ASVC_REPLAY
+                    litStorm += lw*(cell.convective/rho);
+#endif
                     litWeight += lw;
                     opacity += weight;
                     prevT = sampleT;
@@ -3903,7 +3970,7 @@ Result Volume(Raster r) {
             float hl = altitude(ql);
             FlightWeather wl = intervalWeather(wa,wb,curve,(litHit-ta)*invSpan);
             float airPath = airColumn(height, length(ql)-eye.w, litHit, alongRay, rMid);
-            radiance = lighting(ql,hl,wl,mu,airPath,litHit,cell,sunPhase);
+            radiance = lighting(ql,hl,wl,mu,airPath,litHit,cell,sunPhase,litStorm/max(litWeight,1e-7));
             float hitWeight = transmission*opacity;
             light += radiance*hitWeight;
             if (firstHit < 0) firstHit = hit;
