@@ -162,6 +162,11 @@ visual checks only. The harness rejects software benchmark runs.
   with `flank`, which looks across the edge of the deck.
 - Compare `closed-0`, `closed-0.6` and `closed-1` at the same pose.
   `--closure` on the harness also works with ordinary replay morphology views.
+  The default `overcastClosure = 0.6` strengthens the humid interior.
+  Crown relief varies independently of the condensation level. The low
+  orbital shell and its ground shadow use a single sample of the same
+  advected bank, projected to 32% of its depth. The distant and grazing
+  views fade back to the atlas.
   `--measure-holds` measures 48 frames after warmup on the standard settled
   poses. Keep GPU timing runs separate from visual captures.
 
@@ -304,6 +309,23 @@ and thin arcs that disappear through the transition. Repeat with
 `open-mixed.asvr` in a separate output folder without `--open-cells`
 to inspect a mixture at the same input cover.
 
+For a connected overcast or its thinner margin use the matching fixture
+name with `--closed-deck`. The daylight check measures the largest
+connected area and the brightness range. It also compares the shading
+pattern with the 40 km view so a flat white fill cannot pass.
+
+```powershell
+python tests/isolated_clouds.py --case closed --case closed-margin --output .build/runs/deck
+foreach ($scene in 'closed', 'closed-margin') {
+    .build/replay_atlas.exe ".build/runs/deck/$scene.asvr" $scene --kerbin --cu-field --cu-climb --software --steps 32 --divisor 2 --res 960x540 --out-dir ".build/runs/deck/$scene" --shader-cache .build/shader_cache
+    python tests/check_sampling.py --cu-climb --closed-deck $scene ".build/runs/deck/$scene"
+}
+```
+
+Inspect the same openings from 30 to 90 km. The margin has 63% input
+low cover with 82% closed, 12% open and 6% residual cumulus. Its visible
+area depends on opacity, lighting and overlapping billows.
+
 To check wind motion across the same transition, run
 
 ```powershell
@@ -317,6 +339,9 @@ north on the source Earth grid. Kerbin retains the angular speed.
 At each of 40, 55 and 70 km the harness advances 96 six-second ticks,
 then holds time fixed for eight frames. The checker follows bright
 clouds and dark ocean shadows separately by image correlation.
+For `closed-crosswind`, use the same capture command and run the checker
+with `--closed-drift`. It tracks cloud-top relief alone because the deck
+hides the ocean.
 The FFT locates the peak. Its score must reach 0.8 over the common
 footprint at the nearest integer shift, excluding strips that entered
 or left the frame. Allow one display pixel of displacement error for projection,

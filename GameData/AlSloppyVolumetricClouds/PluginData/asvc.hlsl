@@ -1967,6 +1967,73 @@ float replayShallow(float3 low, float3 offset, float4 rows, float weight, float 
 }
 #endif
 
+// Sample the same advected bank in flight, the low orbital shell and
+// its ground shadow. q also carries the phase for fine erosion in flight.
+void bankFields(inout float3 q, float3 pL, float h, float4 w, out float4 n,
+                out float4 group, out float stem, out float organized, out float quiet) {
+    // Pull some of a cumulus crown down into its supporting stem.
+    stem = (1-w.y)*smoothstep(.23,.63,w.x);
+    float3 main = q + normalize(pL)*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
+#ifdef ASVC_REPLAY
+    // flightAdvectLow already transports the bank. Keep its initial
+    // texture phase so an extra oscillation cannot override calm winds.
+    float3 flow = float3(0,1,0);
+#else
+    float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
+#endif
+    q += flow*.031;
+    n = noise3(main+.019*flow);
+    // Broad, slowly varying air masses organize neighboring lobes.
+    // Mix two fixed scales so changing humidity cannot slide the noise
+    // coordinates or change their phase over a planet-sized distance.
+    group = noise3((main+.019*flow)*.41);
+    organized = smoothstep(.23,.78,.47*group.b+.22*w.y+.43*w.x);
+    float bankSize = .19+.65*organized;
+    n.rg = lerp(n.rg,group.rg,bankSize);
+    quiet = organized*smoothstep(.53,.89,w.x);
+}
+
+float bankMass(float4 w, float4 n, float4 group, float organized, float quiet) {
+    float mass = n.r + .36*(n.g-.48) + .66*(w.x-.5) - .506;
+    mass += .083*organized*(group.a-.5)+.028*quiet;
+    mass += w.y*(.14+.18*(.5-n.r))*smoothstep(.16,.55,w.x);
+    return mass;
+}
+
+#ifdef ASVC_REPLAY
+float bankCrown(float3 q, float3 pL, FlightWeather parcel, float4 n, float4 group) {
+    float4 w = parcel[0];
+    // Scale relief to the diagnosed thickness.
+    float thickness = parcel[1].x;
+    float cells = parcel[1].w;
+    float reliefScale = 1-.55*parcel[1].y+.55*cells;
+    // Move the crown independently of the condensation surface.
+    float undulation = smoothstep(.42,.89,parcel[1].y)*smoothstep(.50,.86,w.x)
+                     *(.71*(group.g-.5)+.32*(n.b-.5));
+    // Pin finer rolls to one radius across the column. A 3D field
+    // sampled at the moving top can split a billow into floating layers.
+    float rolls = smoothstep(.52,.91,parcel[1].y)*smoothstep(.52,.84,w.x);
+    [branch] if (rolls>0) {
+        float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x));
+        float4 peaks = noise3(anchor*1.68);
+        rolls *= .24+.82*smoothstep(.20,.72,.64*group.r+.36*n.b);
+        undulation += rolls*(.78*(peaks.g-.5)+.49*(peaks.r-.48));
+    }
+    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*reliefScale+undulation,.62,1.55);
+    crown *= 1+.42*cells*smoothstep(.12,.55,parcel[1].z);
+    return crown;
+}
+
+float bankClosure(FlightWeather parcel, float4 n, float4 group) {
+    float4 w = parcel[0];
+    float stratus = smoothstep(.67,.87,w.x)*smoothstep(.48,.86,w.y);
+    float continuity = smoothstep(.25,.51,group.b+.13*(n.b-.5));
+    float interiorSheet = smoothstep(.48,.86,parcel[1].y)*smoothstep(.58,.83,w.x)
+                        *smoothstep(.48,.80,w.y);
+    return max(stratus*continuity,layer.z*interiorSheet);
+}
+#endif
+
 float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_SINGLE_CUMULUS
     return singleCumulus(p,parcel[1].x*(layer.y-layer.x)*.001,fine,cone)*parcel[2].x;
@@ -2073,32 +2140,11 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         if (weight>=1) return tower;
     }
 #endif
-    // Pull some of a cumulus crown down into its supporting stem.
-    float stem = (1-w.y)*smoothstep(.23,.63,w.x);
-    float3 main = q + normalize(pL)*(stem*.014*(1-smoothstep(.13,.53,h))-h*w.x*.084);
-    float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
-    q += flow*.031;
-    float4 n = noise3(main+.019*flow);
-    // Broad, slowly varying air masses organize neighboring lobes.
-    // Mix two fixed scales so changing humidity cannot slide the noise
-    // coordinates or change their phase over a planet-sized distance.
-    float4 group = noise3((main+.019*flow)*.41);
-    float organized = smoothstep(.23,.78,.47*group.b+.22*w.y+.43*w.x);
-    float bankSize = .19+.65*organized;
-    n.rg = lerp(n.rg,group.rg,bankSize);
-    float quiet = organized*smoothstep(.53,.89,w.x);
+    float4 n, group;
+    float stem, organized, quiet;
+    bankFields(q,pL,h,w,n,group,stem,organized,quiet);
 #ifdef ASVC_REPLAY
-    // Use the same live, advected vertical field as the weather anchors.
-    // Scale the local relief to the diagnosed thickness, not the profile.
-    float thickness = parcel[1].x;
-    float cells = parcel[1].w;
-    float reliefScale = 1-.55*parcel[1].y+.55*cells;
-    // Move the crown independently of the condensation surface. Use the
-    // existing coarse and billow fields so light and view samples agree.
-    float undulation = smoothstep(.42,.89,parcel[1].y)*smoothstep(.50,.86,w.x)
-                     *(.71*(group.g-.5)+.32*(n.b-.5));
-    float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*reliefScale+undulation,.62,1.55);
-    crown *= 1+.42*cells*smoothstep(.12,.55,parcel[1].z);
+    float crown = bankCrown(q,pL,parcel,n,group);
 #else
     // Approximate neutral buoyancy in the capping layer. A colder
     // saturated parcel cools faster. Stability lowers the environmental
@@ -2157,11 +2203,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #ifdef ASVC_REPLAY
     // Broad humid interiors can use a single vertical density profile.
     // Keep full erosion on broken banks, towers and the edges of openings.
-    float stratus = smoothstep(.67,.87,w.x)*smoothstep(.48,.86,w.y);
-    float continuity = smoothstep(.25,.51,group.b+.13*(n.b-.5));
-    float interiorSheet = smoothstep(.48,.86,parcel[1].y)*smoothstep(.58,.83,w.x)
-                        *smoothstep(.48,.80,w.y);
-    float solid = max(stratus*continuity,layer.z*interiorSheet);
+    float solid = bankClosure(parcel,n,group);
     float u = (h-bottom)/(crown-bottom);
     float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a)*parcel[2].x;
     [branch] if (solid>=1) return max(tower,slab*(1-weight));
@@ -2170,9 +2212,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #ifdef ASVC_REPLAY
     taper = smoothstep(bottom,bottom+min(.083,.28*(crown-bottom)),h)*(1-smoothstep(lerp(bottom,crown,lerp(.33,.68,w.y)),crown,h));
 #endif
-    float mass = n.r + .36*(n.g-.48) + .66*(w.x-.5) - .506;
-    mass += .083*organized*(group.a-.5)+.028*quiet;
-    mass += w.y*(.14+.18*(.5-n.r))*smoothstep(.16,.55,w.x);
+    float mass = bankMass(w,n,group,organized,quiet);
     mass -= (.11*dry+.034-.034*stem)*(1-smoothstep(.17,.63,h));
     // A shallow, connected bank shares the base of the growing
     // cumulus. Its broad humidity variations keep clear sectors open.
@@ -2962,30 +3002,49 @@ int2 updateOffset(int stride) {
 // Resolve the low layer in the same geographic frame as flight while
 // individual thermals still span several display pixels. Project the
 // view or shadow ray from the orbital shell onto the live cloud layer.
-float3 orbitalThermal(float3 n, float3 dir, float shell, float footprint, float detail) {
+float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float detail) {
     float incidence = dot(n,dir);
     float blend = detail * (1-smoothstep(700,2000,footprint/style.x))
                 * smoothstep(.08,.30,abs(incidence));
     [branch] if (blend<=0) return 0;
-    // The maximum weather perturbation is .28. With less than .10
-    // residual cumulus only streets or open cells can activate this path.
-    float4 sem = replaySem.SampleLevel(wrapLinear,geoUV(geographic(n)),0);
-    [branch] if (sem.r+sem.g+sem.b>=.90 && sem.b<=.20 && sem.g<=.21) return 0;
+    float closed = replaySem.SampleLevel(wrapLinear,geoUV(geographic(n)),0).r;
     FlightWeather w = weather(n);
-    blend *= w[2].w;
-    [branch] if (blend<=0) return 0;
-    // A single sample through the broad part of each updraft
-    // approximates its optical column without a second march.
+    float thermal = w[2].w;
+    float deck = (1-thermal)*smoothstep(.35,.75,closed)*(1-smoothstep(.12,.53,w[1].z));
+    float resolved = thermal+deck;
+    [branch] if (resolved<=0) return 0;
+    // Project to the broad part of each column without a second march.
     float depth = w[1].x*(layer.y-layer.x);
     float alt = layer.x+w[0].z*(layer.y-layer.x)+.32*depth;
     float3 pos = n*(eye.w+shell)+dir*((alt-shell)/incidence);
-    float3 low = geographic(flightAdvectLow(pos));
+    float3 advected = flightAdvectLow(pos);
     float3 offset = earthOffset(normalize(pos));
-    float filterWidth = min(.34,footprint/(3400*style.x));
-    float relief;
-    float rho = replayShallow(low,offset,w[3],w[2].w,.32,w[0].x,0,filterWidth,relief);
+    float relief = 0, rho = 0;
+    [branch] if (thermal>0) {
+        float filterWidth = min(.34,footprint/(3400*style.x));
+        rho = replayShallow(geographic(advected),offset,w[3],thermal,.32,w[0].x,0,filterWidth,relief);
+    }
     float opacity = 1-exp(-rho*w[2].x*layer.w*depth*.66);
-    return float3(opacity,blend,relief);
+    [branch] if (deck>0) {
+        // The sheet lives in the body frame. Use the flight slab in
+        // humid interiors and the erodible bank along its dry margins.
+        float3 q = advected/(16900*style.x)+offset;
+        float4 lobe, group;
+        float stem, organized, quiet;
+        bankFields(q,advected,.32*w[1].x,w[0],lobe,group,stem,organized,quiet);
+        float solid = bankClosure(w,lobe,group);
+        float mass = bankMass(w[0],lobe,group,organized,quiet);
+        float column = lerp(smoothstep(.06,.25,mass),.72+.48*group.a,solid);
+        float height = bankCrown(q,advected,w,lobe,group)/max(.001,w[1].x);
+        // Use the same narrowing of the stable sheet as the march
+        // (.18 from below and .57 from above).
+        float margin = 1-smoothstep(.29,.84,w[0].x+.37*(group.b-.5)+.29*(lobe.r-.48));
+        column *= 1-.75*smoothstep(.36,.87,w[0].y)*margin;
+        float tau = column*height*w[2].x*layer.w*depth*.65*smoothstep(.04,.27,w[0].x);
+        opacity = lerp(opacity,1-exp(-tau),deck/resolved);
+        relief = lerp(relief,saturate(.81+.43*(height-1)),deck/resolved);
+    }
+    return float3(opacity,blend*resolved,relief);
 }
 #endif
 
@@ -3056,13 +3115,13 @@ Result Orbit(Raster r) {
                 float limbFade = smoothstep(.02, .12, abs(dot(nS, d)));
                 float rawA = sh == 0 ? sS.r : (sh == 1 ? sS.g : sS.b);
                 rawA *= layerPresence(regionMask(gnS,sh));
-                float resolved = 0, thermalRelief = 0;
+                float resolved = 0, lowRelief = 0;
 #ifdef ASVC_REPLAY
                 [branch] if (sh==0 && detail>0) {
-                    float3 cu = orbitalThermal(nS,d,hLow,footS,detail);
-                    resolved = cu.y;
-                    thermalRelief = cu.z;
-                    rawA = lerp(rawA,cu.x,cu.y);
+                    float3 low = orbitalLow(nS,d,hLow,footS,detail);
+                    resolved = low.y;
+                    lowRelief = low.z;
+                    rawA = lerp(rawA,low.x,low.y);
                 }
 #endif
                 float aS;
@@ -3091,7 +3150,7 @@ Result Orbit(Raster r) {
                     float edgeClean = smoothstep(edgeLo, edgeHi, aS);
                     float slopeS = 0, selfSh = 0;
                     // The atlas relief belongs to a different cloud footprint.
-                    float h0 = lerp(dot(sS, chW),thermalRelief,resolved);
+                    float h0 = lerp(dot(sS, chW),lowRelief,resolved);
                     if (earthVis > .01 && reliefW > .02) {
                         float relLo = sh == 0 ? 3400.0 : (sh == 1 ? 4800.0 : 6800.0);
                         float relHi = sh == 0 ? 5200.0 : (sh == 1 ? 8000.0 : 10800.0);
@@ -3195,12 +3254,12 @@ Result Orbit(Raster r) {
                     float shadow = smoothstep(edgeA, edgeB, shVal) * maxOp;
 #ifdef ASVC_REPLAY
                     [branch] if (sh==0 && detail>0) {
-                        float3 cu = orbitalThermal(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),detail);
+                        float3 low = orbitalLow(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),detail);
                         // The resolved column already includes extinction.
                         // Match flight's vertical air attenuation here. The
                         // grazing path and user shadow strength apply below.
                         float air = exp(-airSegment(height,0,height)/46000);
-                        shadow = lerp(shadow,cu.x*air,cu.y);
+                        shadow = lerp(shadow,low.x*air,low.y);
                     }
 #endif
                     trans *= 1.0 - shadow;
