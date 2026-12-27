@@ -190,7 +190,8 @@ ASVC
         // Distant sunlight sample cap (1-15). Lower saves work but shortens shadows.
         distantSunProbes = 0
 
-        // Skip faint cloud layers to save work (1 below 3.5%, 2 below 5%).
+        // Low cloud mixing. 0 keeps all shapes, 1 and 2 remap blends at 3.5% and 5%.
+        // 3 fades weak shapes together between 6% and 15% of the mix.
         weakLayerCut = 0
 
         // Fewer distant samples trade detail for speed (1 moderate, 2 aggressive).

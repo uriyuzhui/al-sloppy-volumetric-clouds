@@ -1534,7 +1534,21 @@ float4 earthWeather(float3 n, out float4 profile, out float shallowWeight, out f
     // decks for the sheet and deep convection for the tower profile.
     float thermal = smoothstep(.38,.62,w2*shallow+.34*bank+.22*pockets);
     rows.z = (1-rows.w)*shallow*smoothstep(.21,.58,w1);
+#ifdef ASVC_SOFT_MIX
+    // A bank, isolated cumulus and organized clouds share this low layer.
+    // Fade weak contributions before sampling their shapes. Open cells
+    // and streets share a density field, so preserve their internal ratio.
+    float organized = rows.w+rows.z;
+    float3 shares = float3((1-thermal)*(1-organized), thermal*(1-organized), organized);
+    float3 gate = smoothstep(.06,.15,shares);
+    shares *= gate;
+    // The largest share is at least a third and passes unchanged.
+    float total = shares.x + shares.y + shares.z;
+    rows.zw *= gate.z / total;
+    shallowWeight = shares.x==0 ? 1 : (shares.y+shares.z)/total;
+#else
     shallowWeight = lerp(thermal,1,rows.w+rows.z);
+#endif
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);

@@ -180,7 +180,7 @@ struct EarthProvider {
         return true;
     }
 
-    bool initFile(ID3D11Device* device,const char* utf8Path) {
+    bool initFile(ID3D11Device* device,const char* utf8Path,bool softMix) {
         if (!stream.open(utf8Path)) return false;
         if (!createNeutralSrv(device)) return false;
         D3D11_BUFFER_DESC cb={};
@@ -231,8 +231,12 @@ struct EarthProvider {
         blendLoH=st ? st->height : lay->height;
         if (vert && vert->width>blendLoW) blendLoW=vert->width;
         if (vert && vert->height>blendLoH) blendLoH=vert->height;
+        // A one-byte step in a live regime weight can move a whole bank
+        // through the steep part of the fade at once. Keep the interpolated
+        // fractions precise. The source frames and atlas bake stay RGBA8.
+        DXGI_FORMAT liveSem=softMix ? DXGI_FORMAT_R16G16B16A16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         if (!blended[0].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
-            !blended[2].create(device,blendHiW,blendHiH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
+            !blended[2].create(device,blendHiW,blendHiH,liveSem) ||
             !blended[1].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !blended[3].create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8B8A8_UNORM) ||
             !flightAux.create(device,blendLoW,blendLoH,DXGI_FORMAT_R8G8_UNORM) ||

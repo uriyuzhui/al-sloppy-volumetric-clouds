@@ -242,7 +242,7 @@ at a time and compare live turns as well as stationary sky.
 |---|---|---|
 | `sparseCumulus` | 1 reduces root acceptance by 40% and increases nominal radii by 25% | Some nearby clouds disappear |
 | `distantSunProbes` | 1–15 caps direct probes past 36 scaled km, try 3 | Distant sides brighten. The lighting volume retains its own probe count. |
-| `weakLayerCut` | 1 or 2 remaps weak bank and thermal blends at 3.5% or 5% | Thin haze and marginal clouds may disappear |
+| `weakLayerCut` | 1 and 2 remap nested blends at 3.5% and 5%. Mode 3 fades bank, cumulus and organized shares from 6% to 15% and normalizes them together before sampling | Weak shapes can still contribute appreciable opacity along a long sightline. Check the horizon and shadows |
 | `distantSampling` | 1 or 2 limits distant camera subsamples using 390 or 580 scaled metres at full strength | Small gaps and speckles during turns |
 | `coarseWeather` | 1 increases minimum spacing between weather anchors from 600 to 2,400 scaled metres on Earth | Less detail at fronts. Stock Kerbin keeps 600. |
 
@@ -258,6 +258,14 @@ the replay harness as above and add `--render`. For a smaller comparison use
 both planets at 1280 × 720. Each case starts a new process with the same
 camera sequence, sun, synthetic sky and ocean. Synthetic fields exercise
 the replay decoder and shader without sampling a real weather event.
+
+To compare low cloud blends, run
+`python tests/isolated_clouds.py --render --case three-way --case cu-mixed --case open-mixed`
+and repeat with `--soft-mix`. The second run writes to the `soft-mix` subdirectory.
+The three-way case places cumulus near the midpoint of its transition to a bank
+and includes partial open cells. Mode 3 keeps the live replay mix at 16 bits
+per channel to smooth transitions between snapshots. The fade acts on shape
+weights before density sampling, so strong clouds retain transparent edges.
 
 For CPU rendering, rebuild the harness and run
 `python tests/isolated_clouds.py --software --case cumulus --body kerbin`.
