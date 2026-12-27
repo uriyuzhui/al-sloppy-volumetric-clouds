@@ -55,6 +55,8 @@ CASES = {
     "cu-thin": column(.54, liquid=6),
     "cu-wet": column(.54, liquid=48),
     "cu-sparse": column(.27, liquid=16),
+    # Residual cumulus near the thermal midpoint, with partial open rims.
+    "three-way": column(.54, closed=.10, open_cell=.34, street=.06, liquid=27),
     "cu-mixed": column(.54, closed=.13, open_cell=.15, street=.06, liquid=27),
     "cu-developing": column(.36, top=2450, cape=.12, liquid=32),
     "single-cu": thermal(),
@@ -97,7 +99,7 @@ def write_scene(name, values, *, output_dir=None):
 
 
 def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, density=None,
-           *, software=False):
+           *, software=False, soft_mix=False):
     name = path.stem
     folder = OUT / body / (name if closure is None else f"{name}-{closure:g}")
     single = name.startswith("single-cu")
@@ -119,6 +121,8 @@ def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, 
         cmd.extend(controls)
     if body == "kerbin":
         cmd.append("--kerbin")
+    if soft_mix:
+        cmd.append("--soft-mix")
     if software:
         cmd.append("--software")
     if closure is not None:
@@ -149,6 +153,7 @@ if __name__ == "__main__":
     parser.add_argument("--render", action="store_true", help="run D3D11 after writing scenes")
     parser.add_argument("--software", action="store_true",
                         help="render on the CPU using the D3D11 WARP driver (implies --render)")
+    parser.add_argument("--soft-mix", action="store_true", help="render with weakLayerCut mode 3")
     parser.add_argument("--exe", type=Path, default=ROOT / ".build/replay_atlas.exe")
     parser.add_argument("--body", choices=["kerbin", "rss", "both"], default="both")
     parser.add_argument("--case", choices=CASES, action="append")
@@ -174,7 +179,11 @@ if __name__ == "__main__":
             parser.error("--cu-seed must be an unsigned 32-bit integer")
         if any(not 0 <= x <= 1 for x in args.edge_strength or []):
             parser.error("--edge-strength must be between 0 and 1")
+    if args.soft_mix and not args.render:
+        parser.error("--soft-mix requires --render or --software")
     OUT = args.output.resolve()
+    if args.soft_mix:
+        OUT /= "soft-mix"
     OUT.mkdir(parents=True, exist_ok=True)
     for name in args.case or CASES:
         path = write_scene(name, CASES[name])
@@ -186,4 +195,5 @@ if __name__ == "__main__":
                 for strength in ([0, .6, 1] if name == "closed" else [None]):
                     for controls in product(args.edge_strength or [None], args.cu_seed or [None],
                                             args.cu_lobes or [None], args.cu_density or [None]):
-                        render(args.exe, path, body, strength, *controls, software=args.software)
+                        render(args.exe, path, body, strength, *controls, software=args.software,
+                               soft_mix=args.soft_mix)

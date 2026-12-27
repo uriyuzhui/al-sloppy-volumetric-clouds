@@ -216,10 +216,14 @@ def inspect(path):
 if __name__ == '__main__':
     args = sys.argv[1:]
     steps_filter = None
+    require_all = False
     captures = []
     i = 0
     while i < len(args):
-        if args[i] == '--steps' and i + 1 < len(args):
+        if args[i] == '--require-all':
+            require_all = True
+            i += 1
+        elif args[i] == '--steps' and i + 1 < len(args):
             steps_filter = {s.strip() for s in args[i + 1].split(',') if s.strip()}
             i += 2
         else:
@@ -228,9 +232,21 @@ if __name__ == '__main__':
     for capture in captures or ['.build']:
         modes = ('sequence', 'limb', 'wind', 'near', 'grazing', 'edge', 'shadow', 'zoom',
                  'transition', 'climb', 'highlimb', 'highzoom', 'handoff')
-        files = sorted(p for stem in modes for p in Path(capture).glob(stem + '*.rgba'))
-        if steps_filter is not None:
-            files = [p for p in files if any(p.stem.endswith(s) for s in steps_filter)]
+        if require_all:
+            # Match the --all-seq budget exclusions in tests/render.cpp.
+            if not steps_filter:
+                raise SystemExit('--require-all needs --steps')
+            files = sorted(Path(capture) / f'{mode}{step}.rgba'
+                           for mode in modes for step in steps_filter
+                           if (mode != 'near' or step == '32') and
+                           (step != '96' or mode in ('sequence', 'limb', 'shadow')))
+            missing = [p.name for p in files if not p.is_file()]
+            if missing:
+                raise SystemExit('Missing sequence captures: ' + ', '.join(missing))
+        else:
+            files = sorted(p for stem in modes for p in Path(capture).glob(stem + '*.rgba')
+                           if p.stem[len(stem):].isdigit() and
+                           (steps_filter is None or p.stem[len(stem):] in steps_filter))
         if not files:
             flags = ' or '.join('--' + mode for mode in modes)
             raise SystemExit(f'No sequence captures in {capture}. Run render.exe {flags} first.')

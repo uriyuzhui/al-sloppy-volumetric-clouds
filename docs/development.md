@@ -72,7 +72,8 @@ message. The standalone build validation uses different shader variants.
 | `render.exe` | For tests | Built by `python build.py --test` or directly via `zig c++` (below) |
 | `replay_atlas.exe` | Optional | Built directly via `zig c++` (below); needed only for replay tests |
 | `shader_cache/` | Optional | Auto-populated on first compile by `build.py`, `asvc-native.dll`, and `tools/run_tests.py` (safe to delete) |
-| `replay/earth.bin` | Optional | `python tools/build_replay_snapshot.py` (needed only for replay tests; otherwise pass `--skip-replay`) |
+| `replay/earth_1962_1963.asvr` | For annual replay | Use the bundled 1962-63 stream. Pass `--skip-replay` for procedural tests only. |
+| `replay/earth.bin` | Optional | Legacy snapshot from `python tools/build_replay_snapshot.py` |
 | `weather/climate/earth.bin` | Optional | `python tools/weather/climate.py --fetch` (legacy weather research) |
 
 Direct harness build commands (PowerShell):
@@ -91,15 +92,66 @@ $zig = ".build\deps\ziglang\zig.exe"  # or python -m ziglang
 python tools/run_tests.py
 ```
 
-Common flags:
-- `--divisor 2 --steps 32` (defaults) â€” override resolution divisor or step budget (comma-separated lists supported).
-- `--skip-replay` â€” skip replay checks when no replay stream or snapshot is available.
-- `--snapshot <path>` â€” specify an alternate replay snapshot path.
-- `--keep-captures` â€” retain raw `.rgba`/`.png` captures under `.build/` after checks finish.
-- `--workers <N>` â€” control Phase 1 CPU worker count (`1` for sequential). Phase 2 timing benchmarks always run sequentially on an idle GPU.
+For a quick check of recent fixes, build the native plugin and replay harness,
+then run the following with the bundled annual weather stream available.
 
-The runner prefers the local 1962-63 annual ASVR stream and falls back to
-.build/replay/earth.bin. An explicit --snapshot takes precedence. The replay
+```powershell
+python tools/run_tests.py --regressions-only --tag fixes
+```
+
+This subset also runs in the default suite. It compiles and tests settings,
+checks the shader loading cache, and runs the following replay cases with
+fresh history in each process. Inspect the native-size comparison crops in
+`.build/runs/fixes/regressions/review.png` alongside the individual logs
+and `suite_status.txt`. Use `--keep-captures` for the original frames.
+
+| Case | What it checks |
+|---|---|
+| foreground-trails | Moving foreground objects against a synthetic closed cloud deck |
+| low-map | Sky and underground leaks, with cloud and shadow controls |
+| zoom-continuity, horizon-gaps | Low flight at 32 steps against matched 160-step strips |
+| zoom-grain | Shimmer and retained detail at the same pose |
+| horizon-descent | Low-sun flashes, bank detail and optical depth changes at 670 m |
+| bank-shadow | A weak bank, its footprint and a nearby dense shadow at the Cape |
+| flight-warp | Foreground weather through warp exit at three latitudes |
+
+The warp check uses `--warp-masks-only` with a 320 × 180 framebuffer. It
+compares the full 512 × 512 masks through acceleration and recovery at each
+latitude. Use standalone `--flight-warp` at 1440p for the additional timed
+video sequence. Offscreen tests cannot verify the live RSS terrain depth
+handoff or Principia and Scatterer render order. Check those in KSP.
+
+Add `--with-soft-mix` to check the optional `weakLayerCut = 3` shader.
+At UT 681646 the weak bank should fade together with its shadow while
+the dense shadow remains. Both variants use the same 172 seconds of wind
+history. This variant has a separate shader cache and can be slow on first use.
+
+The fast procedural consistency check retains the frame-12 settled 160-step
+divisor-2 reference and all moving frames. It also reads older five-pose
+captures. Use `--with-ref160` to generate all five poses at both resolutions.
+Keep the motion gates separate from the replay checks. The procedural
+zoom and shadow tests can expose blur during fast movement even when
+the annual replay fixtures pass.
+
+Common flags
+
+- `--divisor 2 --steps 32` sets the default benchmark budget. Both accept comma-separated lists.
+- `--skip-replay` runs without replay weather.
+- `--snapshot <path>` selects an alternate stream.
+- `--keep-captures` retains raw images under `.build/`.
+- `--workers <N>` sets the CPU worker limit. Profiling runs sequentially after these workers finish.
+
+Use `--skip-regressions` for the original suite without the dedicated cases.
+With a shared shader cache, up to four workers can compile expensive replay
+passes concurrently before the device checks the whole pipeline. Use
+`--workers 1` for serial compilation. `--no-shader-cache` skips the dedicated
+replay cases to avoid a full compile for each process.
+
+The runner prefers the local 1962-63 annual ASVR stream, then the bundled
+GameData copy, then `.build/replay/earth.bin`. An explicit `--snapshot` takes
+precedence. The Cape fixtures depend on exact weather data. A different
+stream skips those cases in a general run and fails an explicit
+`--regressions-only` or `--with-soft-mix` request. The replay
 --all pass uses the warm atlas at UT 0 for four short motion checks. A 1.5 degree
 per frame pan guards against both full refresh stalls and excessive history
 reuse. One speed sweep crosses 59/61 and 99/101 m per frame and checks both
@@ -242,7 +294,7 @@ at a time and compare live turns as well as stationary sky.
 |---|---|---|
 | `sparseCumulus` | 1 reduces root acceptance by 40% and increases nominal radii by 25% | Some nearby clouds disappear |
 | `distantSunProbes` | 1–15 caps direct probes past 36 scaled km, try 3 | Distant sides brighten. The lighting volume retains its own probe count. |
-| `weakLayerCut` | 1 or 2 remaps weak bank and thermal blends at 3.5% or 5% | Thin haze and marginal clouds may disappear |
+| `weakLayerCut` | 1 and 2 remap nested blends at 3.5% and 5%. Mode 3 fades bank, cumulus and organized shares from 6% to 15% and normalizes them together before sampling | Weak shapes can still contribute appreciable opacity along a long sightline. Check the horizon and shadows |
 | `distantSampling` | 1 or 2 limits distant camera subsamples using 390 or 580 scaled metres at full strength | Small gaps and speckles during turns |
 | `coarseWeather` | 1 increases minimum spacing between weather anchors from 600 to 2,400 scaled metres on Earth | Less detail at fronts. Stock Kerbin keeps 600. |
 
@@ -258,6 +310,17 @@ the replay harness as above and add `--render`. For a smaller comparison use
 both planets at 1280 × 720. Each case starts a new process with the same
 camera sequence, sun, synthetic sky and ocean. Synthetic fields exercise
 the replay decoder and shader without sampling a real weather event.
+
+To compare low cloud blends, run
+`python tests/isolated_clouds.py --render --case three-way --case cu-mixed --case open-mixed`
+and repeat with `--soft-mix`. The second run writes to the `soft-mix` subdirectory.
+The three-way case places cumulus near the midpoint of its transition to a bank
+and includes partial open cells. Mode 3 keeps the live replay mix at 16 bits
+per channel to smooth transitions between snapshots. The fade acts on shape
+weights before density sampling, so strong clouds retain transparent edges.
+For ground shadows, mode 3 samples weather at the first density sample
+and the last sample of each group of four. This keeps the same lookup count
+while reducing the influence of distant weather on weak cloud shadows.
 
 For CPU rendering, rebuild the harness and run
 `python tests/isolated_clouds.py --software --case cumulus --body kerbin`.
@@ -958,20 +1021,33 @@ to 6 km and out during the orbital handoff. The solar disc stays with
 the scene. Use `--no-horizon-scattering` to test `horizonScattering = 0`.
 Check for double haze with Scatterer before judging the in-game result.
 
-During descent the camera can be close to the shell while the visible
-cloud is still hundreds of kilometres away. For shallow RSS flight views,
-estimate optical depth to the cloud using the density at the eye, midpoint
-and cloud. Use the resulting loss of contrast to blend toward the view
-table's sky colour. This approximation uses green Rayleigh extinction for
-all three channels. It leaves opacity and the ground shadow mask alone.
-The additional blend starts at 65 km range and follows the scattering
-control. During 2×2 updates, traced and reconstructed pixels on shallow
+On shallow flight rays the visible cloud can be hundreds of kilometres
+beyond the entrance to its shell. Use the estimated range of the visible
+cloud to blend toward the sky colour, starting at 65 km and reaching full
+weight at 165 km. This operates down to sea level with horizon scattering
+enabled. It leaves opacity and the ground shadow mask alone.
+
+A 32³ R16F texture holds transmission by camera height, cloud height
+and range. The two height axes concentrate samples near sea level.
+Integrate 96 steps once along each chord of a spherical Earth, using
+green Rayleigh extinction and aerosols with 8 km and 1.2 km scale
+heights respectively. The aerosol contribution tapers out as the eye
+rises from 14 to 16 km. Outside the 16 km height or 800 km range limits,
+three samples approximate the path with Simpson's rule.
+
+`EARTH/lowAltitudeOpticalDepth` scales optical depth below 4 km (default
+0.5), easing back to the full value by 9.5 km. Changing this setting
+reuses the CPU depth grid to rebuild the 64 KiB texture. The negative
+upper layer bound in replay frames encodes -1 minus the scale. Legacy
+positive heights select the default.
+
+During 2×2 updates, traced and reconstructed pixels on shallow
 rays share a wider weighting of the same nine depth-aware taps. The
 centre ray must hit a bank beyond 120 km with a trace footprint above
 90 m. Misses, nearby clouds and narrow views with smaller footprints
 keep the narrow kernel.
 
-To check the Cape descent in isolation, run the optional annual replay test.
+To check the Cape descent in isolation, run the annual replay test.
 
 ```powershell
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --horizon-descent --out-dir .build/runs/descent/check --shader-cache .build/shader_cache
@@ -988,6 +1064,12 @@ It also checks horizontal differences over 16 pixels to guard against
 erasing the bank entirely.
 Real motion contributes to this measure. Compare the same trajectory and
 inspect the images for disappearing features or trails.
+
+The same test then holds the camera at 670 m under low sun. Compare the
+five `low_air_*.rgba` frames in order. They use the legacy default, zero
+scale, full scale, explicit default and scattering off. The cloud bank
+should respond to edits even though the background sky band is off at
+this altitude. The two default captures should agree.
 
 Use `--horizon-fade 0.61` for the default maximum opacity **loss**.
 Zero preserves all cloud opacity. In replay flight the default fade ramps in over the first 20 km above

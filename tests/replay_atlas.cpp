@@ -419,7 +419,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
-    bool zoomGrain = false;
+    bool zoomGrain = false, bankShadow = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
     bool zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
@@ -429,10 +429,10 @@ int main(int argc, char** argv) {
     float edgeStrength = -1;
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
-    bool flightWarp = false;
+    bool flightWarp = false, warpMasksOnly = false;
     bool clearControl = false;
     int rayView = 0;
-    bool probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
+    bool softMix=false, probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
     bool noScattering=false, adaptiveRefresh=false, refreshSweep=false;
     bool refreshReview=false, shortReview=false, denseReview=false, review30=false;
     float fadeOverride=-1;
@@ -442,6 +442,7 @@ int main(int argc, char** argv) {
     bool runTemporal = false;
     bool skipRef = false;
     bool compileOnly = false;
+    const char* warmPass = nullptr;
     float fbSteps = 32.f;
     float fbDiv = 2.f;
     int fbW = 2560, fbH = 1440;
@@ -450,11 +451,13 @@ int main(int argc, char** argv) {
     const char* tag2Arg = nullptr;
     for (int ai = 3; ai < argc; ++ai) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
+        else if (!strcmp(argv[ai], "--soft-mix")) { softMix = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--foreground-trails")) { morphology = foregroundTrails = true; }
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
         else if (!strcmp(argv[ai], "--zoom-grain")) { morphology = zoomGrain = true; }
+        else if (!strcmp(argv[ai], "--bank-shadow")) { morphology = bankShadow = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
         else if (!strcmp(argv[ai], "--horizon-descent")) { morphology = horizonDescent = true; }
         else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
@@ -509,6 +512,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--flight-warp")) { flightWarp = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--warp-masks-only")) warpMasksOnly = true;
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
@@ -574,6 +578,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--all")) { runBench = true; runAtlas = true; }
         else if (!strcmp(argv[ai], "--no-ref")) { skipRef = true; }
         else if (!strcmp(argv[ai], "--with-ref160")) { skipRef = false; }
+        else if (!strcmp(argv[ai], "--warm-pass") && ai+1<argc) warmPass=argv[++ai];
         else if (!strcmp(argv[ai], "--compile-only")) { compileOnly = true; }
         else if (!strcmp(argv[ai], "--shader-cache") && ai + 1 < argc) { SetShaderCache(argv[++ai]); }
         else if (!strcmp(argv[ai], "--out-dir") && ai + 1 < argc) { fbOutDir = argv[++ai]; }
@@ -591,6 +596,7 @@ int main(int argc, char** argv) {
     bool fullSuite = !leoOnly && !atlasOnly;
 
     Harness H;
+    EXPECT(!warpMasksOnly || flightWarp);
     EXPECT((!horizonOverride && !noScattering && fadeOverride<0) || (runBench && capeMotion && !semantics && !warpBench));
     EXPECT(!(profileColumns || denseReview || review30) || refreshReview);
     EXPECT(int(profileColumns)+int(denseReview)+int(adaptiveRefresh)<=1);
@@ -615,15 +621,6 @@ int main(int argc, char** argv) {
     EXPECT(!software || (morphology && !measureHolds && !runBench));
     H.sky=isolated || cuReplay;
     if (software) puts("CPU software rendering (WARP). Disregard frame timings.");
-    EXPECT(H.init(software));
-
-    // Create tiny anchor texture for SetupEarth
-    D3D11_TEXTURE2D_DESC td={};
-    td.Width=td.Height=64; td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
-    td.Format=DXGI_FORMAT_R8G8B8A8_UNORM; td.BindFlags=D3D11_BIND_RENDER_TARGET;
-    Ref<ID3D11Texture2D> anchor;
-    EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&anchor.p)));
-
     long noiseSz=0, shaderSz=0, snapSz=0;
     char* noise = nullptr;
     {
@@ -642,13 +639,36 @@ int main(int argc, char** argv) {
     }
     size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 192 + (fixture ? strlen(fixture) : 0);
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s",
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s%s",
+             softMix ? "#define ASVC_SOFT_MIX 1\n" : "",
              horizonAir ? "#define ASVC_HORIZON_AIR 1\n" : "",
              horizonOverride && !horizonSampling ? "#define ASVC_FULL_HORIZON_SAMPLING 1\n" : "",
              probeStats ? "#define ASVC_PROBE_STATS 1\n" : "",
              singleCu ? singleDefines :
              towersOnly ? "#define ASVC_TOWER_FIXTURE 1\n" : "", shader, fixture ? fixture : "");
     free(fixture);
+
+    // CPU only. Separate processes can populate independent cache entries
+    // before the normal setup checks the complete pass list on the device.
+    if (warmPass) {
+        Ref<ID3DBlob> code;
+        if (!compile(src,warmPass,"ps_5_0",code,true)) {
+            fprintf(stderr,"%s: %s\n",warmPass,message);
+            return 1;
+        }
+        printf("Cached %s\n",warmPass);
+        free(src); free(shader); free(noise);
+        return 0;
+    }
+
+    EXPECT(H.init(software));
+
+    // Create tiny anchor texture for SetupEarth
+    D3D11_TEXTURE2D_DESC td={};
+    td.Width=td.Height=64; td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+    td.Format=DXGI_FORMAT_R8G8B8A8_UNORM; td.BindFlags=D3D11_BIND_RENDER_TARGET;
+    Ref<ID3D11Texture2D> anchor;
+    EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&anchor.p)));
 
     char* snap = nullptr;
     bool isV2 = AsvrStream::isV2File(snapPath);
@@ -657,6 +677,9 @@ int main(int argc, char** argv) {
             fprintf(stderr,"SetupEarthFile failed: %s\n",message);
             return 1;
         }
+        D3D11_SHADER_RESOURCE_VIEW_DESC liveSem={};
+        renderer.earth->blended[2].read->GetDesc(&liveSem);
+        EXPECT(liveSem.Format==(softMix ? DXGI_FORMAT_R16G16B16A16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM));
         printf("Loaded ASVR v2 stream %s (%u frames, dt=%us, %ux%u, hasAux=%d, hasThermo=%d)\n",
                snapPath, renderer.earth->stream.header.frameCount, renderer.earth->stream.header.dtSeconds,
                renderer.earth->replayW, renderer.earth->replayH,
@@ -732,6 +755,58 @@ int main(int argc, char** argv) {
             }
             return p;
         };
+        if (bankShadow) {
+            // Cape, screenshot 445. A weak bank above the water has a separate
+            // footprint from the dense shadow to its right. Keep both controls.
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=1280, h=720;
+            experiment=1;
+            ut=681646;
+            y=.57735027f; x=y*w/h;
+            float range=(4180-33)/tanf(10.15f*.01745329252f);
+            range+=range*range/(2*radius*tanf(10.15f*.01745329252f));
+            geoBasis(-80.655929-range*sin(111*.01745329252f)/97700,
+                     28.549077-range*cos(111*.01745329252f)/111195,axes,eyeDir);
+            Params p=pose(4180,-10.15f,111);
+            p.options[0]=1; p.style[1]=32; p.style[3]=1;
+            p.effects[2]=8; p.effects[3]=.03f;
+            p.sun[0]=.27f; p.sun[1]=-.57f; p.sun[2]=-.7768f;
+            // Use body coordinates as in flight, with 172 s of wind history.
+            float* vectors[]={p.camera,p.forward,p.right,p.up,p.sun};
+            for (auto v:vectors) {
+                float a[3]={};
+                for(int i=0;i<3;i++) for(int j=0;j<3;j++) a[i]+=v[j]*axes[i*4+j];
+                memcpy(v,a,sizeof a);
+            }
+            for(int i=0;i<3;i++) for(int j=0;j<3;j++) axes[i*4+j]=float(i==j);
+            snprintf(out,sizeof out,"%s/warm.rgba",outDir);
+            EXPECT(H.renderToFileAt(32,18,p,axes,ut-172,78,out));
+            EXPECT(H.renderToFileAt(32,18,p,axes,ut,70,out));
+            for(int mode=1;mode<=3;mode+=2) {
+                p.style[3]=float(mode);
+                renderer.age=0;
+                snprintf(out,sizeof out,"%s/bank_%d.rgba",outDir,mode);
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,0,out));
+                auto pixels=(unsigned char*)loadFile(out);
+                auto mean=[&](int x0,int y0,int width,int height) {
+                    double sum=0;
+                    for(int j=y0;j<y0+height;j++) for(int i=x0;i<x0+width;i++)
+                        sum+=pixels[4*(w*j+i)];
+                    return sum/(width*height);
+                };
+                double weak=mode==1 ? mean(470,453,218,61) : mean(405,463,95,41);
+                double dense=mean(564,503,230,106);
+                free(pixels);
+                printf("Bank %s weak %.3f, control %.3f / 255\n",mode==1?"opacity":"shadow",weak,dense);
+                if (mode==1) EXPECT(softMix ? weak<2 : weak>8 && weak<16);
+                else {
+                    EXPECT(softMix ? weak<.5 : weak>2 && weak<7);
+                    EXPECT(dense>25 && dense<38);
+                }
+            }
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
         if (foregroundTrails) {
             // A slow pan at the Balanced preset keeps the 4x4 refresh active.
             // Hold the weather fixed and compare identical camera paths.
@@ -882,9 +957,39 @@ int main(int argc, char** argv) {
             detail/=50*12*116*16;
             printf("Cape descent RGB flashes %d/%d/%d, peaks %.2f/%.2f/%.2f, bank contrast %.2f, detail %.2f / 255\n",
                    flashes[0],flashes[1],flashes[2],peak[0]/32.,peak[1]/32.,peak[2]/32.,contrast,detail);
-            free(src); free(snap); free(shader); free(noise);
             EXPECT(flashes[0]<250 && flashes[1]<250 && flashes[2]<250);
             EXPECT(peak[0]<40*32 && peak[1]<25*32 && peak[2]<20*32 && contrast<35 && detail>.5);
+
+            // Below the sky band's start the distant bank still needs air
+            // between it and the eye. Exercise live changes on the same device.
+            Params low=pose(670,-acosf(radius/(radius+670))*57.29578f,0);
+            low.sun[0]=.06975647f; low.sun[1]=.421588f; low.sun[2]=.904100f;
+            low.style[1]=32; low.options[0]=2;
+            low.effects[2]=8; low.effects[3]=.03f;
+            const float bounds[]={6900,-1,-2,-1.5f,-1.5f};
+            unsigned char* base=nullptr;
+            for (int i=0;i<5;i++) {
+                low.layer[1]=bounds[i];
+                low.style[2]=i==4 ? -12.61f : -10.61f;
+                snprintf(out,sizeof out,"%s/low_air_%d.rgba",outDir,i);
+                EXPECT(H.renderToFileAt(w,h,low,axes,ut,32,out,nullptr,nullptr,true));
+                const float* settings=renderer.previous.horizonSettings;
+                EXPECT(settings[1]==0 && settings[2]==(i==4 ? 0.f : 1.f));
+                EXPECT(settings[3]==(i ? -1-bounds[i] : .5f));
+                auto pixels=(unsigned char*)loadFile(out);
+                if (!i) { base=pixels; continue; }
+                int changed=0;
+                for (int v=140;v<185;v++) for (int u=1070;u<1410;u++) {
+                    int k=4*(v*w+u);
+                    if (abs(int(pixels[k])-base[k])>2) changed++;
+                }
+                printf("Low horizon mode %d, bank pixels changed over 2/255: %d\n",i,changed);
+                // Reapplying the default should recover the legacy rendering.
+                EXPECT(i==3 ? changed<100 : changed>100);
+                free(pixels);
+            }
+            free(base);
+            free(src); free(snap); free(shader); free(noise);
             return 0;
         }
         if (zoomGrain) {
@@ -1738,8 +1843,11 @@ int main(int argc, char** argv) {
             const double start=10*86400+20*3600+17*60+58, stop=start+5509;
             H.makePlanetBg(RW,RH,view,&planet.p,true,true);
             EXPECT(planet.p);
-            puts("frame time gpu_ms atlas_ms height blend alpha stride");
-            for (int i=-48;i<=470;i++) {
+            // The mask assertions below accelerate and recover independently
+            // at each latitude. Start in the same epoch without replaying the video.
+            if (warpMasksOnly) benchUT=stop;
+            else puts("frame time gpu_ms atlas_ms height blend alpha stride");
+            for (int i=-48;!warpMasksOnly && i<=470;i++) {
                 benchUT=i<0 ? start : i<165 ? start+(i+1)*1000./30 : stop+(i-165)/50.;
                 double ms=0;
                 renderFrame(view,axes,&ms);

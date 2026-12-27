@@ -3,7 +3,7 @@ cbuffer Frame : register(b0) {
     float4 eye, dx, dy, look, sun, layer, style, options, effects, target;
     float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit, foregroundFX;
     float4 lightEast, lightNorth, lightUp, lightInfo; // tangent-radial lighting volume
-    float4 horizonSettings; // x maximum flight opacity loss, y physical sky weight
+    float4 horizonSettings; // maximum opacity loss, sky band weight, scattering enabled, low-altitude depth scale
     float4 replayShells; // configured low, middle, high shell altitudes (m)
     // Pairs of smoothstep edges in metres per pixel. See Profile.OrbitKeys.
     float4 orbitMip30, orbitMip84Light30, orbitLight84Relief, orbitShadow;
@@ -1534,7 +1534,21 @@ float4 earthWeather(float3 n, out float4 profile, out float shallowWeight, out f
     // decks for the sheet and deep convection for the tower profile.
     float thermal = smoothstep(.38,.62,w2*shallow+.34*bank+.22*pockets);
     rows.z = (1-rows.w)*shallow*smoothstep(.21,.58,w1);
+#ifdef ASVC_SOFT_MIX
+    // A bank, isolated cumulus and organized clouds share this low layer.
+    // Fade weak contributions before sampling their shapes. Open cells
+    // and streets share a density field, so preserve their internal ratio.
+    float organized = rows.w+rows.z;
+    float3 shares = float3((1-thermal)*(1-organized), thermal*(1-organized), organized);
+    float3 gate = smoothstep(.06,.15,shares);
+    shares *= gate;
+    // The largest share is at least a third and passes unchanged.
+    float total = shares.x + shares.y + shares.z;
+    rows.zw *= gate.z / total;
+    shallowWeight = shares.x==0 ? 1 : (shares.y+shares.z)/total;
+#else
     shallowWeight = lerp(thermal,1,rows.w+rows.z);
+#endif
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);
@@ -2706,15 +2720,24 @@ float shadowAt(float3 p) {
     float dsHi = hiN>0 ? (tCeil-tTop)/hiN : 0;
     float aaCone = style.y>=128 ? 0 : smoothstep(450,2200,dsLow/style.x)*.045;
     Cell cell = emptyCell();
-    FlightWeather wa = weather(p+sun.xyz*tBot), wb = wa;
-    float ta = tBot, tb = tBot;
+    float ta = tBot;
+#ifdef ASVC_SOFT_MIX
+    // Anchor the first and last samples, not the empty space outside
+    // the sampled interval. A distant blend can otherwise revive a bank.
+    ta += .5*dsLow;
+#endif
+    float tb = ta;
+    FlightWeather wa = weather(p+sun.xyz*ta), wb = wa;
     float tau = 0;
     [loop] for (int i=0;i<totalN;i++) {
         bool inLow = i < lowN;
         float ds = inLow ? dsLow : dsHi;
         float dist = inLow ? (tBot + (i+.5)*dsLow) : (tTop + (i-lowN+.5)*dsHi);
         if ((i&3)==0) {
-            int nextI = min(i+4, totalN);
+            float nextI = min(i+4, totalN);
+#ifdef ASVC_SOFT_MIX
+            nextI -= .5;
+#endif
             float nextT = nextI<=lowN ? (tBot + nextI*dsLow) : (tTop + (nextI-lowN)*dsHi);
             // Above both decks only convection remains. It samples weather
             // independently at its tile centre. The sun ray ascends monotonically.
@@ -2971,7 +2994,24 @@ float4 cirrus(float3 p,float3 d,float surface,float above,out float t) {
 // columns near the solar disc. Texel centres avoid wrap at both extremes.
 Texture2D<float4> skyOptics : register(t27);
 Texture2D<float4> flightSky : register(t28);
+Texture3D<float> cloudTransmission : register(t29);
 static const float2 skySteps = float2(64,192);
+
+// Finite path to the cloud. Match FlightAtmosphere::cloudTransmissionAt
+// and sample texel centres so wrapLinear never crosses the table boundary.
+float cloudAirTransmission(float height, float3 p, float3 d, float range) {
+    float endHeight = max(0,length(p+d*range)-eye.w);
+    [branch] if (height<16000 && endHeight<=16000 && range<=800000) {
+        float3 q = float3(sqrt(max(0,float2(height,endHeight))/16000),range/800000);
+        return cloudTransmission.SampleLevel(wrapLinear,(q*31+.5)/32,0);
+    }
+    // Beyond the table, approximate the same column with Simpson's rule.
+    float3 h = max(0,float3(height,length(p+d*(range*.5))-eye.w,endHeight));
+    float dust = 1-smoothstep(14000,16000,height);
+    float scale = lerp(horizonSettings.w,1,smoothstep(4000,9500,height));
+    float3 sigma = exp(-h/8000)*.00001356 + exp(-h/1200)*(.00000444*dust);
+    return exp(-scale*range*dot(sigma,float3(1,4,1))/6);
+}
 
 float horizonCos(float radius, float r) {
     return -sqrt(saturate((r-radius)*(r+radius)/(r*r)));
@@ -4406,28 +4446,24 @@ Result Volume(Raster r) {
     float castContrast = 1;
 #ifdef ASVC_REPLAY
     // The shell entrance approaches zero on descent even when a bank is
-    // hundreds of kilometres away. Estimate the air in front of the actual
-    // cloud. Simpson integration follows the curved altitude along the ray
-    // using SkyView's 8 km gas scale height and green Rayleigh coefficient.
+    // hundreds of kilometres away. Keep its air column active below the
+    // separate sky band's 1.5 km fade, right down to the surface.
+    float airWeight = horizonSettings.z*(1-orbit.x);
     float veil = 0;
-    [branch] if (horizonSettings.y>0 && o.light.a>0) {
+    [branch] if (airWeight>0 && o.light.a>0) {
         float range = o.guide.z;
         if (bankRange>0) range = range>0 ? lerp(range,bankRange,farBlend) : bankRange;
         if (ice.a>0) range = lerp(range,iceRange,saturate(ice.a/o.light.a));
         float grazing = 1-smoothstep(.10,.24,abs(alongRay)/length(p));
-        float weight = horizonSettings.y*grazing*smoothstep(65000,165000,range);
-        if (weight>0) {
-            float3 h = float3(height,length(p+d*(range*.5))-eye.w,length(p+d*range)-eye.w);
-            float column = range*dot(exp(-max(0,h)/8000),float3(1,4,1))/6;
-            veil = weight*(1-exp(-column*.00001356));
-        }
+        float weight = airWeight*grazing*smoothstep(65000,165000,range);
+        [branch] if (weight>0) veil = weight*(1-cloudAirTransmission(height,p,d,range));
     }
     if ((limb>0 || veil>0) && o.light.a>0) {
         float e = dot(normalize(p+d*limbRange),sun.xyz);
         float3 sky = display(replayHazeCol(e,dot(d,sun.xyz))*smoothstep(-.10,.13,e)+.003);
-        if (horizonSettings.y>0) {
+        if (airWeight>0) {
             float4 scatter = skyAlong(d,dot(normalize(p),d),horizonCos(eye.w,length(p)));
-            sky = lerp(sky,scatter.rgb,horizonSettings.y);
+            sky = lerp(sky,scatter.rgb,airWeight);
         }
         // In-scatter replaces contrast without thinning the cloud again.
         o.light.rgb = lerp(o.light.rgb,sky*o.light.a,max(.48*limb,veil));

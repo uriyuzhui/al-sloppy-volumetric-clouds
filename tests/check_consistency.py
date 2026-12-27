@@ -51,7 +51,9 @@ def gate(tag, found, gates):
     for name, limits in gates.items():
         for key, cap in limits.items():
             value = found.get(name, {}).get(key)
-            if value is not None and value > cap:
+            if value is None or not np.isfinite(value):
+                fails.append(f'{name}.{key} missing or non-finite')
+            elif value > cap:
                 fails.append(f'{name}.{key}={value:.2f}>{cap}')
     if fails:
         print(f'FAIL [{tag}] ' + '; '.join(fails))
@@ -131,17 +133,21 @@ def edge_strength(img):
     return float(np.percentile(np.hypot(gx, gy), 99))
 
 
+def read_frames(path, count):
+    size = 720 * 1280 * 4
+    if not path.is_file() or path.stat().st_size != size * count:
+        raise ValueError(f'Expected {count} complete 1280x720 RGBA frames in {path}')
+    return np.memmap(path, np.uint8, 'r', shape=(count, 720, 1280, 4))[..., :3]
+
+
 def _eval_fast_case(capture, name):
-    live_p = capture / f'cons_{name}.rgba'
-    set_p = capture / f'cons_{name}_set32.rgba'
-    if not live_p.exists() or not set_p.exists():
-        return None
-    live = np.memmap(live_p, np.uint8, 'r', shape=(24, 720, 1280, 4))[:, :, :, :3].astype('f')
+    live = read_frames(capture / f'cons_{name}.rgba', 24).astype('f')
     nset = 3 if name == 'zoom_near' else 2
-    s32 = np.memmap(set_p, np.uint8, 'r', shape=(nset, 720, 1280, 4))[:, :, :, :3].astype('f')
+    s32 = read_frames(capture / f'cons_{name}_set32.rgba', nset).astype('f')
     ref2_p = capture / f'cons_{name}_ref2.rgba'
-    ref2 = (np.memmap(ref2_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
-            if ref2_p.exists() else None)
+    # Archived fast runs have all five poses, in the same order as full runs.
+    count = len(REFS) if ref2_p.stat().st_size == len(REFS)*720*1280*4 else 1
+    ref12 = read_frames(ref2_p, count)[count // 2].astype('f')
     # Temporal lag: live[12] vs settled same-budget at identical pose t=12
     dlag = np.abs(live[12] - s32[1])
     lag_mae = float(dlag.mean())
@@ -153,16 +159,13 @@ def _eval_fast_case(capture, name):
     edge12 = edge_strength(live[12])
     step_w = step_p99 = long_w = long_p99 = 0.0
     extra = f'cold_vs_set={cold_mae:.2f}'
-    floor2 = None
-    if ref2 is not None:
-        d2 = np.abs(s32[1] - ref2[2])
-        floor2 = (float(d2.mean()), float(np.percentile(d2.max(2), 99)))
-        extra += f' floor2={floor2[0]:.2f}/{floor2[1]:.1f}'
-    extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(s32[1]):.1f}/' + (
-        f'{edge_strength(ref2[2]):.1f}' if ref2 is not None else '0.0')
-    if name == 'zoom_mid' and ref2 is not None:
-        band = np.abs(live[12] - ref2[2])[200:330]
-        band2 = np.abs(s32[1] - ref2[2])[200:330]
+    d2 = np.abs(s32[1] - ref12)
+    floor2 = float(d2.mean())
+    extra += f' floor2={floor2:.2f}/{np.percentile(d2.max(2), 99):.1f}'
+    extra += f' edge={edge12:.1f}/{edge_strength(s32[1]):.1f}/{edge_strength(ref12):.1f}'
+    if name == 'zoom_mid':
+        band = np.abs(live[12] - ref12)[200:330]
+        band2 = np.abs(s32[1] - ref12)[200:330]
         extra += f' band={band.mean():.2f}/{band2.mean():.2f}'
 
     if name in ('fov_zoom', 'fov_high', 'zoom_far'):
@@ -301,7 +304,7 @@ def _eval_fast_case(capture, name):
 
     line = f'{name:13s} | {lag_mae:7.2f} {lag_p99:7.1f} | {step_w:6.2f} {step_p99:6.1f} | {long_w:6.2f} {long_p99:6.1f} | {std12:5.1f} {edge12:5.1f} | {extra}'
     metrics_dict = dict(lag_mae=lag_mae, lag_p99=lag_p99, step_w=step_w, step_p99=step_p99,
-                        floor2=floor2[0] if floor2 else 0.0)
+                        floor2=floor2)
     return name, line, metrics_dict
 
 
@@ -316,10 +319,7 @@ def inspect_fast32(capture, tag='fast32', workers=None):
     else:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(lambda n: _eval_fast_case(capture, n), CASES32))
-    for item in results:
-        if item is None:
-            continue
-        name, line, metrics_dict = item
+    for name, line, metrics_dict in results:
         print(line)
         found[name] = metrics_dict
     return gate(tag, found, GATES32)
@@ -399,15 +399,9 @@ def inspect_dir(capture, sheet_dir=None):
     print(f'{"case":13s} | {"vs_ref_mae":>10s} {"p99":>6s} {"blotch":>7s} {"ecorr":>6s} | {"step_warp":>9s} {"warp_p99":>8s} | {"extra":s}')
     found = {}
     for name in CASES:
-        live_p = capture / f'cons_{name}.rgba'
-        ref_p = capture / f'cons_{name}_ref.rgba'
-        if not live_p.exists() or not ref_p.exists():
-            continue
-        live = np.memmap(live_p, np.uint8, 'r', shape=(24, 720, 1280, 4))[:, :, :, :3].astype('f')
-        ref = np.memmap(ref_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
-        ref2_p = capture / f'cons_{name}_ref2.rgba'
-        ref2 = (np.memmap(ref2_p, np.uint8, 'r', shape=(5, 720, 1280, 4))[:, :, :, :3].astype('f')
-                if ref2_p.exists() else None)
+        live = read_frames(capture / f'cons_{name}.rgba', 24).astype('f')
+        ref = read_frames(capture / f'cons_{name}_ref.rgba', len(REFS)).astype('f')
+        ref2 = read_frames(capture / f'cons_{name}_ref2.rgba', len(REFS)).astype('f')
         ref_stats = [metrics(live[REFS[i]], ref[i]) for i in range(5)]
         mae = np.mean([s[0] for s in ref_stats])
         p99 = np.mean([s[1] for s in ref_stats])
@@ -478,14 +472,12 @@ def inspect_dir(capture, sheet_dir=None):
         else:
             extra = f'ref_p99s={[round(s[1],1) for s in ref_stats]}'
 
-        if ref2 is not None:
-            stats2 = [metrics(live[REFS[i]], ref2[i]) for i in range(5)]
-            extra += f' vs_ref2={np.mean([q[0] for q in stats2]):.2f}/{np.mean([q[1] for q in stats2]):.1f}'
+        stats2 = [metrics(live[REFS[i]], ref2[i]) for i in range(5)]
+        extra += f' vs_ref2={np.mean([q[0] for q in stats2]):.2f}/{np.mean([q[1] for q in stats2]):.1f}'
         if name == 'zoom_mid':
             band = [np.abs(live[REFS[i]] - ref[i])[200:330].mean() for i in range(5)]
             extra += f' band={np.mean(band):.2f}'
-        extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(ref[2]):.1f}/' + (
-            f'{edge_strength(ref2[2]):.1f}' if ref2 is not None else '0.0')
+        extra += f' edge={edge_strength(live[12]):.1f}/{edge_strength(ref[2]):.1f}/{edge_strength(ref2[2]):.1f}'
         print(f'{name:13s} | {mae:10.2f} {p99:6.1f} {blotch:7.2f} {ecorr:6.3f} | {step_mae:9.2f} {step_p99:8.1f} | {extra}')
         found[name] = dict(mae=mae, p99=p99)
 

@@ -524,6 +524,9 @@ static bool runConsistency(ID3D11DeviceContext* ctx, ID3D11Texture2D* color, ID3
             FILE* ref2=fopen(name,"wb");
             if (!ref2) return false;
             for (int ri=0;ri<5;ri++) {
+                // The fast checker only compares tick 12. Keep its original
+                // frame IDs and settling history for the same jitter phase.
+                if (fast && refs[ri]!=12) continue;
                 Params q=pose(refs[ri],true);
                 q.options[0]=2.f;
                 for (int k=0;k<16;k++)

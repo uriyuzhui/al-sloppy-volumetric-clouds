@@ -63,7 +63,9 @@ The included `PluginData/Weather/era5_1962_1963.asvr` contains 1,460 six-hourly 
 
 `weatherOffsetLongitude` adds degrees east to sampled longitude (Kerbin +174, Earth 0). `weatherSpeed` sets weather seconds per game second. Zero freezes the weather. `cloudLowAltitude`, `cloudMidAltitude` and `cloudHighAltitude` set increasing orbital layer heights in metres. Flight uses the archive's local cloud base and top estimates.
 
-`horizonFade` sets the maximum fraction of cloud opacity removed near the flight horizon. The default of `0.61` leaves 39% at maximum fade. Use `0` to keep all cloud opacity or `1` for full fade. Surface shadows fade separately. On RSS, `horizonScattering = 1` adds an atmospheric band based on altitude and sun direction. Set it to `0` to compare with Scatterer alone. Both controls work with **Apply (Reload)**.
+`horizonFade` sets the maximum fraction of cloud opacity removed near the flight horizon. The default of `0.61` leaves 39% at maximum fade. Use `0` to keep all cloud opacity or `1` for full fade. Surface shadows fade separately. On RSS, `horizonScattering = 1` adds a sky band and softens distant clouds according to how much air lies between them and the camera. Set it to `0` to compare with Scatterer alone.
+
+Under **EARTH**, `lowAltitudeOpticalDepth` controls that cloud haze below 4 km. The default of `0.5` uses half the estimated optical depth. Use `0` for clear silhouettes or `1` for full attenuation. The effect gradually returns to full strength by 9.5 km. Use **Apply (Reload)** to try changes during flight.
 
 `overcastClosure` sets how strongly stable low decks fill gaps in flight. The default is `0` on both planets. Dense banks still join naturally. Increase it toward `1` for a more continuous sheet. Use **Apply (Reload)** after editing. The setting leaves the orbital coverage maps unchanged.
 

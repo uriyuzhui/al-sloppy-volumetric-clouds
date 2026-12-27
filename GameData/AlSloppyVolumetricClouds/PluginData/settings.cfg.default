@@ -141,6 +141,9 @@ ASVC
 
         // Set to 0 to leave horizon scattering to Scatterer.
         horizonScattering = 1
+
+        // Distant cloud haze below 4 km (0-1). Higher values soften the horizon.
+        lowAltitudeOpticalDepth = 0.5
     }
 
     // ---- Orbital detail ----
@@ -187,7 +190,8 @@ ASVC
         // Distant sunlight sample cap (1-15). Lower saves work but shortens shadows.
         distantSunProbes = 0
 
-        // Skip faint cloud layers to save work (1 below 3.5%, 2 below 5%).
+        // Low cloud mixing. 0 keeps all shapes, 1 and 2 remap blends at 3.5% and 5%.
+        // 3 fades weak shapes together between 6% and 15% of the mix.
         weakLayerCut = 0
 
         // Fewer distant samples trade detail for speed (1 moderate, 2 aggressive).

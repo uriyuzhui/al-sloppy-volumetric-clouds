@@ -214,7 +214,7 @@ namespace asvc
         internal readonly string preset, weatherFile, replayDefines;
         internal readonly float divisor, mapDivisor, steps, cameraTermination, extinction, shadows, scale, flip, diagnostics;
         internal readonly float haze, shafts, shine, replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed;
-        internal readonly float horizonFade, overcastClosure;
+        internal readonly float horizonFade, lowAltitudeOpticalDepth, overcastClosure;
         internal readonly bool reducePausedRendering, menuClouds, horizonScattering;
         internal readonly int stage, sunlightProbes;
 
@@ -267,6 +267,7 @@ namespace asvc
             shafts=Read(data,planet+"sunShafts",0,1);
             haze=Read(data,planet+"haze",0,1);
             horizonScattering=earth && Int(data,planet+"horizonScattering",0,1)==1;
+            lowAltitudeOpticalDepth=earth ? Read(data,planet+"lowAltitudeOpticalDepth",0,1) : .5f;
             replayLow=Read(data,planet+"cloudLowAltitude",100,49998);
             replayMid=Read(data,planet+"cloudMidAltitude",101,49999);
             replayHigh=Read(data,planet+"cloudHighAltitude",102,50000);
@@ -292,12 +293,13 @@ namespace asvc
             }
             int sparse=Int(data,"EXPERIMENTAL/sparseCumulus",0,1);
             int sun=Int(data,"EXPERIMENTAL/distantSunProbes",0,15);
-            int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,2);
+            int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,3);
             int distant=Int(data,"EXPERIMENTAL/distantSampling",0,2);
             int coarse=Int(data,"EXPERIMENTAL/coarseWeather",0,1);
             replayDefines = (sparse==0 ? "" : "#define ASVC_SPARSE_CUMULUS 1\n")
                 + (sun==0 ? "" : "#define ASVC_DISTANT_SUN "+sun.ToString(CultureInfo.InvariantCulture)+"\n")
-                + (cutoff==0 ? "" : "#define ASVC_BLEND_CUT "+(cutoff==1 ? ".035" : ".05")+"\n")
+                + (cutoff==0 ? "" : cutoff==3 ? "#define ASVC_SOFT_MIX 1\n"
+                   : "#define ASVC_BLEND_CUT "+(cutoff==1 ? ".035" : ".05")+"\n")
                 + (distant==0 ? "" : "#define ASVC_DISTANT_STEP "+(distant==1 ? "390" : "580")+"\n")
                 + (coarse==0 ? "" : "#define ASVC_COARSE_WEATHER 1\n");
         }

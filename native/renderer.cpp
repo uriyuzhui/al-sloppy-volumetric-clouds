@@ -68,7 +68,7 @@ struct Params {
     float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair. y: ray overlay. zw: tiled test offset
     // Stored-field volumes, written on the render thread only (C# never submits these).
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
-    float horizonSettings[4]; // maximum fade and scattering weight, render-only
+    float horizonSettings[4]; // opacity loss, sky band weight, scattering enabled, low-altitude depth scale
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
     float orbitDetail[16]; // four float4s of replay filter and shadow edges, metres per pixel
 };
@@ -437,7 +437,11 @@ struct Renderer {
     Ref<ID3D11PixelShader> transmission, march, localMarch, accumulate, resolve, flare, lightFill;
     Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
     Target regionTex, skyView;
-    Ref<ID3D11ShaderResourceView> skyOptics;
+    Ref<ID3D11ShaderResourceView> skyOptics, cloudTransmission;
+    using SkyTables = FlightAtmosphere<64,128,1,1,24,48>;
+    static constexpr int airSize=32;
+    float cloudDepth[airSize][airSize][airSize];
+    float cloudDepthScale=-1;
     Ref<ID3D11PixelShader> buildSky;
     Ref<ID3D11PixelShader> buildMasks;
     // Allocate the third slot on demand for time warp lookahead.
@@ -490,15 +494,41 @@ struct Renderer {
         lastWindUT=NAN; flightWindAccum=0.0; lastWindBody=0;
     }
 
-    // Only a sun-angle/height table is static. The view integral depends
-    // on altitude and sun elevation and runs separately at low resolution.
+    // Square the height coordinates for more resolution near sea level.
+    static double airHeight(int i) { return 16*SkyTables::sq(double(i)/(airSize-1)); }
+
+    // Only an explicit settings change needs a new 64 KiB texture.
+    bool prepareCloudTransmission(float scale) {
+        if (cloudTransmission.p && cloudDepthScale==scale) return true;
+        _Float16 pixels[airSize][airSize][airSize];
+        for (int z=0;z<airSize;z++) for (int y=0;y<airSize;y++) for (int x=0;x<airSize;x++)
+            pixels[z][y][x]=SkyTables::cloudTransmissionAt(cloudDepth[z][y][x],airHeight(x),scale);
+        D3D11_TEXTURE3D_DESC desc={};
+        desc.Width=desc.Height=desc.Depth=airSize;
+        desc.MipLevels=1; desc.Format=DXGI_FORMAT_R16_FLOAT;
+        desc.Usage=D3D11_USAGE_IMMUTABLE; desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial={pixels,sizeof(pixels[0][0]),sizeof(pixels[0])};
+        Ref<ID3D11Texture3D> tex;
+        Ref<ID3D11ShaderResourceView> view;
+        CHECK(device->CreateTexture3D(&desc,&initial,&tex.p));
+        CHECK(device->CreateShaderResourceView(tex.p,nullptr,&view.p));
+        cloudTransmission.take(view);
+        cloudDepthScale=scale;
+        return true;
+    }
+
+    // The view integral depends on altitude and sun elevation and runs
+    // separately at low resolution.
     bool prepareSkyOptics() {
         if (skyOptics.p) return true;
+        for (int z=0;z<airSize;z++) for (int y=0;y<airSize;y++) for (int x=0;x<airSize;x++)
+            cloudDepth[z][y][x]=(float)SkyTables::cloudOpticalDepth(
+                6371.,airHeight(x),airHeight(y),800.*z/(airSize-1));
+        if (!prepareCloudTransmission(.5f)) return false;
         // Match the two texel-centred grids in SkyView. Keep the larger CPU
         // reference out of the runtime, including its full view table.
-        using Tables = FlightAtmosphere<64,128,1,1,24,48>;
         struct Storage {
-            Tables table;
+            SkyTables table;
             float pixels[90][129][4];
         };
         void* memory=calloc(1,sizeof(Storage));
@@ -694,6 +724,7 @@ struct Renderer {
             && !memcmp(p.options,q.options,sizeof p.options) && !memcmp(p.layer,q.layer,sizeof p.layer)
             && !memcmp(p.target,q.target,sizeof p.target)
             && p.horizonSettings[0]==q.horizonSettings[0] && p.horizonSettings[2]==q.horizonSettings[2]
+            && p.horizonSettings[3]==q.horizonSettings[3]
             && !memcmp(p.orbitDetail,q.orbitDetail,sizeof p.orbitDetail)
             && !memcmp(p.replayShells,q.replayShells,3*sizeof(float));
     }
@@ -1194,6 +1225,9 @@ struct Renderer {
         int warpDivisor=(divisor==1 || divisor==2 || divisor==4 || divisor==8 || divisor==16 || divisor==32)
             ? int(divisor) : 0;
         if (request && earth && earth->replayMode) {
+            // Replay also frees the upper bound. Legacy clients send a
+            // positive height, while new clients tag optical depth as -1..-2.
+            p.horizonSettings[3]=p.layer[1]<=-1.f && p.layer[1]>=-2.f ? -1.f-p.layer[1] : .5f;
             // Fixed coordinates for the integrator and light volume, not
             // cloud boundaries. Preserve their calibration on each planet.
             // Weather supplies the actual local condensation level and depth.
@@ -1317,7 +1351,7 @@ struct Renderer {
             p.replayShells[2]=custom ? a[2][3] : (small ? 22000.f : 12500.f);
         }
         if (!request || !filter || !buildSky.p || eye[3]<6300000 || eye[3]>6450000)
-            p.horizonSettings[1]=0;
+            p.horizonSettings[1]=p.horizonSettings[2]=0;
         else {
             float u=fminf(1.f,fmaxf(0.f,(altitude-1500.f)/4500.f));
             p.horizonSettings[1]=p.horizonSettings[2]*u*u*(3.f-2.f*u)*(1.f-p.orbit[0]);
@@ -1507,6 +1541,7 @@ struct Renderer {
         // Do not freeze a preview while the two full maps are still filling.
         bool still=paused && filter && age && (!request || !earth->replayV2 || nxtMix==1.f) &&
             !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
+            !memcmp(p.horizonSettings,previous.horizonSettings,sizeof p.horizonSettings) &&
             (!request || (!previewEarth && request->time==earth->schedule.previous &&
                           (earth->replayMode || p.orbit[1]==previous.orbit[1]) && flightDeltaMag==0.f));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
@@ -1675,7 +1710,8 @@ struct Renderer {
             for (int i=0;i<2;i++)
                 if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
         }
-        if (p.horizonSettings[1]>0) {
+        if (p.horizonSettings[2]>0) {
+            if (!prepareCloudTransmission(p.horizonSettings[3])) return false;
             if (!skyView.read.p && !skyView.create(device.p,65,193,DXGI_FORMAT_R16G16B16A16_FLOAT))
                 return false;
             if (!reuse) {
@@ -1689,6 +1725,7 @@ struct Renderer {
                 ctx->OMSetRenderTargets(0,nullptr,nullptr);
             }
             ctx->PSSetShaderResources(28,1,&skyView.read.p);
+            ctx->PSSetShaderResources(29,1,&cloudTransmission.p);
         }
         // Reuse both advected regional masks across the flight and lighting
         // probes in this frame. A failed allocation keeps the direct path.
@@ -1968,7 +2005,8 @@ API void* SetupEarthFile(ID3D11Resource* anchor,const void* bytes,const char* sr
     auto* candidate=new (memory) EarthProvider;
     Ref<ID3D11Device> device;
     anchor->GetDevice(&device.p);
-    if (!candidate->initFile(device.p,path) || !setup(anchor,bytes,src,candidate)) {
+    bool softMix=strstr(src,"#define ASVC_SOFT_MIX 1")!=nullptr;
+    if (!candidate->initFile(device.p,path,softMix) || !setup(anchor,bytes,src,candidate)) {
         candidate->~EarthProvider();
         free(memory);
         return nullptr;

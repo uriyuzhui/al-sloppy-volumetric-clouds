@@ -29,6 +29,26 @@ struct FlightAtmosphere {
         o3=clamp01(1-fabs(h-25)/15);
     }
 
+    // A finite chord between camera and cloud. Sample the curved altitude
+    // along it once at load time, independent of sunlight and weather.
+    static double cloudOpticalDepth(double radius,double camera,double cloud,double range) {
+        const double start=sq(radius+camera), end=sq(radius+cloud);
+        const double u=clamp01((camera-14)/2);
+        const double dust=mie*(1-u*u*(3-2*u));
+        double sum=0;
+        for (int i=0;i<96;i++) {
+            double t=(i+.5)/96;
+            double h=fmax(0.,root(mix(start,end,t)-t*(1-t)*sq(range))-radius);
+            sum+=.01356*exp(-h/8.)+dust*exp(-h/1.2);
+        }
+        return range*sum/96;
+    }
+
+    static double cloudTransmissionAt(double depth,double camera,double lowScale) {
+        double u=clamp01((camera-4)/5.5);
+        return exp(-depth*mix(lowScale,1.,u*u*(3-2*u)));
+    }
+
     // Solar optical paths are shared by all cameras at the same body radius.
     // Put extra samples near the ground and near the solar horizon.
     void prepare(double radius) {
