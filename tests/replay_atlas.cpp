@@ -391,7 +391,7 @@ int main(int argc, char** argv) {
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
-    bool zoomContinuity = false;
+    bool zoomContinuity = false, horizonDescent = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -423,6 +423,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
+        else if (!strcmp(argv[ai], "--horizon-descent")) { morphology = horizonDescent = true; }
         else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
         else if (!strcmp(argv[ai], "--rss-decks")) { morphology = compareDecks = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
@@ -740,6 +741,65 @@ int main(int argc, char** argv) {
             }
             EXPECT(clouds && shadows && leaks==0);
             free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
+        if (horizonDescent) {
+            // Low sun, looking north from south of the Cape. Track the sea
+            // tangent at the pixel pitch of a 1440p, 60 degree flight view.
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=2560, h=384;
+            ut=909976;
+            y=.57735027f*h/1440.f; x=y*w/h;
+            const float bg[]={.33f,.49f,.63f,1};
+            snprintf(out,sizeof out,"%s/warm.rgba",outDir);
+            EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,64,out));
+            int last[32][512]={}, prev[32][512]={};
+            int flashes=0, peak=0;
+            double contrast=0, detail=0;
+            for (int i=0;i<65;i++) {
+                float alt=35000-350*i;
+                Params p=pose(alt,-acosf(radius/(radius+alt))*57.29578f,0);
+                p.camera[1]=-112000;
+                p.sun[0]=.085f; p.sun[1]=-.47f; p.sun[2]=sqrtf(1-.085f*.085f-.47f*.47f);
+                p.style[1]=48; p.options[0]=2;
+                p.effects[2]=8; p.effects[3]=.03f;
+                snprintf(out,sizeof out,"%s/descent_%02d.rgba",outDir,i);
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,0,out,&ms,bg));
+                if (i<15) continue;
+                EXPECT(renderer.previous.orbit[2]==2);
+                auto pixels=(unsigned char*)loadFile(out);
+                // Pool one 2x2 refresh cell in output space. Compare each
+                // frame with its two neighbours to suppress linear motion.
+                for (int u=0;u<512;u++) {
+                    int lo=255*16, hi=0;
+                    for (int v=0;v<32;v++) {
+                        int b=0;
+                        for (int j=0;j<4;j++) for (int k=0;k<4;k++)
+                            b+=pixels[4*((128+4*v+j)*w+256+4*u+k)+2];
+                        if (i>=17) {
+                            int delta=abs(2*last[v][u]-prev[v][u]-b);
+                            if (delta>peak) peak=delta;
+                            if (delta>10*32) flashes++;
+                        }
+                        prev[v][u]=last[v][u]; last[v][u]=b;
+                        if (v>=10 && v<22) {
+                            if (b<lo) lo=b;
+                            if (b>hi) hi=b;
+                            // Check structure across the bank as well. A
+                            // smooth sky gradient alone has vertical contrast.
+                            if (u>=52 && u<168) detail+=abs(b-last[v][u-4]);
+                        }
+                    }
+                    if (u>=48 && u<168) contrast+=hi-lo;
+                }
+                free(pixels);
+            }
+            contrast/=50*120*16;
+            detail/=50*12*116*16;
+            printf("Cape descent: %d flashes, peak %.2f, bank contrast %.2f, detail %.2f / 255\n",
+                   flashes,peak/32.,contrast,detail);
+            free(src); free(snap); free(shader); free(noise);
+            EXPECT(flashes<250 && peak<30*32 && contrast<35 && detail>.5);
             return 0;
         }
         if (zoomContinuity) {

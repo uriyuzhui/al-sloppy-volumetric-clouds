@@ -939,6 +939,35 @@ to 6 km and out during the orbital handoff. The solar disc stays with
 the scene. Use `--no-horizon-scattering` to test `horizonScattering = 0`.
 Check for double haze with Scatterer before judging the in-game result.
 
+During descent the camera can be close to the shell while the visible
+cloud is still hundreds of kilometres away. For shallow RSS flight views,
+estimate optical depth to the cloud using the density at the eye, midpoint
+and cloud. Use the resulting loss of contrast to blend toward the view
+table's sky colour. This approximation uses green Rayleigh extinction for
+all three channels. It leaves opacity and the ground shadow mask alone.
+The additional blend starts at 65 km range and follows the scattering
+control. During 2×2 updates, freshly traced pixels on shallow rays blend
+with the existing depth-aware neighbourhood estimate. This starts beyond
+120 km at a trace footprint above 90 m. Nearby clouds and narrow views
+with smaller footprints keep the original samples.
+
+To check the Cape descent in isolation, run the optional annual replay test.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --horizon-descent --out-dir .build/runs/descent/check --shader-cache .build/shader_cache
+```
+
+The 65 frames descend 350 m per frame under low sun at fixed weather time.
+The 2560×384 strip follows the sea tangent at the central pixel pitch of
+a 60° 1440p view, with divisor 2 and 48 steps. Inspect the left bank and
+the separated clouds in the centre. The test pools blue values in 4×4
+output blocks. It counts deviations over 10/255 from the average of the
+adjacent frames and measures vertical contrast across the left bank.
+It also checks horizontal differences over 16 pixels to guard against
+erasing the bank entirely.
+Real motion contributes to this measure. Compare the same trajectory and
+inspect the images for disappearing features or trails.
+
 Use `--horizon-fade 0.61` for the default maximum opacity **loss**.
 Zero preserves all cloud opacity. In replay flight the default fade ramps in over the first 20 km above
 the cloud ceiling. It depends on both cloud entry distance (95–330 km)
