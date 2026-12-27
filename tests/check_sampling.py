@@ -1,4 +1,4 @@
-"""Compare render.exe --sampling sequences or replay_atlas.exe --cu-replay views."""
+"""Compare render.exe --sampling sequences or replay_atlas.exe cumulus views."""
 from pathlib import Path
 import argparse
 import sys
@@ -47,17 +47,23 @@ def previous_pixels(scene, tick):
     return np.broadcast_arrays(359.5-(s+v*c)*focal, 639.5+u*focal)
 
 
-def cumulus_rows(folder):
-    # At this fixed camera, the red channel separates cloud from blue sky.
-    # Pool across 12 pixels, then measure vertical reversals over six rows.
+def cumulus_rows(folder, field=False):
+    # These crops are tied to the 960x540 Kerbin cameras in replay_atlas.
+    # Pool narrow columns, then measure vertical reversals over six rows.
     # A smooth ramp contributes zero, even across a strong silhouette.
     from PIL import Image
-    for name in ('sparse', 'scattered', 'mixed', 'mixed-flight'):
+    if field:
+        views = ('road', 'elevated', 'over', 'north', 'south')
+        crop, width = np.s_[205:280, 60:300], 10
+    else:
+        views = ('sparse', 'scattered', 'mixed', 'mixed-flight')
+        crop, width = np.s_[235:330, 222:738], 12
+    for name in views:
         data = np.fromfile(folder / (name + '.rgba'), dtype='u1').reshape(540, 960, 4)
         Image.fromarray(data[:, :, :3]).save(folder / (name + '.png'))
-        if name == 'sparse':
-            red = data[235:330, 222:738, 0]
-            rows = red.reshape(len(red), -1, 12).mean(2)
+        if name == views[0]:
+            red = data[crop][:, :, 0]
+            rows = red.reshape(len(red), -1, width).mean(2)
             left = rows[3:-3] - rows[:-6]
             right = rows[6:] - rows[3:-3]
             reversal = (abs(left) + abs(right) - abs(left + right)) * .5
@@ -70,13 +76,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('captures', type=Path, nargs='?', default=Path('.build'))
     ap.add_argument('--reference', type=Path, help='baseline capture directory')
-    ap.add_argument('--cu-replay', action='store_true',
+    cu = ap.add_mutually_exclusive_group()
+    cu.add_argument('--cu-replay', action='store_true',
                     help='save 960x540 replay PNGs and measure stripes under the sparse cloud')
+    cu.add_argument('--cu-field', action='store_true',
+                    help='save 960x540 field PNGs and measure stripes in the road view')
     args = ap.parse_args()
-    if args.cu_replay:
+    if args.cu_replay or args.cu_field:
         if args.reference:
-            cumulus_rows(args.reference)
-        cumulus_rows(args.captures)
+            cumulus_rows(args.reference, args.cu_field)
+        cumulus_rows(args.captures, args.cu_field)
         return
     print('scene mode frame mae bias band99 contour95 edge temporal99')
     for scene in ('zoom_mid', 'fov_high', 'rotate_pitch'):

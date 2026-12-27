@@ -3538,16 +3538,35 @@ Result Volume(Raster r) {
         FlightWeather curve = 0;
         [branch] if (weatherBlend>0)
             curve = weatherBlend*(weather(p+d*(.5*(ta+tb))) - .5*(wa+wb));
+        float cuCrossing = 0;
+#if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS) && !defined(ASVC_TOWER_FIXTURE)
+        // A rising ray can miss the entire base of a nearby thermal.
+        // Subdivide only across the low layer. Fade out toward the
+        // horizon and in distant or mixed weather.
+        float cuDepth = max(.05,max(wa[1].x,wb[1].x));
+        float cuBase = max(wa[0].z,wb[0].z);
+        float cuWeight = max(wa[2].w,wb[2].w);
+        if (mayLow && cuWeight>0 && slope>0 && t<12000*style.x) {
+            cuCrossing = cuWeight*smoothstep(0,.12,slope)*(1-smoothstep(6500,12000,t/style.x))
+                       * (1-smoothstep(.92*cuDepth,1.53*cuDepth,hMin-cuBase));
+            float rise = (hMax-hMin)/cuDepth;
+            float probes = max(rise*16,stride/(250*style.x));
+            samples = max(samples,min(6,(int)ceil(cuCrossing*probes)));
+        }
+#endif
         float ds = stride/samples;
+        float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
+        offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
+        // Restore full jitter on coarse cumulus crossings. Keep the same
+        // offset for clear intervals and for the cloud entry bracket.
+        offset = lerp(offset,phase,cuCrossing*smoothstep(70,150,ds/style.x));
 #ifdef ASVC_REPLAY
         // The midpoint correction is nonnegative in weight. Bound it separately
         // so the clear test covers every subprobe, including the far end.
         [branch] if (wa[0].x==0 && wb[0].x==0 && curve[0].x<=0 &&
                      max(wa[0].w,wb[0].w)+max(0,curve[0].w)<.53999) {
-            float u = lerp(.5,phase,smoothstep(35,160,ds/style.x));
-            u = lerp(u,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
             // Preserve the actual last probe for entry refinement, not the cell end.
-            prevT = t+((samples-1)+u)*ds;
+            prevT = t+((samples-1)+offset)*ds;
             prevEmpty = true;
             t = next;
             idx++;
@@ -3559,8 +3578,6 @@ Result Volume(Raster r) {
         float stepEnd = next;
         bool split = false;
         [loop] for (int j=0;j<samples;j++) {
-            float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
-            offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
             float sampleT = t+(j+offset)*ds;
             float cellEnd = t+(j+1)*ds;
             float3 q = p+d*sampleT;

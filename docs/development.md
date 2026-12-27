@@ -191,6 +191,14 @@ Using the Earth angular frequency on the smaller body produces 60 m
 noise texels between weather anchors hundreds of metres apart. Changing the
 anchor positions from ray to ray can then stripe the cloud bases.
 
+Even with smooth weather, a rising ray can skip the thin transition at
+the bottom of a shallow cumulus. The camera march uses the fraction of
+the local layer crossed and the distance along the ray to request up to
+six density probes per nearby interval. Existing higher probe counts
+still take precedence. Coarse crossings also use more of the available
+blue-noise jitter. The outer step budget stays fixed. Actual sampling
+cost can increase for ground views.
+
 To reproduce this issue, compare `sparse.rgba` and `mixed.rgba` from
 the following first-frame views before and after a sampling change.
 The harness also writes `scattered.rgba` and `mixed-flight.rgba`.
@@ -205,6 +213,16 @@ The second command exports PNGs and measures vertical brightness
 reversals in the sparse underside crop. Use `--reference DIR` with the
 previous captures to compare both runs. Inspect the PNGs and the
 reported cloud footprint because losing a cloud can also reduce banding.
+
+For the controlled ground view, use the synthetic cumulus field. The
+second crop covers the wisp on the left of `road.png`. Keep the Kerbin
+camera and 960 × 540 resolution fixed for these measurements.
+
+```powershell
+python tests/isolated_clouds.py --case cumulus --output .build/runs/cu-sampling
+.build/replay_atlas.exe .build/runs/cu-sampling/cumulus.asvr cu --kerbin --cu-field --software --steps 32 --divisor 1 --res 960x540 --out-dir .build/runs/cu-field --shader-cache .build/shader_cache
+python tests/check_sampling.py --cu-field .build/runs/cu-field
+```
 
 Run `python tests/isolated_clouds.py --render --body kerbin --case cu-sparse --case cumulus --case cu-developing`.
 Alongside the usual views, these cases produce three vertical views
