@@ -106,6 +106,7 @@ def build(args):
     if NOISE.stat().st_size != 128**3*4:
         raise SystemExit('Unexpected volume size')
     if args.test or args.uhd:
+        subprocess.run([sys.executable,'tests/check_shader_loading.py'],check=True)
         test = CACHE/'render.exe'
         subprocess.run([*compiler(),'tests/render.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
         prune_build_temps()
@@ -165,7 +166,7 @@ def build(args):
                'tools/weather/calibrate.py','tools/weather/spectrum.py','tests/climate.py',
                'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py','tests/check_sequence.py',
                'tests/check_sampling.py','tests/replay_atlas.cpp','native/flight_atmosphere.h',
-               'tests/check_consistency.py',
+               'tests/check_consistency.py','tests/check_shader_loading.py',
                'tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
                'tests/check_advection.py','tests/check_semantics.py','tests/panels.py','tests/compare_cape.py',
                'tests/profile_cape.py','tests/morphology.py','tests/isolated_clouds.py','tests/single_cumulus.hlsl',

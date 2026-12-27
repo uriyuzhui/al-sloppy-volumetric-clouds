@@ -41,6 +41,25 @@ python build.py --ksp "C:\Kerbal Space Program" --sync-gamedata
 
 Pass `--assets-only` to reuse already-compiled `.build/asvc-native.dll` and `.build/asvc.dll`. The unpacked release tree is written to `dist/GameData/`.
 
+## Shader loading
+
+`ShaderLoader` appends a KSP loading step so the patched home-world selection and
+the active shader defines are available. A worker calls `PrepareReplayShaders`
+with the same source used by `SetupEarthFile`. The progress callback runs only
+on cache misses. The count is the current pass in the whole set, including
+cached passes. Each pass has a different compile cost.
+
+The menu consumes the prepared bytecode once, even if the disk cache could
+not be written. Unity texture access and D3D11 resource creation stay on the
+main thread. The release ZIP excludes the runtime `PluginData/shader_cache`.
+
+After building, run `python tests/check_shader_loading.py` for a fast cache
+and progress check. It also runs under `build.py --test`. For an end-to-end
+check, start an isolated install with an empty shader cache. Look for the
+ASVC pass count and advancing elapsed time in KSP's loading bar. Confirm
+that the menu renders clouds and that a second launch skips the compile
+message. The standalone build validation uses different shader variants.
+
 ## `.build/` bootstrap reference
 
 `.build/` is git-ignored. Here is how each expected file or folder is created:

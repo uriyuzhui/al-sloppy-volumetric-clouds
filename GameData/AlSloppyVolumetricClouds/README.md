@@ -19,6 +19,8 @@ ASVC runs on **64-bit Windows with Direct3D 11**. Close KSP before installing.
 
 Install ASVC through CKAN once listed, or download the **asvc release ZIP** from [Releases](https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/releases) and merge its `GameData` into your KSP folder. This single package includes the renderer and weather. GitHub source downloads omit the weather archive.
 
+**First launch** can take several extra minutes. When KSP shows **ASVC - Compiling shaders**, the counter tracks shader passes. Some passes take much longer than others. ASVC caches the results in `PluginData/shader_cache` and reuses them until the shaders or their compile settings change.
+
 On first launch ASVC creates `GameData/AlSloppyVolumetricClouds/PluginData/settings.cfg` from `settings.cfg.default`. It imports edits from legacy `home.cfg` and `rss.cfg`, comparing each with its old `_default.cfg` when available. Shared values and BALANCED quality come from the active planet. Keep a backup of old files when upgrading.
 
 Updates replace the template and leave your settings alone. New fields inherit template values. To reset, close KSP and copy the template over `settings.cfg`.

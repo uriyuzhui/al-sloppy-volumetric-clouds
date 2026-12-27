@@ -27,6 +27,9 @@ namespace asvc
         internal static ExhaustProc SubmitExhaust;
         internal delegate int ParticleProc(int id, IntPtr black, IntPtr white);
         internal static ParticleProc SubmitParticles;
+        internal delegate void CompileProgress(int index, int total);
+        internal delegate int PrepareProc(string shader, CompileProgress progress);
+        internal static PrepareProc PrepareReplayShaders;
         internal delegate int ReloadProc(string shader);
         internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise, string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
         internal delegate int OrbitDetailProc(float[] edges, int count);
@@ -47,6 +50,7 @@ namespace asvc
         {
             IntPtr dll = LoadLibraryW(path);
             if (dll == IntPtr.Zero) throw new IOException("Could not load " + path);
+            PrepareReplayShaders = Bind<PrepareProc>(dll,"PrepareReplayShaders");
             Reload = Bind<ReloadProc>(dll,"Reload");
             BindFlare = Bind<FlareProc>(dll,"BindFlare");
             SubmitExhaust = Bind<ExhaustProc>(dll,"SubmitExhaust");
@@ -122,6 +126,144 @@ namespace asvc
         }
     }
 
+    // Read once, after ModuleManager has selected the home world. Keep the exact
+    // source (including experimental defines) for the handoff to the menu.
+    internal sealed class Startup
+    {
+        internal readonly string shaderPath, configPath, archive, source;
+        internal readonly DateTime shaderTime;
+        internal readonly bool rss;
+        internal readonly SettingsFile defaults;
+        internal readonly Dictionary<string,string> data;
+        internal readonly Profile profile;
+        internal readonly byte[] noise;
+
+        internal Startup()
+        {
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11 ||
+                IntPtr.Size != 8 || !SystemInfo.usesReversedZBuffer ||
+                Application.platform != RuntimePlatform.WindowsPlayer)
+                throw new NotSupportedException("Requires Windows x64 D3D11 and reversed Z");
+            string directory = Path.Combine(KSPUtil.ApplicationRootPath,"GameData/AlSloppyVolumetricClouds/PluginData");
+            shaderPath = Path.Combine(directory,"asvc.hlsl");
+            // ModuleManager selects the planet before the main menu.
+            ConfigNode[] selectors = GameDatabase.Instance.GetConfigNodes("ASVC_SELECTION");
+            string selected = selectors.Length == 0 ? "Kerbin" : selectors[0].GetValue("profile");
+            if (selected != "Kerbin" && selected != "Earth")
+                throw new InvalidDataException("Invalid ASVC_SELECTION profile");
+            configPath = Path.Combine(directory,"settings.cfg");
+            Debug.Log("[asvc] Selected profile " + selected);
+            rss = selected == "Earth";
+            Native.Load(Path.Combine(directory,"asvc64.d3d11"));
+            defaults=new SettingsFile(File.ReadAllText(configPath+".default"));
+            data=SettingsFile.Open(configPath,defaults,rss).WithDefaults(defaults);
+            profile=new Profile(data,rss);
+            shaderTime=File.GetLastWriteTimeUtc(shaderPath);
+            source=EarthSource(shaderPath,profile.replayDefines);
+            noise=File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
+            if (noise.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
+            archive=Path.Combine(directory,"Weather",profile.weatherFile);
+            if (!File.Exists(archive) && profile.weatherFile==defaults.Values[SettingsFile.Archive])
+                archive=Path.Combine(directory,"earth.bin");
+            if (!File.Exists(archive)) throw new FileNotFoundException("Missing PluginData/Weather/"+profile.weatherFile);
+        }
+
+        internal static string EarthSource(string path,string defines)
+        {
+            return "#define ASVC_EARTH 1\n"+defines+File.ReadAllText(path);
+        }
+    }
+
+    [KSPAddon(KSPAddon.Startup.Instantly, true)]
+    public sealed class ShaderLoader : LoadingSystem
+    {
+        static Startup startup;
+        static Exception failure;
+        volatile bool done;
+        volatile int current;
+        int total, compiled;
+        float started;
+        int lastIndex, lastSecond;
+        string title;
+        bool reported;
+
+        void Awake()
+        {
+            var screen=LoadingScreen.Instance;
+            if (screen!=null) screen.loaders.Add(this);
+            else Debug.LogWarning("[asvc] No loading screen. Preparing shaders at the main menu.");
+        }
+
+        public override void StartLoad()
+        {
+            started=Time.realtimeSinceStartup;
+            try {
+                startup=new Startup();
+                new System.Threading.Thread(Prepare) { IsBackground=true }.Start();
+            } catch (Exception ex) {
+                failure=ex;
+                done=true;
+            }
+        }
+
+        void Prepare()
+        {
+            try {
+                if (Native.PrepareReplayShaders(startup.source,OnCompile)==0)
+                    failure=new InvalidOperationException(Native.Report());
+            } catch (Exception ex) {
+                failure=ex;
+            } finally {
+                done=true;
+            }
+        }
+
+        void OnCompile(int index,int count)
+        {
+            ++compiled;
+            total=count;
+            current=index;
+        }
+
+        public override bool IsReady()
+        {
+            if (!done) return false;
+            if (!reported && failure==null) {
+                reported=true;
+                Debug.Log("[asvc] Cloud shaders ready. Compiled "+compiled+" in "+
+                    (Time.realtimeSinceStartup-started).ToString("F2")+" s.");
+            }
+            return true;
+        }
+
+        public override float ProgressFraction()
+        {
+            int index=current;
+            return done ? 1f : index==0 ? 0f : (index-1f)/total;
+        }
+
+        public override string ProgressTitle()
+        {
+            int index=current;
+            if (index==0) return "ASVC - Loading cloud shaders";
+            int elapsed=(int)(Time.realtimeSinceStartup-started);
+            if (index!=lastIndex || elapsed!=lastSecond) {
+                lastIndex=index;
+                lastSecond=elapsed;
+                title="ASVC - Compiling shaders ("+index+"/"+total+") ("+elapsed+"s). This can take several minutes first time.";
+            }
+            return title;
+        }
+
+        internal static Startup TakeStartup()
+        {
+            Startup result=startup;
+            startup=null;
+            if (failure!=null) throw new InvalidOperationException("ASVC startup failed. "+failure.Message,failure);
+            return result ?? new Startup();
+        }
+    }
+
     [KSPAddon(KSPAddon.Startup.MainMenu, true)]
     public sealed class Sky : MonoBehaviour
     {
@@ -135,7 +277,7 @@ namespace asvc
         readonly float[] menuAxes = new float[12];
         bool menuAxesReady;
         readonly HashSet<int> seen = new HashSet<int>();
-        string directory, shaderPath, configPath, status;
+        string shaderPath, configPath, status;
         DateTime shaderTime;
         Profile profile;
         IntPtr render;
@@ -181,34 +323,18 @@ namespace asvc
             DontDestroyOnLoad(gameObject);
             try
             {
-                if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11 ||
-                    IntPtr.Size != 8 || !SystemInfo.usesReversedZBuffer ||
-                    Application.platform != RuntimePlatform.WindowsPlayer)
-                    throw new NotSupportedException("Requires Windows x64 D3D11 and reversed Z");
-                directory = Path.Combine(KSPUtil.ApplicationRootPath,"GameData/AlSloppyVolumetricClouds/PluginData");
-                shaderPath = Path.Combine(directory,"asvc.hlsl");
-                // ModuleManager selects the planet before the main menu.
-                ConfigNode[] selectors = GameDatabase.Instance.GetConfigNodes("ASVC_SELECTION");
-                string selected = selectors.Length == 0 ? "Kerbin" : selectors[0].GetValue("profile");
-                if (selected != "Kerbin" && selected != "Earth")
-                    throw new InvalidDataException("Invalid ASVC_SELECTION profile");
-                configPath = Path.Combine(directory,"settings.cfg");
-                Debug.Log(Prefix + "Selected profile " + selected);
-                rss = selected == "Earth";
+                Startup startup=ShaderLoader.TakeStartup();
+                shaderPath=startup.shaderPath;
+                shaderTime=startup.shaderTime;
+                configPath=startup.configPath;
+                rss=startup.rss;
                 if (rss) auroraAltitude=EarthAuroraAltitude();
-                shaderTime = File.GetLastWriteTimeUtc(shaderPath);
-                Native.Load(Path.Combine(directory,"asvc64.d3d11"));
-                LoadPanel();
+                defaults=startup.defaults;
+                InstallProfile(startup.data,startup.profile);
                 startupDefines=profile.replayDefines;
-                byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
-                if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
-                IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
                 startupFile=profile.weatherFile;
-                string archive=Path.Combine(directory,"Weather",startupFile);
-                if (!File.Exists(archive) && startupFile==defaults.Values[SettingsFile.Archive])
-                    archive=Path.Combine(directory,"earth.bin");
-                if (!File.Exists(archive)) throw new FileNotFoundException("Missing PluginData/Weather/"+startupFile);
-                render=Native.SetupEarthFile(anchor,bytes,EarthSource(),archive);
+                IntPtr anchor=Texture2D.whiteTexture.GetNativeTexturePtr();
+                render=Native.SetupEarthFile(anchor,startup.noise,startup.source,startup.archive);
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
@@ -223,10 +349,6 @@ namespace asvc
         }
 
         string startupDefines, startupFile, startupError;
-        string EarthSource()
-        {
-            return "#define ASVC_EARTH 1\n"+startupDefines+File.ReadAllText(shaderPath);
-        }
 
         void SetPausedRendering(bool value)
         {
@@ -286,7 +408,7 @@ namespace asvc
                 if (time != shaderTime)
                 {
                     shaderTime = time;
-                    if (Native.Reload(EarthSource()) == 0)
+                    if (Native.Reload(Startup.EarthSource(shaderPath,startupDefines)) == 0)
                         Debug.LogError(Prefix + Native.Report());
                     else Debug.Log(Prefix + "Updated shaders");
                 }
@@ -341,14 +463,6 @@ namespace asvc
         string lastPreset="BALANCED";
         readonly HashSet<string> expanded=new HashSet<string>{"QUALITY"};
         static readonly string[] Groups={"QUALITY","GENERAL","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
-
-        void LoadPanel()
-        {
-            defaults=new SettingsFile(File.ReadAllText(configPath+".default"));
-            var disk=SettingsFile.Open(configPath,defaults,rss);
-            var data=disk.WithDefaults(defaults);
-            InstallProfile(data,new Profile(data,rss));
-        }
 
         void InstallProfile(Dictionary<string,string> data,Profile next)
         {
