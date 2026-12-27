@@ -65,7 +65,7 @@ The included `PluginData/Weather/era5_1962_1963.asvr` contains 1,460 six-hourly 
 
 `horizonFade` sets the maximum fraction of cloud opacity removed near the flight horizon. The default of `0.61` leaves 39% at maximum fade. Use `0` to keep all cloud opacity or `1` for full fade. Surface shadows fade separately. On RSS, `horizonScattering = 1` adds an atmospheric band based on altitude and sun direction. Set it to `0` to compare with Scatterer alone. Both controls work with **Apply (Reload)**.
 
-`overcastClosure` sets how strongly stable low decks fill gaps in flight. The default is `0.6` on both planets. Try `0` for more openings or `1` for a denser sheet. Use **Apply (Reload)** after editing. The setting leaves the orbital coverage maps unchanged.
+`overcastClosure` sets how strongly stable low decks fill gaps in flight. The default is `0` on both planets. Dense banks still join naturally. Increase it toward `1` for a more continuous sheet. Use **Apply (Reload)** after editing. The setting leaves the orbital coverage maps unchanged.
 
 Under **QUALITY**, each preset's `warpDivisors` sets the orbital cloud texture resolution at 10×, 100×, 1,000×, 10,000×, 100,000× and 1,000,000× or higher. Each value applies up to the next threshold. Below 10× the texture stays at full resolution. Use 1, 2, 4, 8, 16 or 32 to divide both dimensions of the 8192×4096 weather map. Larger divisors save GPU time and soften fine detail. An older shared list in **ORBIT DETAIL** applies to BALANCED until you save a list for that preset.
 

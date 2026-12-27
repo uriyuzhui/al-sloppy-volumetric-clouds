@@ -95,7 +95,7 @@ ASVC
         shadows = 0.5
 
         // Higher values fill more gaps in low overcast clouds in flight (0-1).
-        overcastClosure = 0.6
+        overcastClosure = 0.0
 
         // Higher values fade distant clouds near the horizon in flight (0-1).
         horizonFade = 0.61

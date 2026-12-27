@@ -1203,7 +1203,7 @@ struct Renderer {
             p.options[3]=small ? 8950.f : 12500.f;
             // In replay only, layer.z carries closed-deck strength. Old
             // clients still submit procedural coverage in [0,1]. Ignore it.
-            p.layer[2]=p.layer[2]<=-1.f && p.layer[2]>=-2.f ? -1.f-p.layer[2] : .6f;
+            p.layer[2]=p.layer[2]<=-1.f && p.layer[2]>=-2.f ? -1.f-p.layer[2] : 0.f;
             // Replay derives its phase from UT, leaving the submitted
             // phase free for live horizon controls. Legacy phases use
             // [-2*pi,2*pi], outside both tagged intervals.

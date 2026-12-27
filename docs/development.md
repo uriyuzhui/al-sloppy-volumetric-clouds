@@ -299,7 +299,9 @@ visual checks only. The harness rejects software benchmark runs.
   with `flank`, which looks across the edge of the deck.
 - Compare `closed-0`, `closed-0.6` and `closed-1` at the same pose.
   `--closure` on the harness also works with ordinary replay morphology views.
-  The default `overcastClosure = 0.6` strengthens the humid interior.
+  The default `overcastClosure = 0` keeps weather-driven continuity without
+  extra gap filling. Stable interiors can rise in broad, uneven patches.
+  Weaker margins taper toward the top and break into thinner wisps.
   Crown relief varies independently of the condensation level. The low
   orbital shell and its ground shadow use a single sample of the same
   advected bank, projected to 32% of its depth. The distant and grazing

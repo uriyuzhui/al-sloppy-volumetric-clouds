@@ -2138,25 +2138,64 @@ float bankMass(float4 w, float4 n, float4 group, float organized, float quiet) {
 }
 
 #ifdef ASVC_REPLAY
+// The early exits in sampleDensity and the march must include both
+// the clamped crown and the largest possible interior lift.
+static const float bankHeightLimit = 1.55 + .84;
+
 float bankCrown(float3 q, float3 pL, FlightWeather parcel, float4 n, float4 group) {
     float4 w = parcel[0];
     // Scale relief to the diagnosed thickness.
     float thickness = parcel[1].x;
     float cells = parcel[1].w;
     float reliefScale = 1-.55*parcel[1].y+.55*cells;
+    float liftCore = 0;
     // Move the crown independently of the condensation surface.
     float undulation = smoothstep(.42,.89,parcel[1].y)*smoothstep(.50,.86,w.x)
                      *(.71*(group.g-.5)+.32*(n.b-.5));
-    // Pin finer rolls to one radius across the column. A 3D field
-    // sampled at the moving top can split a billow into floating layers.
-    float rolls = smoothstep(.52,.91,parcel[1].y)*smoothstep(.52,.84,w.x);
+    // A partly closed bank can already have a smooth sheet interior.
+    // Lift broad, unevenly grouped lobes before it reaches full overcast.
+    float rolls = smoothstep(.23,.65,parcel[1].y)*smoothstep(.46,.79,w.x);
     [branch] if (rolls>0) {
+        // Anchor the whole column at one radius. The eight primary cells
+        // per noise tile give ~10 km spacing at Earth scale. Keep the
+        // frequency fixed so weather transitions don't move the pattern.
         float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x));
-        float4 peaks = noise3(anchor*1.68);
-        rolls *= .24+.82*smoothstep(.20,.72,.64*group.r+.36*n.b);
-        undulation += rolls*(.78*(peaks.g-.5)+.49*(peaks.r-.48));
+        float4 peaks = noise3(anchor*.35);
+        // Lift the interior on a longer scale than the rolls. Fade out
+        // before the exposed edge, preserving the original base and rim.
+        float core = smoothstep(.55,.92,w.x)*smoothstep(.46,.82,w.y)
+                   * smoothstep(.28,.70,parcel[1].y);
+        [branch] if (core>0) {
+            float4 broad = noise3(anchor*.105+.038*(peaks.bra-.5));
+            float swell = smoothstep(.27,.72,broad.g+.24*(broad.r-.48));
+            liftCore = .84*core*smoothstep(.22,.78,swell+.16*(peaks.g-.48));
+        }
+        float activity = smoothstep(.24,.75,.6*group.b+.4*n.b);
+        float lobes = smoothstep(.34,.77,peaks.g+.20*(peaks.r-.5))-.31;
+        float rise = (.51+.31*activity)*lobes+.31*(peaks.r-.48)+.24*(n.b-.5);
+        // Stretch the secondary billows and bend their paths with the
+        // parent lobes. Keep this field fixed through the column too.
+        float4 ridge = noise3(anchor*float3(2.38,1.49,2.08)+.20*(peaks.abr-.5));
+        float seam = abs(ridge.a-.5+.24*(ridge.r-.5));
+        float rib = smoothstep(.27,.68,ridge.g+.16*(ridge.r-.48));
+        float groove = 1-smoothstep(.018,.138,seam);
+        // Leave quiet pillows between the more sharply broken rolls.
+        float rough = smoothstep(.26,.68,.63*peaks.b+.37*group.r);
+        float detail = (.29+.44*rough)*(rib-.44-.38*(groove-.31));
+        // Short clusters of broad turrets grow out of the connected
+        // sheet. Let the smaller billows share one wide shoulder.
+        float cluster = smoothstep(.44,.65,peaks.a+.26*(peaks.r-.48));
+        float4 puff = noise3(anchor*.93+.096*(peaks.bra-.5));
+        float shoulder = smoothstep(.27,.71,puff.g+.19*(puff.r-.48));
+        float bud = smoothstep(.33,.78,ridge.g+.24*(puff.b-.5));
+        float domes = cluster*(.36+.64*shoulder)*(.49*shoulder+.31*bud);
+        // Ease the upper end so strong shoulders retain their relief.
+        float relief = .85*rise+detail*(1-.53*cluster)+domes;
+        float positive = max(0,relief-.21);
+        undulation += rolls*(relief-positive+positive/(1+1.76*positive));
     }
     float crown = thickness*clamp(1+(.72*(group.a-.5)+.55*(n.r-.48))*reliefScale+undulation,.62,1.55);
+    crown += thickness*liftCore;
     crown *= 1+.42*cells*smoothstep(.12,.55,parcel[1].z);
     return crown;
 }
@@ -2169,6 +2208,45 @@ float bankClosure(FlightWeather parcel, float4 n, float4 group) {
                         *smoothstep(.48,.80,w.y);
     return max(stratus*continuity,layer.z*interiorSheet);
 }
+
+// Return the retained thickness, crown retreat and upper edge taper.
+float3 bankEdge(float3 q, float3 pL, FlightWeather parcel, inout float4 n, float4 group, float organized, float quiet) {
+    float4 w = parcel[0];
+    // Use the intact bank to keep the new margin out of humid interiors.
+    float strength = smoothstep(.38,.78,w.y)*smoothstep(.23,.53,w.x);
+    float massBase = bankMass(w,n,group,organized,quiet);
+    float margin = strength*(1-smoothstep(.06,.27,massBase));
+    // Trace short forks on selected edges. Keep long clearings open.
+    float web = 1-smoothstep(.02,.14,abs(n.a-.5+.22*(group.g-.46)));
+    float arm = web*smoothstep(.47,.74,n.b+.11*(group.a-.5));
+    float contour = .14*(n.a-.5)+.13*(n.b-.5)+.075*(n.g-.48);
+    float variation = margin*(contour+.13*arm-.014);
+    n.r += variation;
+    // Keep the humid sheet connected. In weaker columns let the
+    // shoulder narrow gradually, then feather the outermost fringe.
+    float shelter = smoothstep(.60,.84,w.x)*smoothstep(.48,.82,parcel[1].y);
+    float rim = margin*(1-smoothstep(.015,.235,massBase+variation));
+    float thinning = 1-rim*(.20+.26*(1-shelter));
+    // Keep the regional footprint and the condensation surface. Let
+    // exposed tops recede into the bank independently of base density.
+    float edge = smoothstep(.32,.73,w.y)*(1-smoothstep(.52,.94,w.x));
+    [branch] if (edge>0) {
+        float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x));
+        float4 tufts = noise3(anchor*4.7+.18*(n.abr-.5));
+        float folds = .72*(tufts.g-.5)+.47*(tufts.r-.48)+.30*(tufts.a-.5);
+        float notch = 1-smoothstep(.12,.61,folds+.31);
+        float exposure = 1-smoothstep(.41,.83,w.x+.26*(massBase-.20));
+        // Erode the tallest part of the boundary while letting isolated
+        // crests come through. The same factors drive the orbital column.
+        float cut = edge*lerp(.28*exposure,.98,notch);
+        // The upper part needs more horizontal support than the base.
+        // Let broad lobes hold onto their height in the transition.
+        float bevel = edge*(1-smoothstep(.10,.47,massBase+variation+.22*folds));
+        return float3(thinning,cut,bevel);
+    }
+    return float3(thinning,0,0);
+}
+
 #endif
 
 float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout Cell cell, float cone) {
@@ -2203,7 +2281,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     hasMid = hasMid && abs(h-midCentre) < .341;
 #endif
 #ifdef ASVC_REPLAY
-    hasLow = hasLow && hLow < 1.55*(1+.42*parcel[1].w)*parcel[1].x;
+    hasLow = hasLow && hLow < bankHeightLimit*(1+.42*parcel[1].w)*parcel[1].x;
 #else
     // moistRate >= 4.6, so moistRate-capRate >= 2+1.3*w.y.
     // The parcel noise is <= 1 and crown amplification is capped at 1.35.
@@ -2281,6 +2359,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float stem, organized, quiet;
     bankFields(q,pL,h,w,n,group,stem,organized,quiet);
 #ifdef ASVC_REPLAY
+    float3 bankScale = bankEdge(q,pL,parcel,n,group,organized,quiet);
     float crown = bankCrown(q,pL,parcel,n,group);
 #else
     // Approximate neutral buoyancy in the capping layer. A colder
@@ -2336,14 +2415,27 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         crown -= span*.57*stableE*marginE;
     }
 #endif
+#ifdef ASVC_REPLAY
+    // Fade the parcels that are becoming too thin to sample reliably.
+    // Keep the original depth as a strict upper bound.
+    float bankDepth = max(0,crown-bottom)*bankScale.x;
+    float retreat = bankScale.y;
+    float remaining = bankDepth*(1-retreat);
+    float fringeOpacity = saturate(remaining/min(.045,max(.001,bankDepth)));
+    crown = bottom+max(remaining,min(bankDepth,.045));
+#endif
     if (h<=bottom || h>=crown || crown<=bottom+.025) return tower;
 #ifdef ASVC_REPLAY
     // Broad humid interiors can use a single vertical density profile.
     // Keep full erosion on broken banks, towers and the edges of openings.
     float solid = bankClosure(parcel,n,group);
+    float bankWeight = (1-weight)*bankScale.x*(1-.65*retreat)*fringeOpacity;
     float u = (h-bottom)/(crown-bottom);
-    float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
-    [branch] if (solid>=1) return max(tower,slab*(1-weight));
+    // Retreat progressively up the sides instead of clipping the bank
+    // at a common horizontal contour. Keep the bottom quarter connected.
+    float upperCut = bankScale.z*smoothstep(.18,.93,u);
+    float slab = (1-.79*upperCut)*smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
+    [branch] if (solid>=1) return max(tower,slab*bankWeight);
 #endif
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
 #ifdef ASVC_REPLAY
@@ -2366,12 +2458,15 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // Estimate the footprint before height taper. A dense bank can
     // have a thin optical surface even in the middle of the deck.
     float interior = smoothstep(.025,.265,mass)*saturate(.18+.48*w.y+.54*organized);
+#ifdef ASVC_REPLAY
+    mass -= .39*upperCut;
+#endif
     float lobe = mass-(1-taper)*.68-.012*(1-deck);
     float overlap = saturate(1-abs(lobe-foundation)/.09);
     mass = max(lobe,foundation)+.0225*overlap*overlap;
     if (mass < -.14) {
 #ifdef ASVC_REPLAY
-        return max(tower,solid*slab*(1-weight));
+        return max(tower,solid*slab*bankWeight);
 #else
         return tower;
 #endif
@@ -2386,6 +2481,12 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     crisp *= 1-.49*quiet;
     float rim = (1-interior)*crownLift*smoothstep(.18,.58,w.x);
     crisp = lerp(crisp,1,.28*rim);
+#ifdef ASVC_REPLAY
+    // Keep a small amount of sharp detail at the perimeter of broken decks.
+    float fray = smoothstep(.44,.81,w.y)*(1-interior);
+    crisp = lerp(crisp,.84,.50*fray);
+    mass -= .18*upperCut;
+#endif
     float support = smoothstep(-.023,.09,mass);
     // Advect the fine scales with the larger lobes, turning each
     // octave away from the axes of the repeating cellular texture.
@@ -2394,6 +2495,9 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float relief = (folds.g-.49)*(.24+.078*crisp) + (folds.r-.5)*.074;
     // Carry coherent medium-scale folds out to the condensation front.
     relief += .15*(folds.g-.48)*rim;
+#ifdef ASVC_REPLAY
+    relief += .23*(folds.b-.5)*fray;
+#endif
     float calm = interior*(1-.48*smoothstep(.48,.79,folds.b));
     mass += lerp(relief,(folds.r-.5)*.21,calm)*(1-.46*organized);
     // Skip high-frequency erosion when mass is already outside the range
@@ -2423,7 +2527,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
     float cloudMass = bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3);
 #ifdef ASVC_REPLAY
-    cloudMass = lerp(cloudMass,slab,solid)*(1-weight);
+    cloudMass = lerp(cloudMass,slab,solid)*bankWeight;
 #endif
     return max(tower,cloudMass);
 }
@@ -3270,6 +3374,7 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
         float4 lobe, group;
         float stem, organized, quiet;
         bankFields(q,advected,.32*w[1].x,w[0],lobe,group,stem,organized,quiet);
+        float3 bankScale = bankEdge(q,advected,w,lobe,group,organized,quiet);
         float solid = bankClosure(w,lobe,group);
         float mass = bankMass(w[0],lobe,group,organized,quiet);
         float column = lerp(smoothstep(.06,.25,mass),.72+.48*group.a,solid);
@@ -3277,7 +3382,9 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
         // Use the same narrowing of the stable sheet as the march
         // (.18 from below and .57 from above).
         float margin = 1-smoothstep(.29,.84,w[0].x+.37*(group.b-.5)+.29*(lobe.r-.48));
-        column *= 1-.75*smoothstep(.36,.87,w[0].y)*margin;
+        float narrowing = 1-.75*smoothstep(.36,.87,w[0].y)*margin;
+        float retreat = bankScale.y;
+        column *= (1-.29*bankScale.z)*narrowing*bankScale.x*bankScale.x*(1-retreat)*(1-.65*retreat);
         float tau = column*height*layer.w*depth*.65*smoothstep(.04,.27,w[0].x);
         opacity = lerp(opacity,1-exp(-tau),deck/resolved);
         relief = lerp(relief,saturate(.81+.43*(height-1)),deck/resolved);
@@ -4041,7 +4148,7 @@ Result Volume(Raster r) {
         // tighter rim/roll top when both anchors are fully organized.
         float depthLimit = max(wa[1].x,wb[1].x);
         float organized = min(wa[3].w+wa[3].z,wb[3].w+wb[3].z);
-        float maxHeight = organized>=1 ? 1.05 : 1.55*(1+.42*max(wa[1].w,wb[1].w));
+        float maxHeight = organized>=1 ? 1.05 : bankHeightLimit*(1+.42*max(wa[1].w,wb[1].w));
         aboveLow = tb-ta<=2500*style.x && hMin>=max(wa[0].z,wb[0].z)+maxHeight*depthLimit+.001;
 #endif
         // Mid-level envelope: level <= 1.09 + .29*.5 and thickness <= .195.
