@@ -27,6 +27,18 @@ static class SettingsTests
               "Default orbit warp tiers");
         Check(kerbin.replayMid==5550 && kerbin.weatherLongitude==174 && earth.replayMid==6500 &&
               earth.weatherLongitude==0 && earth.orbitDetail[15]==1480,"Planet selection");
+        var mix=file.WithDefaults(defaults);
+        string[] defines={"","#define ASVC_BLEND_CUT .035\n","#define ASVC_BLEND_CUT .05\n",
+                          "#define ASVC_SOFT_MIX 1\n"};
+        Check(earth.replayDefines=="","Default cloud mix");
+        for (int i=0;i<defines.Length;i++) {
+            mix["EXPERIMENTAL/weakLayerCut"]=i.ToString();
+            Check(new Profile(mix,true).replayDefines==defines[i] &&
+                  new Profile(mix,false).replayDefines==defines[i],"Cloud mix "+i);
+        }
+        mix["EXPERIMENTAL/weakLayerCut"]="4";
+        try { new Profile(mix,true); throw new Exception("Invalid cloud mix accepted"); }
+        catch (FormatException) {}
         float[] frame=new float[36];
         float[][] expected={
             new float[]{1,1,160,32,.012f},new float[]{1,1,64,12,.02f},

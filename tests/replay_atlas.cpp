@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
     bool flightWarp = false;
     bool clearControl = false;
     int rayView = 0;
-    bool probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
+    bool softMix=false, probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
     bool noScattering=false, adaptiveRefresh=false, refreshSweep=false;
     bool refreshReview=false, shortReview=false, denseReview=false, review30=false;
     float fadeOverride=-1;
@@ -450,6 +450,7 @@ int main(int argc, char** argv) {
     const char* tag2Arg = nullptr;
     for (int ai = 3; ai < argc; ++ai) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
+        else if (!strcmp(argv[ai], "--soft-mix")) { softMix = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--foreground-trails")) { morphology = foregroundTrails = true; }
@@ -642,7 +643,8 @@ int main(int argc, char** argv) {
     }
     size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 192 + (fixture ? strlen(fixture) : 0);
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s",
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s%s",
+             softMix ? "#define ASVC_SOFT_MIX 1\n" : "",
              horizonAir ? "#define ASVC_HORIZON_AIR 1\n" : "",
              horizonOverride && !horizonSampling ? "#define ASVC_FULL_HORIZON_SAMPLING 1\n" : "",
              probeStats ? "#define ASVC_PROBE_STATS 1\n" : "",
@@ -657,6 +659,9 @@ int main(int argc, char** argv) {
             fprintf(stderr,"SetupEarthFile failed: %s\n",message);
             return 1;
         }
+        D3D11_SHADER_RESOURCE_VIEW_DESC liveSem={};
+        renderer.earth->blended[2].read->GetDesc(&liveSem);
+        EXPECT(liveSem.Format==(softMix ? DXGI_FORMAT_R16G16B16A16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM));
         printf("Loaded ASVR v2 stream %s (%u frames, dt=%us, %ux%u, hasAux=%d, hasThermo=%d)\n",
                snapPath, renderer.earth->stream.header.frameCount, renderer.earth->stream.header.dtSeconds,
                renderer.earth->replayW, renderer.earth->replayH,

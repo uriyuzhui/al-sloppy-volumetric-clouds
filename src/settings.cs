@@ -293,12 +293,13 @@ namespace asvc
             }
             int sparse=Int(data,"EXPERIMENTAL/sparseCumulus",0,1);
             int sun=Int(data,"EXPERIMENTAL/distantSunProbes",0,15);
-            int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,2);
+            int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,3);
             int distant=Int(data,"EXPERIMENTAL/distantSampling",0,2);
             int coarse=Int(data,"EXPERIMENTAL/coarseWeather",0,1);
             replayDefines = (sparse==0 ? "" : "#define ASVC_SPARSE_CUMULUS 1\n")
                 + (sun==0 ? "" : "#define ASVC_DISTANT_SUN "+sun.ToString(CultureInfo.InvariantCulture)+"\n")
-                + (cutoff==0 ? "" : "#define ASVC_BLEND_CUT "+(cutoff==1 ? ".035" : ".05")+"\n")
+                + (cutoff==0 ? "" : cutoff==3 ? "#define ASVC_SOFT_MIX 1\n"
+                   : "#define ASVC_BLEND_CUT "+(cutoff==1 ? ".035" : ".05")+"\n")
                 + (distant==0 ? "" : "#define ASVC_DISTANT_STEP "+(distant==1 ? "390" : "580")+"\n")
                 + (coarse==0 ? "" : "#define ASVC_COARSE_WEATHER 1\n");
         }

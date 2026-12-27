@@ -2005,7 +2005,8 @@ API void* SetupEarthFile(ID3D11Resource* anchor,const void* bytes,const char* sr
     auto* candidate=new (memory) EarthProvider;
     Ref<ID3D11Device> device;
     anchor->GetDevice(&device.p);
-    if (!candidate->initFile(device.p,path) || !setup(anchor,bytes,src,candidate)) {
+    bool softMix=strstr(src,"#define ASVC_SOFT_MIX 1")!=nullptr;
+    if (!candidate->initFile(device.p,path,softMix) || !setup(anchor,bytes,src,candidate)) {
         candidate->~EarthProvider();
         free(memory);
         return nullptr;
