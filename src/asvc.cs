@@ -325,6 +325,8 @@ namespace asvc
             DontDestroyOnLoad(gameObject);
             GameEvents.onHideUI.Add(HideUI);
             GameEvents.onShowUI.Add(ShowUI);
+            GameEvents.OnMapExited.Add(ReleaseMapLock);
+            GameEvents.onGameSceneLoadRequested.Add(SceneChanging);
             try
             {
                 Startup startup=ShaderLoader.TakeStartup();
@@ -382,6 +384,7 @@ namespace asvc
 
         void OnDisable()
         {
+            ReleaseMapLock();
             screenshot = false;
             SetPausedRendering(false);
         }
@@ -403,6 +406,7 @@ namespace asvc
         void Update()
         {
             EnsureToolbar();
+            if (show) UpdateMapLock();
             if (startupError!=null) return;
             UpdateScreenshot();
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
@@ -550,20 +554,53 @@ namespace asvc
                     statsFrames=Time.renderedFrameCount;
                     stats="Renderer   Sampling...";
                     show=true;
-                },delegate { show=false; },null,null,null,null,
+                },ClosePanel,null,null,null,null,
                 ApplicationLauncher.AppScenes.FLIGHT | ApplicationLauncher.AppScenes.MAPVIEW |
                 ApplicationLauncher.AppScenes.SPACECENTER | ApplicationLauncher.AppScenes.TRACKSTATION,icon);
         }
 
         // F2 only suppresses presentation. Keep the launcher toggle, edits
         // and diagnostic selections intact, and let F1 run normally.
-        void HideUI() { uiHidden=true; }
+        void HideUI() { uiHidden=true; ReleaseMapLock(); }
         void ShowUI() { uiHidden=false; }
         float Diagnostics { get { return uiHidden ? 0 : profile.diagnostics; } }
 
+        const string MapLock = "ASVC.Settings.Map";
+        bool PanelVisible { get { return show && !uiHidden && button!=null; } }
+
+        void ReleaseMapLock() { InputLockManager.RemoveControlLock(MapLock); }
+
+        void UpdateMapLock()
+        {
+            // KSP map nodes check MAP_UI on pointer down and up, before
+            // IMGUI handles the click. Leave map toggling and flight controls alone.
+            bool over=false;
+            if (PanelVisible && Application.isFocused &&
+                (HighLogic.LoadedScene==GameScenes.TRACKSTATION ||
+                 (HighLogic.LoadedScene==GameScenes.FLIGHT && MapView.MapIsEnabled))) {
+                Vector3 mouse=Input.mousePosition;
+                over=panel.Contains(new Vector2(mouse.x,Screen.height-mouse.y));
+            }
+            if (over==(InputLockManager.GetControlLock(MapLock)!=ControlTypes.None)) return;
+            if (over) InputLockManager.SetControlLock(ControlTypes.MAP_UI,MapLock);
+            else ReleaseMapLock();
+        }
+
+        void ClosePanel()
+        {
+            show=false;
+            ReleaseMapLock();
+        }
+
+        void SceneChanging(GameScenes scene)
+        {
+            ClosePanel();
+            if (button!=null) button.SetFalse(false);
+        }
+
         void OnGUI()
         {
-            if (uiHidden || !show || button==null) return;
+            if (!PanelVisible) return;
             panel.height=Mathf.Min(665,Screen.height-20);
             panel.x=Mathf.Clamp(panel.x,0,Mathf.Max(0,Screen.width-panel.width));
             panel.y=Mathf.Clamp(panel.y,0,Mathf.Max(0,Screen.height-panel.height));
@@ -609,7 +646,7 @@ namespace asvc
                 SelectPreset(original[SettingsFile.Selection]);
             }
             if (GUILayout.Button("Apply (Reload)")) ReloadPanel();
-            if (GUILayout.Button("Close")) { show=false; button.SetFalse(false); }
+            if (GUILayout.Button("Close")) { ClosePanel(); button.SetFalse(false); }
             GUILayout.EndHorizontal();
             GUILayout.Box(stats, GUILayout.Width(450), GUILayout.Height(100));
             GUI.DragWindow(new Rect(0,0,panel.width,24));
@@ -1393,6 +1430,9 @@ namespace asvc
         {
             GameEvents.onHideUI.Remove(HideUI);
             GameEvents.onShowUI.Remove(ShowUI);
+            GameEvents.OnMapExited.Remove(ReleaseMapLock);
+            GameEvents.onGameSceneLoadRequested.Remove(SceneChanging);
+            ReleaseMapLock();
             if (button!=null && ApplicationLauncher.Instance!=null)
                 ApplicationLauncher.Instance.RemoveModApplication(button);
             if (icon!=null) Destroy(icon);
