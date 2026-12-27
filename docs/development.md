@@ -1009,6 +1009,26 @@ windows of the red channel, which has strong cloud-to-sky contrast.
 For a live check, repeat the pullback and return at 60° on Balanced
 with history active.
 
+### High-altitude zoom grain
+
+Run the annual Earth replay on Balanced at 2560 × 1440.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --zoom-grain --out-dir .build/runs/zoom-grain --shader-cache .build/shader_cache
+```
+
+The camera cycles through three positions near 44 km at a fixed 60° FOV.
+Weather stays frozen. Each return to the same position uses a different
+phase of the 2 × 2 trace grid. The test measures red-channel changes on
+the translucent foreground bank. Subtracting the average change four
+pixels to either side and above and below isolates fine shimmer. The
+limit is 2.1 levels RMS on a 0–255 scale. The same spatial filter must
+retain more than 3.6 levels RMS of contrast in the individual frames.
+This guards against passing by blurring the cloud bank.
+Compare `grain_00.rgba` and `grain_03.rgba` at native size. For a live
+check, zoom from 74 to 31 km and back. Watch the translucent cloud edges
+for sparkle during movement and contour bands after the camera stops.
+
 ### Low-flight horizon gaps
 
 Use the annual Earth replay to check the transition from short rays to

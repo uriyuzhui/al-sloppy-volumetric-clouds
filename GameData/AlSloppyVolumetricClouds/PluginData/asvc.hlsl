@@ -4411,9 +4411,19 @@ Result Accumulate(Raster r) {
         o.light = float4(.72*display(tint)+.28*current.rgb,.72+.28*current.a);
         return o;
     }
-    // A sparse spin can cross the camera cut. Fill missing pixels from
-    // this frame alone before returning, without reading invalid history.
-    if (temporal.x==0 && fresh) return o;
+    float smoothing = 0;
+#ifdef ASVC_REPLAY
+    // Above the deck, smooth noisy samples when translation spans several
+    // trace pixels at ground level. The previous view may have little overlap.
+    // Include cuts, where the previous camera is unavailable.
+    float height = length(eye.xyz)-eye.w;
+    float pitch = 2*height*length(dy.xyz)/size.y;
+    float pixels = temporal.x>0 ? length(eye.xyz-oldEye.xyz)/max(1,pitch) : 10;
+    smoothing = smoothstep(ceiling(),2*ceiling(),height)*smoothstep(2,10,pixels)
+              * (1-smoothstep(32,64,style.y))*(1-orbit.x);
+#endif
+    // On a cut, missing pixels still need this frame's spatial fallback.
+    if (temporal.x==0 && fresh && smoothing==0) return o;
     float4 estimate=0;
     float2 guides=0;
     float spreadSum=0;
@@ -4423,12 +4433,18 @@ Result Accumulate(Raster r) {
     // Match March's centre calculation exactly. Interpolated UVs
     // round to opposite sides of an integer texel at even divisors.
     if (!fresh) guide.x=flightDepth(int2(((float2(pixel)+.5)/size)*target.xy));
-    // A thin cloud may fall between samples on one frame. Use only its
-    // neighbours' range to reproject that miss, never their radiance.
+    // A thin cloud can fall between samples. Track the nearest hit
+    // separately for reprojection when the central ray misses.
     float4 lo=current, hi=current;
     float nearest=1e10;
     float3 residual=0;
     float support=0;
+#ifdef ASVC_REPLAY
+    float4 spatialSum=0;
+    float filterWeight=0;
+    // Compact-grid samples are already farther apart on screen.
+    float falloff = orbit.z>=2 ? 1.45 : .48;
+#endif
     [unroll] for(int j=-1;j<=1;j++) [unroll] for(int i=-1;i<=1;i++) {
         int2 q = clamp(center+int2(i,j),0,extent-1);
         float4 c = cloud.Load(int3(q,0));
@@ -4455,6 +4471,11 @@ Result Accumulate(Raster r) {
         bool inFront = zLow>80000 || (range>0 && range<.75*zLow);
         float ck = (sameDepth || inFront) ? k : 0;
         estimate += ck*c;
+#ifdef ASVC_REPLAY
+        float spatial = (sameDepth || inFront) ? exp2(-falloff*dot(delta,delta)) : 0;
+        spatialSum += spatial*c;
+        filterWeight += spatial;
+#endif
         float sk = (sameDepth ? k : 0)*(style.w==3 ? 1 : 1-smoothstep(.95,.995,c.a));
         guides.x += sk*sampleGuide.y;
         guides.y += ck*sampleGuide.z;
@@ -4463,7 +4484,7 @@ Result Accumulate(Raster r) {
         total += ck;
         if (range>0) nearest=min(nearest,range);
     }
-    current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
+    if (temporal.x>0) current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
     if (!fresh) {
         if (total<.0001) {
             // A steep depth gradient at the limb can reject every sparse
@@ -4485,6 +4506,14 @@ Result Accumulate(Raster r) {
             guide.y = previousShadow(r.uv,size,guide.x,guide.y);
         o.guide = guide;
     }
+#ifdef ASVC_REPLAY
+    // Share the same footprint between traced and interpolated pixels.
+    // Preserve high-contrast edges and exclude unrelated depth surfaces.
+    float4 span = hi-lo;
+    float contrast = max(span.a,max(span.r,max(span.g,span.b)));
+    if (smoothing>0 && total>.0001)
+        current = lerp(current,spatialSum/filterWeight,smoothing*(1-smoothstep(.24,.68,contrast)));
+#endif
     o.light = current;
     if (temporal.x==0) return o;
     // Above the shell and in the flight/orbit blend, the ice veil and distant
@@ -4590,6 +4619,22 @@ Result Accumulate(Raster r) {
         o.guide.w = old.w*confidence;
         o.guide.z = lerp(guide.z,max(0,old.z-dot(shift,rayAt(r.uv))),weight);
     }
+#ifdef ASVC_REPLAY
+    // Translation along a ray preserves its projection. Estimate
+    // how many trace pixels a depth error could move it sideways instead.
+    // Keep the original range update so old depth cannot reinforce itself.
+    if (smoothing>0 && distant) {
+        float3 ray = rayAt(r.uv);
+        float transverse = length(cross(ray,shift))*size.y/max(1,2*forward*length(oldDy.xyz));
+        float uncertainty = transverse*max(spread,mismatch);
+        float4 change = abs(current-prior);
+        float disagreement = max(max(change.r,change.g),max(change.b,change.a));
+        // Avoid increasing history weight for conflicting colours or
+        // opacity even when two layers have the same optical centroid.
+        float reuse = (1-smoothstep(.85,3.5,uncertainty))*(1-smoothstep(.12,.38,disagreement));
+        weight = max(weight,smoothing*reuse*(fresh ? .82 : .90));
+    }
+#endif
     o.light = lerp(current,prior,weight);
     return o;
 }
