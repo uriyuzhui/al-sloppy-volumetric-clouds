@@ -4274,6 +4274,14 @@ Result Volume(Raster r) {
         float spacing = downBank*baseWeight*rangeWeight*(hMax-hMin);
         if (mayLow && samples<5 && spacing>.004*samples)
             samples++;
+        // A shallow view from below can pass between probes through
+        // an entire wisp, before the entry refinement sees any density.
+        // Keep the lighting grid and refine only the nearby low deck.
+        if (hasWeather() && mayLow && !aboveLow && slope>0 && height<layer.x && t<12000*style.x) {
+            float crossing = smoothstep(0,.12,slope)*(1-smoothstep(8500,12000,t/style.x))
+                           * (1-smoothstep(.5*layer.x,layer.x,height));
+            samples = max(samples,min(6,(int)ceil(crossing*grid*stride/(110*style.x))));
+        }
         if (mayLow && cuWeight>0 && slope>0 && t<12000*style.x) {
             cuCrossing = cuWeight*smoothstep(0,.12,slope)*(1-smoothstep(6500,12000,t/style.x))
                        * (1-smoothstep(.92*cuDepth,1.53*cuDepth,hMin-cuBase));
