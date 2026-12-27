@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.Rendering;
 using KSP.UI.Screens;
 
@@ -264,6 +265,23 @@ namespace asvc
         }
     }
 
+    // IMGUI windows do not participate in Unity UI hit testing. Supply a
+    // screen-space hit above the navball without locking flight controls.
+    internal sealed class PanelRaycaster : BaseRaycaster
+    {
+        internal Sky owner;
+        public override Camera eventCamera { get { return null; } }
+        public override int sortOrderPriority { get { return int.MaxValue; } }
+
+        public override void Raycast(PointerEventData data,List<RaycastResult> hits)
+        {
+            if (owner==null || !owner.isActiveAndEnabled || !owner.OverPanel(data.position)) return;
+            hits.Add(new RaycastResult {
+                gameObject=gameObject, module=this, screenPosition=data.position, index=hits.Count
+            });
+        }
+    }
+
     [KSPAddon(KSPAddon.Startup.MainMenu, true)]
     public sealed class Sky : MonoBehaviour
     {
@@ -323,6 +341,8 @@ namespace asvc
         void Start()
         {
             DontDestroyOnLoad(gameObject);
+            panelRaycaster=gameObject.AddComponent<PanelRaycaster>();
+            panelRaycaster.owner=this;
             GameEvents.onHideUI.Add(HideUI);
             GameEvents.onShowUI.Add(ShowUI);
             GameEvents.OnMapExited.Add(ReleaseMapLock);
@@ -462,6 +482,7 @@ namespace asvc
                                   .Replace(" weather ", "\nWeather ");
         }
 
+        PanelRaycaster panelRaycaster;
         ApplicationLauncherButton button;
         Texture2D icon;
         bool show, uiHidden, semanticMap;
@@ -568,19 +589,21 @@ namespace asvc
         const string MapLock = "ASVC.Settings.Map";
         bool PanelVisible { get { return show && !uiHidden && button!=null; } }
 
+        internal bool OverPanel(Vector2 pointer)
+        {
+            return PanelVisible && panel.Contains(new Vector2(pointer.x,Screen.height-pointer.y));
+        }
+
         void ReleaseMapLock() { InputLockManager.RemoveControlLock(MapLock); }
 
         void UpdateMapLock()
         {
             // KSP map nodes check MAP_UI on pointer down and up, before
             // IMGUI handles the click. Leave map toggling and flight controls alone.
-            bool over=false;
-            if (PanelVisible && Application.isFocused &&
+            bool over=Application.isFocused &&
                 (HighLogic.LoadedScene==GameScenes.TRACKSTATION ||
-                 (HighLogic.LoadedScene==GameScenes.FLIGHT && MapView.MapIsEnabled))) {
-                Vector3 mouse=Input.mousePosition;
-                over=panel.Contains(new Vector2(mouse.x,Screen.height-mouse.y));
-            }
+                 (HighLogic.LoadedScene==GameScenes.FLIGHT && MapView.MapIsEnabled)) &&
+                OverPanel(Input.mousePosition);
             if (over==(InputLockManager.GetControlLock(MapLock)!=ControlTypes.None)) return;
             if (over) InputLockManager.SetControlLock(ControlTypes.MAP_UI,MapLock);
             else ReleaseMapLock();
@@ -1428,6 +1451,7 @@ namespace asvc
 
         void OnDestroy()
         {
+            if (panelRaycaster!=null) Destroy(panelRaycaster);
             GameEvents.onHideUI.Remove(HideUI);
             GameEvents.onShowUI.Remove(ShowUI);
             GameEvents.OnMapExited.Remove(ReleaseMapLock);
