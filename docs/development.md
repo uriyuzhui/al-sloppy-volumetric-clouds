@@ -746,7 +746,7 @@ the same weather stream, time and cameras using the following commands.
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr probes --ray-view density --shader-cache .build/shader_cache
 ```
 
-### Horizon experiment
+### Flight horizon and atmospheric scattering
 
 Use `--ray-view stats` for a probe-count image and a per-track
 `<track>_probes.csv` from live tick 19. Rows cover the compact trace viewport,
@@ -757,7 +757,7 @@ is a separate overlapping count of all probes inside those finer passes.
 Hot rays used at least 97 probes. The counters exclude weather, sunlight
 and shadow queries. Readback and instrumented runs are for diagnosis only.
 
-Compare the four harness-only variants with matching replay time, sun,
+Compare the four sampling and lighting combinations with matching replay time, sun,
 camera and sampling settings. Run each into a separate output directory.
 
 ```powershell
@@ -821,16 +821,30 @@ uses [Bruneton's Earth parameters](https://ebruneton.github.io/precomputed_atmos
 with the RSS radius, Rayleigh and Henyey–Greenstein aerosol phase functions,
 300 DU ozone, a neutral Lambertian surface, a finite solar disc, and an
 isotropic second scattering estimate. Three wavelengths approximate RGB.
-Exposure is fixed. The atmosphere changes the background only, before
+Exposure is fixed. This CPU reference changes the background only, before
 ASVC draws. It cannot validate Scatterer integration, cloud illumination,
 refraction, lens glare or camera adaptation. Background generation runs
 outside GPU timings. The default benchmark still uses the original sky.
 
-In replay flight the default fade ramps in over the first 20 km above
+RSS replay also draws a horizon band in the flight renderer, independently
+of `--physical-sky`. The GPU integrates 48 segments per direction in a
+65 by 193 view table using a smaller copy of the reference solar and
+diffuse tables. The band expands farther into the sky than toward the
+surface. Scene depth protects foreground objects. It fades in from 1.5
+to 6 km and out during the orbital handoff. The solar disc stays with
+the scene. Use `--no-horizon-scattering` to test `horizonScattering = 0`.
+Check for double haze with Scatterer before judging the in-game result.
+
+Use `--horizon-fade 0.61` for the default maximum opacity **loss**.
+Zero preserves all cloud opacity. In replay flight the default fade ramps in over the first 20 km above
 the cloud ceiling. It depends on both cloud entry distance (95–330 km)
 and incidence at the cloud shell. This leaves nearby banks and steep
 downward views intact. The surface shadow fades before the cloud itself.
 The fade leaves the scene haze setting and the ray grid unchanged.
+On grazing rays the earlier atlas handoff ramps in as the trace pixel
+footprint at cloud entry grows from 220 to 570 metres. Magnification
+therefore keeps volume detail when the bank becomes resolvable again.
+Check the 5° view as well as the standard 60° view.
 
 Use `--rss-decks` with the annual stream to compare the original tall
 orbital decks with the current RSS defaults at the same replay time.
@@ -848,7 +862,9 @@ reduces subdivisions only on long grazing intervals with at least five
 samples, an air column over 20 km and a pixel footprint above 32 m.
 It keeps at least four samples on those intervals and leaves entry
 refinement enabled. The reduction fades out by 64 steps. `both` combines
-these changes. Neither experiment is enabled in the game.
+these changes. Replay uses `sampling` by default. `baseline` and `air`
+restore the original sample counts for comparison. The extra lighting
+term from `air` remains a harness experiment.
 
 ### Procedural sampling checks
 
