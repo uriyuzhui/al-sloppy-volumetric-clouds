@@ -1,0 +1,28 @@
+identifier: asvc
+name: Al-Sloppy Volumetric Clouds
+abstract: All volumetric clouds are sloppy.
+description: >-
+  Adds volumetric clouds, shadows and sun shafts to Kerbin and RSS.
+author: uriyuzhui
+license: MIT
+$kref: '#/ckan/github/uriyuzhui/al-sloppy-volumetric-clouds/asset_match/^asvc(?:-v[0-9]+(?:\.[0-9]+){2,3})?\.zip$'
+$vref: '#/ckan/ksp-avc'
+x_netkan_github:
+  prereleases: false
+resources:
+  homepage: https://github.com/uriyuzhui/al-sloppy-volumetric-clouds
+tags:
+  - plugin
+  - graphics
+# Only RSS needs the ModuleManager patches. RealSolarSystem already depends on it.
+install:
+  - find: AlSloppyVolumetricClouds
+    install_to: GameData
+# Keep the original target for releases that predate the bundled AVC version range.
+x_netkan_override:
+  - version: '<=v0.1.1'
+    before: avc
+    delete:
+      - $vref
+    override:
+      ksp_version: 1.12.5

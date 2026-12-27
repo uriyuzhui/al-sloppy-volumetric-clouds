@@ -149,7 +149,9 @@ def build(args):
                     item.unlink(missing_ok=True)
     DATA.mkdir(parents=True,exist_ok=True)
     (OUT/'Plugins').mkdir(exist_ok=True)
-    files = {SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',
+    version_file = SOURCE.parent/'AlSloppyVolumetricClouds.version'
+    files = {version_file:OUT/version_file.name,
+             SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',
              ROOT/'profiles/rss.cfg':DATA/'rss.cfg', SOURCE.parent/'Profile.cfg':OUT/'Profile.cfg',
              SOURCE.parent/'RSSVE.cfg':OUT/'RSSVE.cfg',
              NOISE:DATA/'billow.raw', NATIVE:DATA/'asvc64.d3d11',
@@ -184,6 +186,7 @@ def build(args):
                 raise SystemExit(f'Package verification failed for {path}')
     sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
+               version_file.relative_to(ROOT).as_posix(), 'NetKAN/asvc.netkan',
                'src/asvc.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
                'docs/technical-note.md','tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',

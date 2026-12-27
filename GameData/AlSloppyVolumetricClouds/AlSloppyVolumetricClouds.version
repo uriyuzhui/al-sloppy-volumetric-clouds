@@ -1,0 +1,31 @@
+{
+    "NAME": "Al-Sloppy Volumetric Clouds",
+    "URL": "https://raw.githubusercontent.com/uriyuzhui/al-sloppy-volumetric-clouds/main/GameData/AlSloppyVolumetricClouds/AlSloppyVolumetricClouds.version",
+    "DOWNLOAD": "https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/releases",
+    "GITHUB": {
+        "USERNAME": "uriyuzhui",
+        "REPOSITORY": "al-sloppy-volumetric-clouds",
+        "ALLOW_PRE_RELEASE": false
+    },
+    "VERSION": {
+        "MAJOR": 0,
+        "MINOR": 1,
+        "PATCH": 2,
+        "BUILD": 0
+    },
+    "KSP_VERSION": {
+        "MAJOR": 1,
+        "MINOR": 12,
+        "PATCH": 5
+    },
+    "KSP_VERSION_MIN": {
+        "MAJOR": 1,
+        "MINOR": 12,
+        "PATCH": 0
+    },
+    "KSP_VERSION_MAX": {
+        "MAJOR": 1,
+        "MINOR": 13,
+        "PATCH": 99
+    }
+}

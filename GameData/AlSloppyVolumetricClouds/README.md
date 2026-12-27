@@ -2,7 +2,7 @@
 
 <img src="https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/raw/main/preview.gif" alt="preview-gif" width="1024">
 
-An open-source project that adds volumetric clouds and other visual-only features for Kerbal Space Program (KSP) 1.12.5. Supports both stock and RO/RP-1 suite with no EVE, Scatterer, Kopernicus or RSS dependency.
+An open-source project that adds volumetric clouds and other visual effects to Kerbal Space Program (KSP). Supports both stock and RO/RP-1 installs.
 
 ## Key features
 
@@ -23,6 +23,8 @@ ASVC runs on **64-bit Windows with Direct3D 11**. Close KSP before installing.
 Merge `GameData` into your KSP folder. Check that `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll` is present.
 
 ## Compatibility
+
+ASVC is tested on KSP 1.12.5. Starting with ASVC 0.1.2, the version file allows KSP 1.12.0 through 1.13.99. **KSP Retooled (1.13.x) is untested.**
 
 - [x] Stock KSP (Kerbin)
 - [x] Real Solar System (Earth), including RO/RP-1 installs
