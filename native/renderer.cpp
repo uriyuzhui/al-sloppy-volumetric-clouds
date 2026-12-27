@@ -365,7 +365,7 @@ struct Renderer {
     Ref<ID3D11Texture2D> depth;
     Ref<ID3D11BlendState> blend;
     Ref<ID3D11VertexShader> vertex;
-    Ref<ID3D11PixelShader> transmission, march, accumulate, resolve, flare, lightFill;
+    Ref<ID3D11PixelShader> transmission, march, localMarch, accumulate, resolve, flare, lightFill;
     Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
     // The third slot is allocated only for reduced-resolution warp lookahead.
     Target atlas[3], preview;
@@ -425,13 +425,16 @@ struct Renderer {
             CHECK(device->CreatePixelShader(bh->GetBufferPointer(),bh->GetBufferSize(),nullptr,&bHi.p));
             CHECK(device->CreatePixelShader(bl->GetBufferPointer(),bl->GetBufferSize(),nullptr,&bLo.p));
         }
-        Ref<ID3DBlob> v, m, bo, a, r, t, b, o, d, f, l;
+        Ref<ID3DBlob> v, m, local, bo, a, r, t, b, o, d, f, l;
         if (!compile(src,"Triangle","vs_5_0",v,rep)
             || !compile(src,"BakeWeather","ps_5_0",b,rep)
             || !compile(src,"Orbit","ps_5_0",o,rep)
             || !compile(src,"DirectOrbit","ps_5_0",d,rep)) return false;
 #ifndef ASVC_FAST_ORBIT
-        if (!compile(src,"March","ps_5_0",m,rep)
+        // Specialize the expensive flight pass at compile time. A loaded
+        // replay can still receive ordinary frames for a different body.
+        if (!compile(src,rep ? "MarchReplay" : "March","ps_5_0",m,rep)
+            || (rep && !compile(src,"MarchLocal","ps_5_0",local,true))
             || !compile(src,"BlendOrbit","ps_5_0",bo,rep)
             || !compile(src,"Transmission","ps_5_0",t,rep)
             || !compile(src,"Accumulate","ps_5_0",a,rep)
@@ -440,7 +443,7 @@ struct Renderer {
             || !compile(src,"Resolve","ps_5_0",r,rep)) return false;
 #endif
         Ref<ID3D11VertexShader> vs;
-        Ref<ID3D11PixelShader> ps, bos, ts, rs, light, bs, os, ds, fs, ls;
+        Ref<ID3D11PixelShader> ps, localPS, bos, ts, rs, light, bs, os, ds, fs, ls;
         CHECK(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs.p));
         CHECK(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&bs.p));
         CHECK(device->CreatePixelShader(o->GetBufferPointer(),o->GetBufferSize(),nullptr,&os.p));
@@ -449,12 +452,14 @@ struct Renderer {
         CHECK(device->CreatePixelShader(f->GetBufferPointer(),f->GetBufferSize(),nullptr,&fs.p));
         CHECK(device->CreatePixelShader(t->GetBufferPointer(),t->GetBufferSize(),nullptr,&light.p));
         CHECK(device->CreatePixelShader(m->GetBufferPointer(),m->GetBufferSize(),nullptr,&ps.p));
+        if (rep) CHECK(device->CreatePixelShader(local->GetBufferPointer(),local->GetBufferSize(),nullptr,&localPS.p));
         CHECK(device->CreatePixelShader(bo->GetBufferPointer(),bo->GetBufferSize(),nullptr,&bos.p));
         CHECK(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ts.p));
         CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
         CHECK(device->CreatePixelShader(l->GetBufferPointer(),l->GetBufferSize(),nullptr,&ls.p));
 #endif
-        transmission.take(light); vertex.take(vs); march.take(ps); blendOrbit.take(bos); accumulate.take(ts); resolve.take(rs);
+        transmission.take(light); vertex.take(vs); march.take(ps); localMarch.take(localPS);
+        blendOrbit.take(bos); accumulate.take(ts); resolve.take(rs);
         flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
         globalAtlas.take(gAtlas);
         if (provider) {
@@ -1478,6 +1483,7 @@ struct Renderer {
                 D3D11_VIEWPORT compact={0,0,float((rw+stride-1)/stride),float(rows),0,1};
                 ctx->RSSetViewports(1,&compact);
             }
+            ID3D11PixelShader* flight = !request && localMarch.p ? localMarch.p : march.p;
             if (blendShells) {
                 DXGI_FORMAT metaFmt = filter ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32_FLOAT;
                 if ((!blendColor.write.p && !blendColor.create(device.p,rw,rh,DXGI_FORMAT_R16G16B16A16_FLOAT)) ||
@@ -1486,7 +1492,7 @@ struct Renderer {
                     (!shellMeta.write.p  && !shellMeta.create(device.p,rw,rh,metaFmt))) return false;
                 ID3D11RenderTargetView* bTargets[]={blendColor.write.p,blendMeta.write.p};
                 ctx->OMSetRenderTargets(2,bTargets,nullptr);
-                ctx->PSSetShader(march.p,nullptr,0);
+                ctx->PSSetShader(flight,nullptr,0);
                 ctx->Draw(3,0);
                 ID3D11RenderTargetView* sTargets[]={shellColor.write.p,shellMeta.write.p};
                 ctx->OMSetRenderTargets(2,sTargets,nullptr);
@@ -1503,7 +1509,7 @@ struct Renderer {
             } else {
                 ID3D11RenderTargetView* targets[]={color.write.p,meta.write.p};
                 ctx->OMSetRenderTargets(2,targets,nullptr);
-                ctx->PSSetShader(orbital ? orbit.p : march.p,nullptr,0);
+                ctx->PSSetShader(orbital ? orbit.p : flight,nullptr,0);
                 ctx->Draw(3,0);
             }
             ASVC_STAMP(2);

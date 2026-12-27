@@ -123,6 +123,10 @@ float4 weatherAt(float3 n,float3 curled,float phase) {
 }
 
 #ifdef ASVC_EARTH
+// Set to 1 to restore the extra precipitating sheet over overlapping decks.
+// The original replay precipitation remains available to SampleAtmosphere.
+#define ASVC_RAIN_SHIELD 0
+
 // These axes are geographic directions expressed in the same moving
 // coordinate frame as the ray. They apply only to global conditions.
 cbuffer Geography : register(b2) {
@@ -150,8 +154,13 @@ Texture2D<float4> replayFlow0 : register(t25); // ASVR v2 forward DIS flow k0->k
 
 #ifdef ASVC_REPLAY
 bool isReplay() { return true; }
+// The renderer chooses the March entry point once per draw. Other
+// passes keep using the live weather flag. Both values are uniform.
+static int marchWeather = 0;
+bool hasWeather() { return marchWeather==0 ? temporal.w>0 : marchWeather>0; }
 #else
 bool isReplay() { return false; }
+bool hasWeather() { return temporal.w>0; }
 #endif
 
 float3 geographic(float3 n) {
@@ -327,10 +336,14 @@ BlendLoOut BlendReplayLo(Raster r) {
     o.a = lerp(st0, st1, t);
     o.b = float4(lerp(v0L.rgb, v1L.rgb, t), lerp(v0H, v1H, t));
     o.c = float4(saturate(velL / 64.0 + .5), saturate(velH / 120.0 + .5));
+#if ASVC_RAIN_SHIELD
     float2 rainA = replayAux0.SampleLevel(wrapLinear,uv0L,0).ba;
     float2 rainB = replayAux1.SampleLevel(wrapLinear,uv1L,0).ba;
     o.moisture = hasAux ? lerp(float2(rainA.x,rainA.y*rainA.y),
                                float2(rainB.x,rainB.y*rainB.y),t) : 0;
+#else
+    o.moisture = 0;
+#endif
     return o;
 }
 #endif
@@ -1370,10 +1383,10 @@ float3 earthOffset(float3 n) {
     return .61*(noise3(dir.zxy*(eye.w/217000)).abr-.5);
 }
 
-float4 earthWeather(float3 n, out float4 profile, out float4 optics, out float4 rows) {
+float4 earthWeather(float3 n, out float4 profile, out float shallowWeight, out float4 rows) {
     rows = 0;
     profile = 0;
-    optics = 1;
+    shallowWeight = 0;
     float3 gn = geographic(n);
     float4 layers,state;
 #ifdef ASVC_REPLAY
@@ -1438,29 +1451,23 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics, out float4 
     profile.w = saturate(w2+.6*w1);
     float baseR = (baseM-layer.x)/(layer.y-layer.x);
     float upperR = saturate(.40+.42*midR+.26*saturate(vert.b+sWall));
+    float shield = 0;
+#if ASVC_RAIN_SHIELD
     // Live t23 holds the blended low-level moisture pair. Restrict
     // nimbostratus to humid, precipitating overlaps of the two decks.
     // Follow the replay's fronts without filling regional clear slots.
     float2 moisture = replayAux0.SampleLevel(wrapLinear,ruv,0).rg;
     float wetBand = smoothstep(.04,.55,moisture.y)*smoothstep(.54,.88,moisture.x)
                   * smoothstep(.18,.62,min(lowR,midR))*saturate(midSupport);
-    float shield = wetBand*(1-smoothstep(.22,.72,state.y))
+    shield = wetBand*(1-smoothstep(.22,.72,state.y))
                  *smoothstep(-.38,.25,bank+.52*pockets);
     profile.y = lerp(profile.y,1,shield);
     profile.x *= 1+.22*shield;
     coverR += (1-coverR)*shield*.61;
     upperR += (1-upperR)*shield*.55;
-    // Grid-mean paths (kg/m²) are shared between overlapping layers.
-    // Estimate in-cloud concentration over occupied depth in km. Mid
-    // thickness is unresolved. Allocate ice to mid/high by their cover
-    // and give it less visible extinction per unit mass than liquid.
-    float lowKm = max(.32,profile.x*(layer.y-layer.x)*.001);
-    float liquid = layers.a/max(.20,layers.r*lowKm+layers.g);
-    float frozen = state.x/max(.20,layers.g+layers.b);
-    // Soft bounds retain support under quantization and cap storm cores.
-    // The atlas has already applied its own optical response to coverage.
-    float3 water = float3(liquid,liquid+.28*frozen,liquid+.28*state.x);
-    optics.xyz = .43+1.14*water/(water+.055);
+#endif
+    // The atlas already accounts for liquid and ice. Keep local extinction
+    // independent of water path so these values need no per-ray interpolation.
     // The residual low regime shares the column with the other layers.
     float shallow = (1-smoothstep(.12,.53,deepConv))*(1-shield)
                   *(1-smoothstep(.72,.95,layers.r));
@@ -1476,7 +1483,7 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics, out float4 
     // decks for the sheet and deep convection for the tower profile.
     float thermal = smoothstep(.38,.62,w2*shallow+.34*bank+.22*pockets);
     rows.z = (1-rows.w)*shallow*smoothstep(.21,.58,w1);
-    optics.w = lerp(thermal,1,rows.w+rows.z);
+    shallowWeight = lerp(thermal,1,rows.w+rows.z);
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);
@@ -1500,22 +1507,21 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics, out float4 
 // Interpolate vertical state at the same weather anchors as coverage.
 // Row 0 holds coverage, stability, base and mid coverage. Row 1 carries
 // normalized low thickness, sheet affinity, convection and cellular relief.
-// Row 2 carries low, middle and convective extinction multipliers
-// and the weight of discrete shallow clouds. Row 3 carries the
-// east/north crosswind components and the open-cell and street weights.
+// Only row 2.w varies, carrying the discrete shallow cloud weight.
+// Row 3 carries east/north crosswind and the open-cell and street weights.
 typedef float4x4 FlightWeather;
 FlightWeather weather(float3 p) {
     float4 profile = 0;
-    float4 optics = 1;
+    float shallowWeight = 0;
     float3 n = normalize(p);
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0) {
+    [branch] if (hasWeather()) {
         float4 rows;
-        float4 column = earthWeather(n,profile,optics,rows);
-        return FlightWeather(column,profile,optics,rows);
+        float4 column = earthWeather(n,profile,shallowWeight,rows);
+        return FlightWeather(column,profile,float4(0,0,0,shallowWeight),rows);
     }
 #endif
-    return FlightWeather(weatherAt(n,fronts(n),style.z),profile,optics,float4(0,0,0,0));
+    return FlightWeather(weatherAt(n,fronts(n),style.z),profile,float4(0,0,0,0),float4(0,0,0,0));
 }
 
 // Storm potential and growth phase are fixed at the cell centre.
@@ -2101,7 +2107,7 @@ float bankClosure(FlightWeather parcel, float4 n, float4 group) {
 
 float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_SINGLE_CUMULUS
-    return singleCumulus(p,parcel[1].x*(layer.y-layer.x)*.001,fine,cone)*parcel[2].x;
+    return singleCumulus(p,parcel[1].x*(layer.y-layer.x)*.001,fine,cone);
 #endif
     float4 w = parcel[0];
     if (h>=shellHeight()) return 0;
@@ -2111,11 +2117,10 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #endif
     float tower = convection(p,h,fine,cell,cone);
 #ifdef ASVC_REPLAY
-    tower *= smoothstep(0,.035,w.x)*parcel[2].z;
+    tower *= smoothstep(0,.035,w.x);
     cell.convective = tower;
 #ifdef ASVC_TOWER_FIXTURE
-    // Test harness only. Condensate still feeds the updraft but the
-    // supporting sheet is invisible to view and lighting rays alike.
+    // Test harness only. Hide the supporting sheet from view and lighting rays.
     return tower;
 #endif
 #endif
@@ -2149,13 +2154,13 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #endif
     float3 offset = 0;
 #ifdef ASVC_EARTH
-    if (temporal.w>0) offset = earthOffset(up);
+    if (hasWeather()) offset = earthOffset(up);
 #endif
     float3 q = pL / (16900*style.x) + offset;
     if (hasMid) {
         float3 qM = pM / (16900*style.x);
 #ifdef ASVC_EARTH
-        if (temporal.w>0) qM += earthOffset(up);
+        if (hasWeather()) qM += earthOffset(up);
 #endif
         float4 mid = noise3(qM*.64 + float3(.17,.36,.04)+ .06*sin(style.z));
         float level = 1.09+.29*(mid.b-.5)-.12*w.y;
@@ -2189,7 +2194,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #endif
             wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
-        tower = max(tower,parcel[2].y*.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
+        tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
                     *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
     }
     if (!hasLow) return tower;
@@ -2197,12 +2202,12 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #ifdef ASVC_REPLAY
     // In mixed weather fade only the low layer. A peak in one mode
     // must not add extinction to the other mode or dim upper clouds.
-    float weight=temporal.w>0 ? saturate(parcel[2].w) : 0;
+    float weight=hasWeather() ? saturate(parcel[2].w) : 0;
     [branch] if (weight>0) {
         float unusedRelief;
         float cu=replayShallow(geographic(pL),offset,parcel[3],weight,
                                 h/parcel[1].x,w.x,fine,cone,unusedRelief);
-        tower=max(tower,cu*weight*parcel[2].x);
+        tower=max(tower,cu*weight);
         if (weight>=1) return tower;
     }
 #endif
@@ -2242,7 +2247,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     bool needBase = h<bottom+.135 || crown<=bottom+.076;
 #ifdef ASVC_EARTH
     float stableE = 0, marginE = 0;
-    if (temporal.w>0) {
+    if (hasWeather()) {
         stableE = smoothstep(.36,.87,w.y);
         marginE = 1-smoothstep(.29,.84,w.x+.37*(group.b-.5)+.29*(n.r-.48));
         if (stableE*marginE>0) needBase = true;
@@ -2257,7 +2262,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         bottom = max(.005,bottom + perturbation);
     }
 #ifdef ASVC_EARTH
-    if (temporal.w>0) {
+    if (hasWeather()) {
         // Let dry stratus margins converge towards the middle of the
         // deck. Both the density and shadow paths use these boundaries.
         float span = max(0,crown-bottom);
@@ -2271,7 +2276,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // Keep full erosion on broken banks, towers and the edges of openings.
     float solid = bankClosure(parcel,n,group);
     float u = (h-bottom)/(crown-bottom);
-    float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a)*parcel[2].x;
+    float slab = smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
     [branch] if (solid>=1) return max(tower,slab*(1-weight));
 #endif
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
@@ -2287,7 +2292,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     float body = n.r+.17*(n.g-.5)+.33*(n.b-.5);
     float depth = .104+.204*deck+.12*(body-.5);
 #ifdef ASVC_EARTH
-    if (temporal.w>0)
+    if (hasWeather())
         depth = min(crown,depth*(.78+.42*group.b)+.065*deck*w.y);
 #endif
     float sheet = smoothstep(bottom,bottom+.077,h)*(1-smoothstep(depth-.13,depth+.09,h));
@@ -2352,7 +2357,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
     float cloudMass = bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3);
 #ifdef ASVC_REPLAY
-    cloudMass = lerp(cloudMass*parcel[2].x,slab,solid)*(1-weight);
+    cloudMass = lerp(cloudMass,slab,solid)*(1-weight);
 #endif
     return max(tower,cloudMass);
 }
@@ -2690,7 +2695,7 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     // Soft daylight scattered back out of shallow thermals. Keep the
     // direct beam, cloud transmission and ground shadows intact.
     float rise=(h-w[0].z)/max(.01,w[1].x);
-    float cu=(temporal.w>0 ? saturate(w[2].w) : 0)*smoothstep(-.03,.07,rise)*(1-smoothstep(1.08,1.51,rise));
+    float cu=(hasWeather() ? saturate(w[2].w) : 0)*smoothstep(-.03,.07,rise)*(1-smoothstep(1.08,1.51,rise));
     float sideLight=lerp(.14,1,smoothstep(.04,.47,rise));
     float indirect=cu*sideLight*(1-warm)*smoothstep(.21,2.3,tau);
     c+=float3(.29,.30,.33)*indirect*(1-smoothstep(.40,.95,c.g))*saturate(.57+.43*sky-.61*cast);
@@ -2737,7 +2742,7 @@ float3 display(float3 c) {
 
 float iceMask(float3 n, float3 curled) {
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0) {
+    [branch] if (hasWeather()) {
         float3 gn = geographic(n);
         float ice = earthColumn(gn,orbit.y).a;
 #ifdef ASVC_REPLAY
@@ -2786,7 +2791,7 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
     float e = dot(n,sun.xyz);
     float path = 1/max(.16,abs(dot(n,d)));
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0 && isReplay()) {
+    [branch] if (hasWeather() && isReplay()) {
         // Sample the exact replay atlas so distant horizon flight clouds match Orbit() seamlessly
         // without pulling replaySampleLEO's micro-detail loop into March().
         float3 gn = geographic(n);
@@ -2884,7 +2889,7 @@ float4 BakeWeather(Raster r) : SV_Target {
 #ifdef ASVC_EARTH
     // Bake seamless, unlit masks once. Each integer combination of u
     // and v closes across both boundaries, including the displacements.
-    if (temporal.w>0 && orbit.z<0) {
+    if (hasWeather() && orbit.z<0) {
         float2 q = r.uv*float2(2,1);
         float4 flow = noise3(float3(q,.37));
         float3 p = float3(2*q.x+q.y,2*q.y-q.x,q.x+2*q.y)+.16*(flow.abr-.5);
@@ -2911,7 +2916,7 @@ float4 BakeWeather(Raster r) : SV_Target {
 #ifdef ASVC_EARTH
     // Disk coordinates are already geographic. A strip always uses one
     // exact minute, independently of the frame that happens to bake it.
-    [branch] if (temporal.w>0) {
+    [branch] if (hasWeather()) {
         [branch] if (isReplay()) {
             // Bake the 8192x4096 aperiodic 3-layer global cloud atlas into dual Lambert hemispheres!
             return bakeReplayAtlas(n);
@@ -2949,7 +2954,7 @@ float4 hemisphere(float3 n,float pole,float mip) {
 
 float4 atlas(float3 n,float footprint) {
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0) {
+    [branch] if (hasWeather()) {
         n = geographic(n);
         [branch] if (orbit.w==0) return earthColumn(n,orbit.y);
     }
@@ -3013,7 +3018,7 @@ float2 earthBank(float3 n,float4 w,float footprint,float farWeight,float mid) {
 float2 bankProfile(float3 n,float footprint,float farWeight,float mid) {
     float4 w = atlas(n,footprint);
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0) return earthBank(n,w,footprint,farWeight,mid);
+    [branch] if (hasWeather()) return earthBank(n,w,footprint,farWeight,mid);
 #endif
     [branch] if (farWeight>=1) return w.bb;
     float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
@@ -3096,7 +3101,7 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
         float filterWidth = min(.34,footprint/(3400*style.x));
         rho = replayShallow(geographic(advected),offset,w[3],thermal,.32,w[0].x,0,filterWidth,relief);
     }
-    float opacity = 1-exp(-rho*w[2].x*layer.w*depth*.66);
+    float opacity = 1-exp(-rho*layer.w*depth*.66);
     [branch] if (deck>0) {
         // The sheet lives in the body frame. Use the flight slab in
         // humid interiors and the erodible bank along its dry margins.
@@ -3112,7 +3117,7 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
         // (.18 from below and .57 from above).
         float margin = 1-smoothstep(.29,.84,w[0].x+.37*(group.b-.5)+.29*(lobe.r-.48));
         column *= 1-.75*smoothstep(.36,.87,w[0].y)*margin;
-        float tau = column*height*w[2].x*layer.w*depth*.65*smoothstep(.04,.27,w[0].x);
+        float tau = column*height*layer.w*depth*.65*smoothstep(.04,.27,w[0].x);
         opacity = lerp(opacity,1-exp(-tau),deck/resolved);
         relief = lerp(relief,saturate(.81+.43*(height-1)),deck/resolved);
     }
@@ -3150,13 +3155,13 @@ Result Orbit(Raster r) {
     float farWeight = 1-smoothstep(.40,.82,diameter);
     int decks = 1;
 #ifdef ASVC_EARTH
-    if (temporal.w>0) decks = 2;
+    if (hasWeather()) decks = 2;
 #endif
     // Composite back to front across 3 cinematic physical cloud shells (Low 3.0 km, Mid 11.5 km,
     // High/Hurricane CDO 22.0 km) with smooth 4-step POM height displacement, 5-step grazing-sun
     // heightfield shadows, inter-layer parallax shadows, and physical Rayleigh-red terminator lighting!
 #ifdef ASVC_EARTH
-    [branch] if (temporal.w>0 && isReplay()) {
+    [branch] if (hasWeather() && isReplay()) {
         // Fade across the whole frame as the planet recedes. A cutoff
         // based solely on local pixel size carves a circle out of the atlas.
         float detail = smoothstep(1.45,3.55,diameter);
@@ -3412,7 +3417,7 @@ Result Orbit(Raster r) {
             float daylight = smoothstep(-.065,.085,e);
             float relief = 0;
 #ifdef ASVC_EARTH
-            if (temporal.w>0) {
+            if (hasWeather()) {
                 // The sun remains visible above the surface terminator.
                 float h = bankHeight+(.38*bank.y-.14)*span;
                 float dip = sqrt(2*h/eye.w);
@@ -3432,7 +3437,7 @@ Result Orbit(Raster r) {
                 float2 blocker = bankProfile(toward,footprint,far,i);
                 c *= 1+(1-far)*clamp(.29*(coverage-blocker.x),-.23,.12);
 #ifdef ASVC_EARTH
-                if (temporal.w>0) {
+                if (hasWeather()) {
                     float slope = (bank.y-blocker.y)*(layer.y-layer.x)/reach;
                     float lit = smoothstep(-.22,.37,1.12*slope+.49*(bank.y-.55)+e*.4);
                     float3 direct = lerp(float3(1,.19,.054),float3(1,.83,.60),smoothstep(-.034,.15,e));
@@ -3498,7 +3503,7 @@ Result Orbit(Raster r) {
         float3 n = normalize(p+d*iceT);
         float alpha = 0;
 #ifdef ASVC_EARTH
-        [branch] if (temporal.w>0) {
+        [branch] if (hasWeather()) {
             alpha = atlas(n,iceT*pixel).a;
             float3 m = oblique(geographic(n));
             float ice = earthTile(m*(eye.w/859950)+.062*sin(m.zxy*61),m*m,iceT*pixel/859950).b;
@@ -3514,7 +3519,7 @@ Result Orbit(Raster r) {
         float3 c = lerp(float3(1,.32,.14),float3(.85,.92,1),smoothstep(-.08,.29,e));
         float iceLight = smoothstep(-.15,.07,e);
 #ifdef ASVC_EARTH
-        if (temporal.w>0) iceLight = smoothstep(-.015,.085,e+sqrt(2*iceHeight()/eye.w));
+        if (hasWeather()) iceLight = smoothstep(-.015,.085,e+sqrt(2*iceHeight()/eye.w));
 #endif
         o.light = float4(display(c*iceLight+.003)*alpha,alpha)+o.light*(1-alpha);
     }
@@ -3907,63 +3912,54 @@ Result Volume(Raster r) {
         [loop] for (int j=0;j<samples;j++) {
             float sampleT = t+(j+offset)*ds;
             float cellEnd = t+(j+1)*ds;
-            float3 q = p+d*sampleT;
-            FlightWeather w = intervalWeather(wa,wb,curve,(sampleT-ta)*invSpan);
-            float fineW = needFine ? viewDetail(sampleT,ds,pixelAngle) : 0;
-            float rho = density(q,flightHeight(q,sampleT,slope,height),w,fineW,cell);
+            // One density call site keeps FXC from inlining the whole weather
+            // model twice. k = -1 probes the cell. A hit can replace that
+            // probe with a short integration over the entry or the cell.
             bool entered = false;
-            if (rho<=0) {
-                prevT = sampleT;
-                prevEmpty = true;
-            } else {
-                bool backBracket = prevEmpty && transmission>.25 && ds>75*style.x;
-                bool midRefine = !backBracket && transmission>.25 && ds>100*style.x &&
-                                 rho*ds*layer.w>.105;
-                entered = backBracket;
-                [branch] if (backBracket || midRefine) {
-                    // Single lexical refinement loop keeps FXC register pressure low:
-                    // on cloud entry, bracket [prevT, cellEnd] so sunlit crowns between
-                    // the last empty probe and sampleT are never skipped.
-                    float segStart = backBracket ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
-                    float segSpan = backBracket ? max(ds, cellEnd - segStart) : ds;
-                    int count = backBracket ? (segSpan<240*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
-                    float sub = segSpan/count;
-                    float jitterK = .25+.5*offset;
-                    [loop] for (int k=0;k<count;k++) {
-                        float pos = segStart + (k+jitterK)*sub;
-                        float3 x = p+d*pos;
-                        FlightWeather wk = backBracket ? intervalWeather(wa,wb,curve,(pos-ta)*invSpan) : w;
-                        float fineK = needFine ? viewDetail(pos,sub,pixelAngle) : 0;
-                        float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
-                        if (local>0) {
-                            float remain = 1-opacity;
-                            float weight = remain*(1-exp(-local*sub*layer.w));
-                            float lw = weight*remain*remain;
-                            travel += pos*weight;
-                            litTravel += pos*lw;
-#ifdef ASVC_REPLAY
-                            litStorm += lw*(cell.convective/local);
-#endif
-                            litWeight += lw;
-                            opacity += weight;
-                            if (opacity>.96) break;
-                        }
+            float segStart = sampleT, sub = ds;
+            int count = 0;
+            [loop] for (int k=-1;k<count;k++) {
+                bool first = k<0;
+                float pos = first ? sampleT : segStart+(k+(.25+.5*offset))*sub;
+                float3 x = p+d*pos;
+                // Entry probes span the previous empty point. Interior
+                // refinement uses the original weather sample throughout.
+                float weatherT = entered ? pos : sampleT;
+                FlightWeather wk = intervalWeather(wa,wb,curve,(weatherT-ta)*invSpan);
+                float fineK = needFine ? viewDetail(pos,sub,pixelAngle) : 0;
+                float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
+                if (first) {
+                    if (local<=0) {
+                        prevT = sampleT;
+                        prevEmpty = true;
+                        break;
                     }
-                    prevT = backBracket ? cellEnd : sampleT;
-                } else {
+                    entered = prevEmpty && transmission>.25 && ds>75*style.x;
+                    prevEmpty = false;
+                    bool midRefine = transmission>.25 && ds>100*style.x && local*ds*layer.w>.105;
+                    if (entered || midRefine) {
+                        segStart = entered ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
+                        float segSpan = entered ? max(ds, cellEnd - segStart) : ds;
+                        count = entered ? (segSpan<240*style.x ? 3 : 4) : (ds<250*style.x ? 2 : 3);
+                        sub = segSpan/count;
+                        prevT = entered ? cellEnd : sampleT;
+                        continue;
+                    }
+                    prevT = sampleT;
+                }
+                if (local>0) {
                     float remain = 1-opacity;
-                    float weight = remain*(1-exp(-rho*ds*layer.w));
-                    float lw = weight*remain;
-                    travel += sampleT*weight;
-                    litTravel += sampleT*lw;
+                    float weight = remain*(1-exp(-local*sub*layer.w));
+                    float lw = first ? weight*remain : weight*remain*remain;
+                    travel += pos*weight;
+                    litTravel += pos*lw;
 #ifdef ASVC_REPLAY
-                    litStorm += lw*(cell.convective/rho);
+                    litStorm += lw*(cell.convective/local);
 #endif
                     litWeight += lw;
                     opacity += weight;
-                    prevT = sampleT;
+                    if (opacity>.96) break;
                 }
-                prevEmpty = false;
             }
             if (transmission*(1-opacity)<cameraTermination) break;
             if (j+1<samples && splits<2 && transmission>.22 && opacity>0 &&
@@ -4037,6 +4033,19 @@ Result March(Raster r) {
     }
     return Volume(r);
 }
+
+#ifdef ASVC_REPLAY
+Result MarchReplay(Raster r) {
+    marchWeather = 1;
+    return March(r);
+}
+
+// A replay provider may stay loaded while viewing another body.
+Result MarchLocal(Raster r) {
+    marchWeather = -1;
+    return March(r);
+}
+#endif
 
 Result BlendOrbit(Raster r) {
     int3 p = int3(int2(r.pos.xy), 0);

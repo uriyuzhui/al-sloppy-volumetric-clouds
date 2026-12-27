@@ -99,7 +99,7 @@ The native evaluator in `native/weather.h` and Python use matching SplitMix64 st
 
 Each camera submission can generate one preview, one 90-row strip or no new weather. The render thread advances a copy of the schedule and publishes it after submitting the D3D11 command list. Only completed pairs can be sampled. Each slot retains its constants across interrupted builds. Changing the body, provider, seed or shader invalidates old samples. A time jump resets temporal history. The game never reads the generated maps back to the CPU.
 
-Flight density, sun rays and the orbital shells sample the same layer fractions and condensate fields. The volume adds moving banks and pockets below the resolution of the global maps. Orbit approximates the column. Its two hemisphere textures are keyed by absolute game minute. While they rebuild, the shells read complete geographic maps directly. A missing atlas or failed initial shader compilation leaves the procedural renderer available. A failed reload retains the previous shaders.
+The replay atlas uses layer fractions and liquid and ice water paths to estimate regional cloud cover. Flight, sun rays and resolved orbital detail use that support without a second water-dependent extinction multiplier. The volume adds moving banks and pockets below the resolution of the global maps. Orbit approximates the column. Its two hemisphere textures are keyed by absolute game minute. While they rebuild, the shells read complete geographic maps directly. A missing atlas or failed initial shader compilation leaves the procedural renderer available. A failed reload retains the previous shaders.
 
 ### Orbital detail and flight cost
 
