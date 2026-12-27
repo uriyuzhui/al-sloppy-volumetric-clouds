@@ -1848,7 +1848,13 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     }
     float edge=max(.065,cone*2);
     // Reuse the lobe depth and folds as a relief proxy for the orbital shell.
-    relief=saturate(.24+.75*mass+.66*(m.b-.5)+.50*(l.g-.5));
+    float3 localSun=geographic(flightAdvectLow(sun.xyz));
+    float2 lightDir=float2(dot(localSun,along),dot(localSun,cross(normal,along)));
+    // Approximate the flank normal with the strongest lobe. Blend the
+    // shoulder into the head to avoid a crease where the two overlap.
+    float2 face=lerp(arm.xy,head.xy,smoothstep(-.25,.25,dot(arm,arm)-dot(head,head)));
+    float facing=dot(face,lightDir);
+    relief=saturate(.22+.80*mass+.66*(m.b-.5)+.50*(l.g-.5)+.84*facing);
     // Fade before crossing any square or diagonal cell face.
     float3 dist=abs(cell);
     float border=max(max(dist.x,max(dist.y,dist.z)),dot(dist,float3(2,2,2))/3);
@@ -3078,17 +3084,22 @@ Result Orbit(Raster r) {
                         float leoVal = sh == 0 ? leoSh.r : (sh == 1 ? leoSh.g : leoSh.b);
                         shVal = lerp(shVal, leoVal, useLeo);
                     }
-#ifdef ASVC_REPLAY
-                    [branch] if (sh==0 && detail>0) {
-                        float3 cu = orbitalThermal(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),detail);
-                        shVal = lerp(shVal,cu.x,cu.y);
-                    }
-#endif
                     // Soft penumbra & Rayleigh-veiled max opacity: cool dark navy up close, slightly richer on full disks!
                     float edgeA = sh == 2 ? .28 : .24;
                     float edgeB = sh == 2 ? .90 : .88;
                     float maxOp = sh == 0 ? lerp(.42, .50, diskSh) : (sh == 1 ? lerp(.45, .54, diskSh) : lerp(.22, .28, diskSh));
-                    trans *= 1.0 - smoothstep(edgeA, edgeB, shVal) * maxOp;
+                    float shadow = smoothstep(edgeA, edgeB, shVal) * maxOp;
+#ifdef ASVC_REPLAY
+                    [branch] if (sh==0 && detail>0) {
+                        float3 cu = orbitalThermal(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),detail);
+                        // The resolved column already includes extinction.
+                        // Match flight's vertical air attenuation here. The
+                        // grazing path and user shadow strength apply below.
+                        float air = exp(-airSegment(height,0,height)/46000);
+                        shadow = lerp(shadow,cu.x*air,cu.y);
+                    }
+#endif
+                    trans *= 1.0 - shadow;
                 }
                 // Atmospheric scatter between camera & ocean washes out ground shadow contrast on oblique rays!
                 float airVeil = exp(-.40 * max(0.0, viewPath - 1.0));

@@ -180,7 +180,11 @@ They form one density field for camera, lighting and shadow rays.
 
 In close orbital views, the low shell samples those same centres at
 32% of the local cloud depth. The camera and sunlight rays intersect
-this level separately. The lobe depth and folds approximate relief.
+this level separately. The lobe depth, folds and sun-facing sides of
+the main updraft and shoulder approximate relief. The projected
+cloud shadow uses the local column extinction and flight's vertical
+air attenuation. The atlas shadow contrast curve applies only to
+the unresolved contribution.
 This single slice preserves openings through the flight transition,
 though individual silhouettes and shading can still change. The
 regional atlas gradually takes over with increasing pixel footprint,
@@ -247,6 +251,24 @@ lost openings. The script reports the fraction of pixels with red
 above 120 and their intersection over union with the 40 km mask.
 These daylight ocean diagnostics depend on exposure and parallax.
 They do not measure the ERA5 cover fraction.
+
+To check wind motion across the same transition, run
+
+```powershell
+python tests/isolated_clouds.py --case cu-crosswind --output .build/runs/cu-wind
+.build/replay_atlas.exe .build/runs/cu-wind/cu-crosswind.asvr cu --kerbin --cu-field --cu-drift --software --steps 32 --divisor 2 --res 640x360 --out-dir .build/runs/cu-wind/frames --shader-cache .build/shader_cache
+python tests/check_advection.py --cu-drift --dir .build/runs/cu-wind/frames
+```
+
+The synthetic field has a constant wind of 12 m/s west and 15 m/s
+north on the source Earth grid. Kerbin retains the angular speed.
+At each of 40, 55 and 70 km the harness advances 96 six-second ticks,
+then holds time fixed for eight frames. The checker follows bright
+clouds and dark ocean shadows separately by image correlation.
+It allows one display pixel of displacement error for projection,
+wind quantization and shadow occlusion. Inspect `panel/cumulus-drift.png`
+for edges that smear or keep moving during the hold. The thresholds
+are specific to this sky, ocean, resolution and wind fixture.
 
 Run `python tests/isolated_clouds.py --render --body kerbin --case cu-sparse --case cumulus --case cu-developing`.
 Alongside the usual views, these cases produce three vertical views
