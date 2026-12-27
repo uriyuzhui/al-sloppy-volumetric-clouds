@@ -430,15 +430,25 @@ float3 rotAxis(float3 v, float3 k, float a) {
     return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0 - c));
 }
 
-float4 sampleDualLambert(Texture2D<float4> tex, float3 gn, float mip) {
+// The flight mask pass can bind two 256-square windows of the full atlas
+// side by side. Origins are mip-aligned global texels, one per hemisphere.
+float2 atlasWindow(float2 uv, float pole, bool local) {
+    if (!local) return uv;
+    float2 origin = pole>0 ? oldEye.xy : oldEye.zw;
+    return (uv*float2(8192,4096)-origin)*float2(1./512,1./256)+float2(pole>0 ? 0 : .5,0);
+}
+float4 sampleDualLambert(Texture2D<float4> tex, float3 gn, float mip, bool local) {
     float pole = gn.y >= 0 ? 1.0 : -1.0;
     float2 uv0 = float2(.5 - .25 * pole, .5) + gn.xz * float2(.23, .46) * rsqrt(max(1e-5, 1.0 + pole * gn.y));
-    float4 w = tex.SampleLevel(wrapLinear, uv0, mip);
+    float4 w = tex.SampleLevel(wrapLinear, atlasWindow(uv0,pole,local), mip);
     [branch] if (abs(gn.y) < .05) {
         float2 uv1 = float2(.5 + .25 * pole, .5) + gn.xz * float2(.23, .46) * rsqrt(max(1e-5, 1.0 - pole * gn.y));
-        w = lerp(tex.SampleLevel(wrapLinear, uv1, mip), w, smoothstep(-.05, .05, abs(gn.y)));
+        w = lerp(tex.SampleLevel(wrapLinear, atlasWindow(uv1,-pole,local), mip), w, smoothstep(-.05, .05, abs(gn.y)));
     }
     return w;
+}
+float4 sampleDualLambert(Texture2D<float4> tex, float3 gn, float mip) {
+    return sampleDualLambert(tex,gn,mip,false);
 }
 
 float2 replayLayerVel(float3 gn, int layerIdx) {
@@ -452,7 +462,7 @@ float2 replayLayerVel(float3 gn, int layerIdx) {
 // For dynamic ASVR v2 (replayAdvect.z != 0), warps atlas A (and B when ready) along per-layer
 // velocity so clouds glide continuously at 60 FPS across and between 15-min epochs!
 // Warp uses true epoch alpha (replayAdvect.w) while blend uses smoothed orbit.y (alpha * nxtMix).
-float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx) {
+float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx, bool local) {
     float mip = clamp(log2(max(1.0, footprint * 500.0 * max(.25, orbit.w) / eye.w)), 0.0, 5.0 + log2(max(1.0, orbit.w)));
     float dt = abs(replayAdvect.z);
     float alpha = replayAdvect.w;
@@ -460,12 +470,15 @@ float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx) {
     bool isDyn = dt > .5;
     float2 vLayer = isDyn ? replayLayerVel(gn, layerIdx) : 0;
     float3 gnA = isDyn ? advectSphere(gn, -vLayer, dt * alpha) : gn;
-    float4 a = sampleDualLambert(weatherA, gnA, mip);
+    float4 a = sampleDualLambert(weatherA, gnA, mip, local);
     [branch] if (replayAdvect.z > .5 && mixB > 1e-4) {
-        float4 b = sampleDualLambert(weatherB, advectSphere(gn, vLayer, dt * (1.0 - alpha)), mip);
+        float4 b = sampleDualLambert(weatherB, advectSphere(gn, vLayer, dt * (1.0 - alpha)), mip, local);
         a = lerp(a, b, mixB);
     }
     return a;
+}
+float4 replayAtlasRaw(float3 gn, float footprint, int layerIdx) {
+    return replayAtlasRaw(gn,footprint,layerIdx,false);
 }
 
 // Regional visible cover proxy. Suppress the faint optical tails of
@@ -496,7 +509,8 @@ float2 RegionalMasks(Raster r) : SV_Target {
     float2 xy=(r.uv-.5)*replayShells.w;
     float3 dir=up*sqrt(saturate(1-dot(xy,xy)))+xy.x*east+xy.y*north;
     float3 gn=geographic(dir);
-    return float2(regionMask(gn,0),regionMask(gn,1));
+    bool local = orbit.z<0;
+    return float2(replayAtlasRaw(gn,12000,0,local).r,replayAtlasRaw(gn,12000,1,local).g);
 }
 float2 flightMasks(float3 n, float3 gn) {
     [branch] if (replayShells.w>0) {
@@ -3043,6 +3057,13 @@ float4 BakeWeather(Raster r) : SV_Target {
     // Two overlapping Lambert equal-area disks avoid polar streaks.
     // Leave room around each equator for filtering across the join.
     float2 local = float2(frac(r.uv.x*2),r.pos.y/orbit.w);
+#ifdef ASVC_REPLAY
+    // Reproduce the exact texel centres of the normal 8192x4096 bake.
+    if (orbit.z==2) {
+        float2 origin = r.uv.x<.5 ? oldEye.xy : oldEye.zw-float2(4096,0);
+        local = (origin+float2(frac(r.pos.x/256)*256,r.pos.y))/4096;
+    }
+#endif
     float2 v = (local-.5)/.46;
     float y = 1-dot(v,v);
     if (y<-.18) return 0;

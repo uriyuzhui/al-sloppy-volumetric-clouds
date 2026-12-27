@@ -399,6 +399,7 @@ int main(int argc, char** argv) {
     float edgeStrength = -1;
     float closure = -1;
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
+    bool flightWarp = false;
     bool clearControl = false;
     int rayView = 0;
     bool probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
@@ -474,6 +475,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--flight-warp")) { flightWarp = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
@@ -1527,6 +1529,94 @@ int main(int argc, char** argv) {
             for (int i=0;i<256;i++) { acc+=hist[i]; if (acc>=thresh) { p99=(double)i; break; } }
         };
 
+        if (flightWarp) {
+            // Cape, Jan 11 20:17:58 to 21:49:47. End partway through an
+            // epoch so dropping the future map on deceleration is visible.
+            EXPECT(isV2);
+            float axes[12],eyeDir[3];
+            geoBasis(-80.65f,28.67f,axes,eyeDir);
+            float f=.57735f, pitch=-24.f*.017453293f, c=cosf(pitch), s=sinf(pitch);
+            Params view={{6371000+9340.f,0,0,6371000},{0,0,-f*RW/RH,.1f},{c*f,s*f,0,3000000},
+                         {s,-c,0,0},{.18f,-.56f,-.81f,.5f},{-1,6900,-1.6f,.0017f},
+                         {1.65f,fbSteps,0,0},{fbDiv,0,0,12500},{.45f,.65f,8,.03f}};
+            const double start=10*86400+20*3600+17*60+58, stop=start+5509;
+            H.makePlanetBg(RW,RH,view,&planet.p,true,true);
+            EXPECT(planet.p);
+            puts("frame time gpu_ms atlas_ms height blend alpha stride");
+            for (int i=-48;i<=470;i++) {
+                benchUT=i<0 ? start : i<165 ? start+(i+1)*1000./30 : stop+(i-165)/50.;
+                double ms=0;
+                renderFrame(view,axes,&ms);
+                EXPECT(renderer.lastId==H.frameId && ms>=0);
+                const Params& prev=renderer.previous;
+                double alpha=benchUT/900.-floor(benchUT/900.);
+                printf("%d %.4f %.4f %.4f %.0f %.6f %.6f %.1f\n",i,benchUT,ms,parts[1],
+                    prev.orbit[3]*1536,prev.orbit[1],alpha,prev.orbit[2]);
+                if (i==-1 || (i>=46 && i<=50) || (i>=161 && i<=170) ||
+                    i==180 || i==183 || i==200 || i==250 || i==320 || i==410 || i==440 || i==470) {
+                    uint8_t* pixels=nullptr;
+                    EXPECT(readFrame(&pixels));
+                    char file[64];
+                    snprintf(file,sizeof file,"flight_%d.rgba",i);
+                    EXPECT(saveBuf(file,pixels));
+                    free(pixels);
+                }
+            }
+            // At fixed UT the near weather must survive a reduced atlas,
+            // preview, current-only map and final pair. Exercise both sides
+            // of the equatorial join as well as the reported location.
+            constexpr int side=512, values=side*side*2;
+            static uint16_t reference[values], actual[values];
+            auto masks=[&](uint16_t* dst) {
+                Ref<ID3D11Resource> src;
+                renderer.regionTex.write->GetResource(&src.p);
+                D3D11_TEXTURE2D_DESC td={};
+                td.Width=td.Height=side;
+                td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+                td.Format=DXGI_FORMAT_R16G16_UNORM;
+                td.Usage=D3D11_USAGE_STAGING;
+                td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                Ref<ID3D11Texture2D> staging;
+                CHECK(H.device->CreateTexture2D(&td,nullptr,&staging.p));
+                H.ctx->CopyResource(staging.p,src.p);
+                D3D11_MAPPED_SUBRESOURCE pix={};
+                CHECK(H.ctx->Map(staging.p,0,D3D11_MAP_READ,0,&pix));
+                for (int row=0;row<side;row++)
+                    memcpy(dst+2*side*row,(const uint8_t*)pix.pData+row*pix.RowPitch,4*side);
+                H.ctx->Unmap(staging.p,0);
+                return true;
+            };
+            const float latitudes[]={28.67f,0.f,-45.f};
+            for (float lat:latitudes) {
+                geoBasis(-80.65f,lat,axes,eyeDir);
+                benchUT=ceil(benchUT/900.)*900.+300;
+                for (int i=0;i<48;i++) renderFrame(view,axes,nullptr);
+                EXPECT(!renderer.warpMasks && renderer.nxtMix==1);
+                // Accelerate for two epochs, then freeze the same instant.
+                for (int i=0;i<54;i++) {
+                    benchUT+=900./27;
+                    renderFrame(view,axes,nullptr);
+                }
+                EXPECT(renderer.warpMasks && renderer.warpSize==1024);
+                EXPECT(renderer.previous.replayShells[3]>0 && masks(reference));
+                for (int i=1;i<=48;i++) {
+                    renderFrame(view,axes,nullptr);
+                    if (i!=3 && i!=19 && i!=48) continue;
+                    EXPECT(masks(actual));
+                    int peak=0;
+                    double mean=0;
+                    for (int j=0;j<values;j++) {
+                        int diff=abs(int(actual[j])-int(reference[j]));
+                        if (diff>peak) peak=diff;
+                        mean+=diff;
+                    }
+                    printf("Flight masks lat %.2f hold %d mean %.6f max %d /65535\n",lat,i,mean/values,peak);
+                    EXPECT(peak<=257 && mean/values<2.);
+                }
+                EXPECT(!renderer.warpMasks && renderer.nxtMix==1);
+            }
+            return 0;
+        }
         if (warpBench || semantics) {
             EXPECT(isV2);
             float axes[12],eyeDir[3];
