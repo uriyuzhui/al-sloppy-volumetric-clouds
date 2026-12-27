@@ -746,6 +746,26 @@ the same weather stream, time and cameras using the following commands.
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr probes --ray-view density --shader-cache .build/shader_cache
 ```
 
+### Adaptive flight refresh trial
+
+Use `--refresh-sweep --physical-sky` with the ERA5 replay harness at
+2560×1440, divisor 2 and 32 steps. Repeat with `--adaptive-refresh`
+in a separate directory. The first track holds 101 metres per frame.
+The remaining tracks cover slow drift, a speed ramp with a stop, a
+turn and fast travel. The ramp checks the layout on each tick.
+`--clear-control` also accepts the switch for isolated weather tests.
+Compare the live and settled captures at native scale. Inspect fine
+edges and alternating columns on successive frames before adoption.
+
+The trial enables bit 6 of the development switch. Shipping defaults
+stay unchanged. The scheduler only replaces full refresh during steady
+translation at 1.5–12 km with a fixed lens and enough valid history.
+It enters at 100 to under 130 metres per frame and exits at 150 metres
+per frame or when the existing cheaper grid takes over. The printed
+layout `2x1` traces alternating columns and all rows of the flight buffer.
+These thresholds refer to camera displacement per rendered frame,
+so slow flights may never enter the trial.
+
 ### Flight horizon and atmospheric scattering
 
 Use `--ray-view stats` for a probe-count image and a per-track
