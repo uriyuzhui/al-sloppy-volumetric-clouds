@@ -1660,12 +1660,17 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float3 uv = pL/(16900*style.x)-up*.032*sin(6*style.z);
     float4 shape = noise3(uv);
 #ifdef ASVC_REPLAY
-    // Larger coherent billows carry the outline. Reserve the finest
-    // erosion for the growing edge of a turret.
-    float4 detail = noise3(uv*2.77+.038*shape.abr);
+    // Broad storms carry larger folds. The tile's footprint is stable
+    // through the life cycle, so changing energy cannot slide the noise.
+    float3 lobe = uv*lerp(1,.70,cell.growth.y);
+    float4 detail = noise3(lobe*2.08+.036*shape.abr);
+    float folds = (detail.g-.5)*.061+(detail.r-.5)*.032;
+    if (fine>0) {
+        float4 tuft = noise3(lobe*7.55+.032*detail.abr);
+        folds += fine*((tuft.g-.5)*.021+(tuft.r-.5)*.007);
+    }
 #else
     float4 detail = noise3(uv*3.61+.038*shape.abr);
-#endif
     float folds = (detail.g-.5)*.063+(detail.r-.5)*.032;
     if (fine>0) {
         float4 tuft = noise3(uv*11.8+.036*detail.abr);
@@ -1675,6 +1680,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
         float4 bead = noise3(uv*38+.045*tuft.abr);
         folds += saturate(fine*2-1)*(bead.g-.5)*lerp(.003,.008,relief);
     }
+#endif
     // A mature column loses its smaller protrusions as it feeds
     // the ice outflow. Young towers keep their rounded growing tips.
     float column = mature*smoothstep(.15,.66,z);
@@ -1765,6 +1771,23 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     float tower = smoothstep(lerp(-.024,.009,crisp),lerp(.069,.017,crisp),max(core,turrets));
     // A broad skylight probe covers both sides of a narrow boundary.
     if (cone>0) tower = smoothstep(.012-cone,.012+cone,max(core,turrets));
+    tower *= (1-mature*smoothstep(.81,.86,z))*(1-.25*column);
+    float taper = smoothstep(.015,.12,h)*(1-smoothstep(.96,1,z));
+#ifdef ASVC_REPLAY
+    taper *= smoothstep(.005,.067,z+.062*(shape.g-.53));
+    tower *= 1-.29*crisp;
+    float falloff = 1-smoothstep(.095,.169,d2);
+#else
+    float falloff = 1-smoothstep(.09,.14,d2);
+#endif
+    float shaft = tower*(1+4.65*crisp*crisp);
+#ifdef ASVC_REPLAY
+    // No ice before glaciation. Below z=.5 there are no strands, so
+    // |fiber|<.31 and |feather|<.82 for UNORM noise. Even the lowest
+    // anvil starts above .723-.038-.043-.016-.021-2*.036 = .533.
+    [branch] if (mature<=.32 || z<.5)
+        return shaft*taper*smoothstep(.10,.38,energy)*falloff;
+#endif
     // Keep incipient storms rounded. The cap broadens and shears as
     // the cell matures, and different cells reach different widths.
     float spread = mature*lerp(.71,1,smoothstep(.18,.81,seed.r));
@@ -1815,16 +1838,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     // Hold the ice fan back until the rising core actually reaches it.
     anvil *= 1.27*smoothstep(.32,.83,mature);
 #endif
-    tower *= (1-mature*smoothstep(.81,.86,z))*(1-.25*column);
-    float taper = smoothstep(.015,.12,h)*(1-smoothstep(.96,1,z));
-#ifdef ASVC_REPLAY
-    taper *= smoothstep(.005,.067,z+.062*(shape.g-.53));
-    tower *= 1-.29*crisp;
-    float falloff = 1-smoothstep(.095,.169,d2);
-#else
-    float falloff = 1-smoothstep(.09,.14,d2);
-#endif
-    return max(tower*(1+4.65*crisp*crisp),anvil*mature)*taper*
+    return max(shaft,anvil*mature)*taper*
         smoothstep(.10,.38,energy)*falloff;
 }
 
