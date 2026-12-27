@@ -588,10 +588,13 @@ namespace asvc
 
         const string MapLock = "ASVC.Settings.Map";
         bool PanelVisible { get { return show && !uiHidden && button!=null; } }
+        int panelClosedFrame = -1;
 
         internal bool OverPanel(Vector2 pointer)
         {
-            return PanelVisible && panel.Contains(new Vector2(pointer.x,Screen.height-pointer.y));
+            // IMGUI can close before the EventSystem processes the same click.
+            return (PanelVisible || panelClosedFrame==Time.frameCount) &&
+                panel.Contains(new Vector2(pointer.x,Screen.height-pointer.y));
         }
 
         void ReleaseMapLock() { InputLockManager.RemoveControlLock(MapLock); }
@@ -669,7 +672,11 @@ namespace asvc
                 SelectPreset(original[SettingsFile.Selection]);
             }
             if (GUILayout.Button("Apply (Reload)")) ReloadPanel();
-            if (GUILayout.Button("Close")) { ClosePanel(); button.SetFalse(false); }
+            if (GUILayout.Button("Close")) {
+                panelClosedFrame=Time.frameCount;
+                ClosePanel();
+                button.SetFalse(false);
+            }
             GUILayout.EndHorizontal();
             GUILayout.Box(stats, GUILayout.Width(450), GUILayout.Height(100));
             GUI.DragWindow(new Rect(0,0,panel.width,24));
