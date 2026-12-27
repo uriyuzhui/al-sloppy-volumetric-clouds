@@ -7,7 +7,6 @@ using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
 using KSP.UI.Screens;
-using System.Text.RegularExpressions;
 
 [assembly: System.Reflection.AssemblyTitle("Al-Sloppy Volumetric Clouds")]
 [assembly: System.Reflection.AssemblyVersion("0.1.2.0")]
@@ -22,7 +21,6 @@ namespace asvc
         [DllImport("kernel32.dll", ExactSpelling = true)]
         static extern IntPtr GetProcAddress(IntPtr module, string name);
 
-        internal delegate IntPtr SetupProc(IntPtr texture, byte[] noise, string shader);
         internal delegate int FlareProc(IntPtr texture);
         internal static FlareProc BindFlare;
         internal delegate int ExhaustProc(int id, IntPtr texture);
@@ -30,17 +28,12 @@ namespace asvc
         internal delegate int ParticleProc(int id, IntPtr black, IntPtr white);
         internal static ParticleProc SubmitParticles;
         internal delegate int ReloadProc(string shader);
-        internal delegate void SubmitProc(int id, float[] values);
-        internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
         internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise, string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
         internal delegate int OrbitDetailProc(float[] edges, int count);
         internal static OrbitDetailProc SetOrbitDetail;
         internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
         internal delegate void StatusProc(StringBuilder result, int length);
-        internal static SetupProc Setup;
         internal static ReloadProc Reload;
-        internal static SubmitProc Submit;
-        internal static SetupEarthProc SetupEarth;
         internal static SetupEarthFileProc SetupEarthFile;
         internal static SubmitEarthProc SubmitEarth;
         internal static StatusProc Status;
@@ -54,15 +47,11 @@ namespace asvc
         {
             IntPtr dll = LoadLibraryW(path);
             if (dll == IntPtr.Zero) throw new IOException("Could not load " + path);
-            Setup = Bind<SetupProc>(dll,"Setup");
             Reload = Bind<ReloadProc>(dll,"Reload");
             BindFlare = Bind<FlareProc>(dll,"BindFlare");
             SubmitExhaust = Bind<ExhaustProc>(dll,"SubmitExhaust");
             SubmitParticles = Bind<ParticleProc>(dll,"SubmitParticles");
-            Submit = Bind<SubmitProc>(dll,"SubmitFrame");
-            SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
-            IntPtr efPtr = GetProcAddress(dll, "SetupEarthFile");
-            SetupEarthFile = efPtr != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(efPtr, typeof(SetupEarthFileProc)) as SetupEarthFileProc : null;
+            SetupEarthFile = Bind<SetupEarthFileProc>(dll,"SetupEarthFile");
             SetOrbitDetail = Bind<OrbitDetailProc>(dll,"SetOrbitDetail");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
             Status = Bind<StatusProc>(dll,"Status");
@@ -73,124 +62,6 @@ namespace asvc
             var text = new StringBuilder(4096);
             Status(text, text.Capacity);
             return text.ToString();
-        }
-    }
-
-    internal sealed class Profile
-    {
-        public readonly float bottom, top, wind, cover, extinction, shadows, scale, divisor, steps, flip, diagnostics;
-        public readonly int stage, sunlightProbes;
-        public readonly float cameraTermination, horizonFade;
-        public readonly bool horizonScattering;
-        public const int DefaultSunlightProbes = 8;
-        public const float DefaultCameraTermination = .03f;
-        public readonly float haze, mapDivisor, stormTop, shafts, shine;
-        public readonly bool earthWeather;
-        public readonly float replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed, overcastClosure;
-        public readonly bool reducePausedRendering;
-        public readonly bool menuClouds, restoreExhaust;
-        public readonly string replayDefines;
-        public readonly ulong seed;
-
-        // Pair order matches the final four registers of the shader's Frame buffer.
-        internal static readonly string[] OrbitKeys = {
-            "orbitMip30Start", "orbitMip30End",
-            "orbitMip30FarStart", "orbitMip30FarEnd",
-            "orbitMip84Start", "orbitMip84End",
-            "orbitLightMip30Start", "orbitLightMip30End",
-            "orbitLightMip84Start", "orbitLightMip84End",
-            "orbitReliefStart", "orbitReliefEnd",
-            "orbitShadowStart", "orbitShadowEnd",
-            "orbitLowShadowStart", "orbitLowShadowEnd"
-        };
-        public readonly float[] orbitDetail = {
-            470,810, 1590,2270, 1350,1950, 320,620, 790,1280, 470,1250, 640,1410, 680,1480
-        };
-
-        public Profile(ConfigNode data, bool earth)
-        {
-            // Legacy overrides remain readable for installations without a replay.
-            bottom = data.HasValue("base") ? Read(data,"base",100,30000) : (earth ? 1350 : 1550);
-            top = data.HasValue("top") ? Read(data,"top",bottom+200,50000) : (earth ? 6900 : 5550);
-            if (top < bottom+200) throw new FormatException("Invalid top");
-            stormTop = data.HasValue("stormTop") ? Read(data,"stormTop",top,50000) :
-                (data.HasValue("top") ? top : (earth ? 12500 : 8950));
-            wind = data.HasValue("wind") ? Read(data,"wind",-200,200) : (earth ? 16 : 12);
-            cover = data.HasValue("coverage") ? Read(data,"coverage",0,1) : (earth ? .36f : .45f);
-            extinction = Read(data,"extinction",0,.02f);
-            shadows = Read(data,"shadows",0,1);
-            scale = Read(data,"scale",.1f,10);
-            divisor = Mathf.Round(Read(data,"divisor",1,4));
-            steps = Mathf.Round(Read(data,"steps",16,192));
-            sunlightProbes = data.HasValue("sunlightProbes") ?
-                (int)Read(data,"sunlightProbes",1,15) : DefaultSunlightProbes;
-            cameraTermination = data.HasValue("cameraTermination") ?
-                Read(data,"cameraTermination",.001f,.1f) : DefaultCameraTermination;
-            flip = Mathf.Round(Read(data,"flipY",-1,1));
-            haze = Read(data,"haze",0,1);
-            horizonFade = data.HasValue("horizonFade") ? Read(data,"horizonFade",0,1) : .61f;
-            horizonScattering = !data.HasValue("horizonScattering") || Read(data,"horizonScattering",0,1)==1;
-            shafts = data.HasValue("sunShafts") ? Read(data,"sunShafts",0,1) : .8f;
-            shine = data.HasValue("planetShine") ? Read(data,"planetShine",0,1) : .65f;
-            mapDivisor = Mathf.Round(Read(data,"mapDivisor",1,4));
-            diagnostics = Read(data,"diagnostics",0,5);
-            stage = (int)Read(data,"stage",0,4);
-            foreach (string key in new[]{"divisor","mapDivisor","steps","sunlightProbes","flipY","diagnostics","stage",
-                "earthWeather","horizonScattering","menuClouds","restoreExhaust","reducePausedRendering"}) {
-                if (!data.HasValue(key)) continue;
-                float value=Read(data,key,-1,192);
-                if (value!=Mathf.Round(value) || (key=="earthWeather" && (value<0 || value>1)) ||
-                    (key=="reducePausedRendering" && (value<0 || value>1)))
-                    throw new FormatException("Invalid "+key);
-            }
-            menuClouds = !data.HasValue("menuClouds") || Read(data,"menuClouds",0,1)==1;
-            restoreExhaust = !data.HasValue("restoreExhaust") || Read(data,"restoreExhaust",0,1)==1;
-            earthWeather = data.HasValue("earthWeather") && Read(data,"earthWeather",0,1) == 1;
-            replayLow = data.HasValue("replayLow") ? Read(data,"replayLow",100,49998) : (earth ? 2500 : 3000);
-            replayMid = data.HasValue("replayMid") ? Read(data,"replayMid",101,49999) : (earth ? 6500 : 11500);
-            replayHigh = data.HasValue("replayHigh") ? Read(data,"replayHigh",102,50000) : (earth ? 12500 : 22000);
-            if (!(replayLow < replayMid && replayMid < replayHigh))
-                throw new FormatException("Expected replayLow < replayMid < replayHigh");
-            for (int i=0; i<OrbitKeys.Length; i++) {
-                string key=OrbitKeys[i];
-                if (data.HasValue(key)) orbitDetail[i]=Read(data,key,0,100000);
-                if (i%2==1 && orbitDetail[i]<=orbitDetail[i-1])
-                    throw new FormatException(key+" must exceed "+OrbitKeys[i-1]);
-            }
-            weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;
-            replaySpeed = data.HasValue("replaySpeed") ? Read(data,"replaySpeed",0,100) : 1;
-            overcastClosure = data.HasValue("overcastClosure") ? Read(data,"overcastClosure",0,1) : .6f;
-            // Specialize only opt-in profiles so ordinary flight pays no per-probe branches.
-            int sparse = Level(data,"sparseCumulus",1);
-            int sun = Level(data,"distantSunProbes",15);
-            int cutoff = Level(data,"weakLayerCut",2);
-            int distant = Level(data,"distantSampling",2);
-            int coarse = Level(data,"coarseWeather",1);
-            replayDefines = (sparse==0 ? "" : "#define ASVC_SPARSE_CUMULUS 1\n")
-                + (sun==0 ? "" : "#define ASVC_DISTANT_SUN "+sun.ToString(CultureInfo.InvariantCulture)+"\n")
-                + (cutoff==0 ? "" : "#define ASVC_BLEND_CUT "+(cutoff==1 ? ".035" : ".05")+"\n")
-                + (distant==0 ? "" : "#define ASVC_DISTANT_STEP "+(distant==1 ? "390" : "580")+"\n")
-                + (coarse==0 ? "" : "#define ASVC_COARSE_WEATHER 1\n");
-            reducePausedRendering = !data.HasValue("reducePausedRendering") ||
-                Read(data,"reducePausedRendering",0,1) == 1;
-            seed = data.HasValue("weatherSeed") ?
-                ulong.Parse(data.GetValue("weatherSeed"),CultureInfo.InvariantCulture) : 73129UL;
-        }
-
-        static int Level(ConfigNode data, string key, int max)
-        {
-            if (!data.HasValue(key)) return 0;
-            float value=Read(data,key,0,max);
-            if (value!=Mathf.Round(value)) throw new FormatException("Invalid "+key);
-            return (int)value;
-        }
-
-        static float Read(ConfigNode data, string key, float min, float max)
-        {
-            float value;
-            if (!float.TryParse(data.GetValue(key), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
-                || !(value >= min && value <= max)) throw new FormatException("Invalid " + key);
-            return value;
         }
     }
 
@@ -261,11 +132,8 @@ namespace asvc
         CameraEvent stage;
         readonly float[] frame = new float[36];
         readonly float[] axes = new float[12];
-        bool earthReady, earthReplay, earthReplayV2;
         readonly float[] menuAxes = new float[12];
         bool menuAxesReady;
-        string generatorPath;
-        DateTime generatorTime;
         readonly HashSet<int> seen = new HashSet<int>();
         string directory, shaderPath, configPath, status;
         DateTime shaderTime;
@@ -319,13 +187,12 @@ namespace asvc
                     throw new NotSupportedException("Requires Windows x64 D3D11 and reversed Z");
                 directory = Path.Combine(KSPUtil.ApplicationRootPath,"GameData/AlSloppyVolumetricClouds/PluginData");
                 shaderPath = Path.Combine(directory,"asvc.hlsl");
-                // ModuleManager has finished patching by the main menu. Keep
-                // the selected file hot-reloadable and restrict paths to shipped profiles.
+                // ModuleManager selects the planet before the main menu.
                 ConfigNode[] selectors = GameDatabase.Instance.GetConfigNodes("ASVC_SELECTION");
                 string selected = selectors.Length == 0 ? "Kerbin" : selectors[0].GetValue("profile");
                 if (selected != "Kerbin" && selected != "Earth")
                     throw new InvalidDataException("Invalid ASVC_SELECTION profile");
-                configPath = Path.Combine(directory,selected == "Earth" ? "rss.cfg" : "home.cfg");
+                configPath = Path.Combine(directory,"settings.cfg");
                 Debug.Log(Prefix + "Selected profile " + selected);
                 rss = selected == "Earth";
                 if (rss) auroraAltitude=EarthAuroraAltitude();
@@ -336,9 +203,12 @@ namespace asvc
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
                 IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
-                if (profile.earthWeather && (rss || File.Exists(Path.Combine(directory,"earth.bin"))))
-                    SetupEarth(anchor,bytes);
-                if (!earthReady) render = Native.Setup(anchor,bytes,File.ReadAllText(shaderPath));
+                startupFile=profile.weatherFile;
+                string archive=Path.Combine(directory,"Weather",startupFile);
+                if (!File.Exists(archive) && startupFile==defaults.Values[SettingsFile.Archive])
+                    archive=Path.Combine(directory,"earth.bin");
+                if (!File.Exists(archive)) throw new FileNotFoundException("Missing PluginData/Weather/"+startupFile);
+                render=Native.SetupEarthFile(anchor,bytes,EarthSource(),archive);
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
@@ -346,67 +216,16 @@ namespace asvc
                 Camera.onPostRender += RestoreMapOverlays;
                 Debug.Log(Prefix + "Ready. Alt+C toggles clouds. Color space " + QualitySettings.activeColorSpace);
             }
-            catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
+            catch (Exception ex) {
+                startupError="Clouds unavailable. Check settings.cfg and the bundled ERA5 file, then restart KSP.\n"+ex.Message;
+                Debug.LogError(Prefix+ex);
+            }
         }
 
-        string startupDefines;
+        string startupDefines, startupFile, startupError;
         string EarthSource()
         {
-            string baseSrc = "#define ASVC_EARTH 1\n" + (earthReplay ? startupDefines : "") + File.ReadAllText(shaderPath);
-            if (!earthReplay && !string.IsNullOrEmpty(generatorPath) && File.Exists(generatorPath))
-                return baseSrc + "\n" + File.ReadAllText(generatorPath);
-            return baseSrc;
-        }
-
-        void SetupEarth(IntPtr anchor, byte[] noise)
-        {
-            try
-            {
-                generatorPath = Path.Combine(directory,"synoptic.hlsl");
-                generatorTime = File.Exists(generatorPath) ? File.GetLastWriteTimeUtc(generatorPath) : DateTime.MinValue;
-                string path = Path.Combine(directory,"earth.bin");
-                byte[] hdr = new byte[8];
-                using (var fs = File.OpenRead(path))
-                {
-                    if (fs.Read(hdr, 0, 8) < 8)
-                        throw new InvalidDataException("Earth atlas file too short");
-                }
-                bool isMagic = hdr[0] == (byte)'A' && hdr[1] == (byte)'S' &&
-                               hdr[2] == (byte)'V' && hdr[3] == (byte)'R';
-                uint ver = BitConverter.ToUInt32(hdr, 4);
-                if (!rss && (!isMagic || (ver != 1 && ver != 2)))
-                    throw new InvalidDataException("Kerbin requires ASVR replay data");
-                if (isMagic && ver == 2)
-                {
-                    if (Native.SetupEarthFile == null)
-                        throw new InvalidOperationException("Native plugin lacks SetupEarthFile for ASVR v2");
-                    earthReplay = true;
-                    earthReplayV2 = true;
-                    render = Native.SetupEarthFile(anchor, noise, EarthSource(), path);
-                    if (render == IntPtr.Zero)
-                        throw new InvalidOperationException(Native.Report());
-                    earthReady = true;
-                    Debug.Log(Prefix + "Earth ERA5 streaming replay (ASVR v2) available");
-                    return;
-                }
-                byte[] atlas = File.ReadAllBytes(path);
-                bool isReplay = isMagic && ver == 1 && atlas.Length > 288;
-                if (!isReplay && atlas.Length != 240*120*4*24)
-                    throw new InvalidDataException("Invalid Earth atlas size");
-                earthReplay = isReplay;
-                earthReplayV2 = false;
-                render = Native.SetupEarth(anchor,noise,EarthSource(),atlas,atlas.Length);
-                if (render == IntPtr.Zero)
-                    throw new InvalidOperationException(Native.Report());
-                earthReady = true;
-                Debug.Log(Prefix + (isReplay ? "Earth ERA5 replay weather available" : "Earth weather available"));
-            }
-            catch (Exception ex)
-            {
-                earthReplay = false;
-                earthReplayV2 = false;
-                Debug.LogWarning(Prefix + "Using procedural weather. Earth provider unavailable. " + ex.Message);
-            }
+            return "#define ASVC_EARTH 1\n"+startupDefines+File.ReadAllText(shaderPath);
         }
 
         void SetPausedRendering(bool value)
@@ -449,26 +268,25 @@ namespace asvc
 
         void Update()
         {
+            EnsureToolbar();
+            if (startupError!=null) return;
             if ((Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)) && Input.GetKeyDown(KeyCode.C))
             {
-                active = !active;
+                SelectPreset(active ? "NONE" : lastPreset);
                 Debug.Log(Prefix + "Active " + active);
             }
             UpdateScreenshot();
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
             if (backdrop != null && Time.realtimeSinceStartup-lastParticles>2) ReleaseBackdrop();
-            EnsureToolbar();
             if (Time.realtimeSinceStartup < nextPoll) return;
             nextPoll = Time.realtimeSinceStartup + 1;
             try
             {
                 DateTime time = File.GetLastWriteTimeUtc(shaderPath);
-                DateTime generator = (earthReady && !earthReplay && File.Exists(generatorPath)) ? File.GetLastWriteTimeUtc(generatorPath) : generatorTime;
-                if (time != shaderTime || generator != generatorTime)
+                if (time != shaderTime)
                 {
                     shaderTime = time;
-                    generatorTime = generator;
-                    if (Native.Reload(earthReady ? EarthSource() : File.ReadAllText(shaderPath)) == 0)
+                    if (Native.Reload(EarthSource()) == 0)
                         Debug.LogError(Prefix + Native.Report());
                     else Debug.Log(Prefix + "Updated shaders");
                 }
@@ -515,86 +333,87 @@ namespace asvc
         Texture2D icon;
         bool show, semanticMap;
         int rayView;
-        Rect panel = new Rect(120,95,390,490);
+        Rect panel = new Rect(120,95,480,490);
         Vector2 scroll;
         string notice = "";
-        static readonly string[] generalKeys = {
-            "divisor","mapDivisor","steps","sunlightProbes","cameraTermination",
-            "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
-            "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
-            "earthWeather","overcastClosure","horizonFade","horizonScattering","sparseCumulus","distantSunProbes",
-            "weakLayerCut","distantSampling","coarseWeather"
-        };
-        static readonly string[] keys = PanelKeys();
-        static string[] PanelKeys()
-        {
-            var all = new List<string>(generalKeys);
-            all.AddRange(Profile.OrbitKeys);
-            return all.ToArray();
-        }
-        static bool QualityOption(string key)
-        {
-            return key=="sparseCumulus" || key=="distantSunProbes" || key=="weakLayerCut"
-                || key=="distantSampling" || key=="coarseWeather";
-        }
-        string[] values, original;
+        SettingsFile defaults;
+        Dictionary<string,string> original, values;
+        string lastPreset="BALANCED";
+        readonly HashSet<string> expanded=new HashSet<string>{"QUALITY"};
+        static readonly string[] Groups={"QUALITY","GENERAL","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
 
         void LoadPanel()
         {
-            ConfigNode node = ConfigNode.Load(configPath).GetNode("ASVC");
-            Profile next = new Profile(node, Path.GetFileName(configPath) == "rss.cfg");
-            var fields = new string[keys.Length];
-            for (int i=0;i<keys.Length;i++)
-            {
-                string k=keys[i];
-                fields[i]=node.GetValue(k) ?? (
-                    i>=generalKeys.Length ? next.orbitDetail[i-generalKeys.Length].ToString(CultureInfo.InvariantCulture) :
-                    QualityOption(k) ? "0" :
-                    k=="sunlightProbes" ? Profile.DefaultSunlightProbes.ToString(CultureInfo.InvariantCulture) :
-                    k=="cameraTermination" ? Profile.DefaultCameraTermination.ToString(CultureInfo.InvariantCulture) :
-                    k=="horizonFade" ? "0.61" : k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
-                    k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
-            }
+            defaults=new SettingsFile(File.ReadAllText(configPath+".default"));
+            var disk=SettingsFile.Open(configPath,defaults,rss);
+            var data=disk.WithDefaults(defaults);
+            InstallProfile(data,new Profile(data,rss));
+        }
+
+        void InstallProfile(Dictionary<string,string> data,Profile next)
+        {
             if (Native.SetOrbitDetail(next.orbitDetail,next.orbitDetail.Length)==0)
                 throw new InvalidOperationException("Invalid orbital detail settings");
-            original=fields;
-            values=(string[])fields.Clone();
+            original=data;
+            values=new Dictionary<string,string>(data);
+            Activate(next);
+        }
+
+        void Activate(Profile next)
+        {
+            if (profile!=null && profile.preset!=next.preset) ++sequence;
             profile=next;
+            active=next.preset!="NONE";
+            if (active) lastPreset=next.preset;
+        }
+
+        void SelectPreset(string preset)
+        {
+            // Preview immediately with applied values. Keep unsaved edits per preset.
+            var data=new Dictionary<string,string>(original);
+            data[SettingsFile.Selection]=preset;
+            try {
+                Activate(new Profile(data,rss));
+                values[SettingsFile.Selection]=preset;
+                notice="";
+            } catch (Exception e) { notice=e.Message; }
         }
 
         void ReloadPanel()
         {
-            try
-            {
-                // Merge only edited keys into the latest disk copy, retaining comments.
-                string disk=File.ReadAllText(configPath), text=disk;
-                ConfigNode node=ConfigNode.Load(configPath).GetNode("ASVC");
-                for (int i=0;i<keys.Length;i++)
-                {
-                    if (values[i]==original[i]) continue;
-                    string key=keys[i], value=values[i].Trim();
-                    if (!Regex.IsMatch(value,@"^[0-9.eE+\-]+$")) throw new FormatException("Invalid "+key);
-                    string pattern=@"(?m)^([ \t]*"+key+@"[ \t]*=[ \t]*)[^\s/]+";
-                    if (node.HasValue(key)) {
-                        var match=new Regex(pattern);
-                        if (!match.IsMatch(text)) throw new FormatException("Check "+key+" in file");
-                        text=match.Replace(text,"${1}"+value,1);
-                    } else text=text.Insert(text.LastIndexOf('}'),"    "+key+" = "+value+Environment.NewLine);
-                    node.SetValue(key,value,true);
-                }
-                new Profile(node, Path.GetFileName(configPath) == "rss.cfg");
-                if (text!=disk) {
-                    string temp=configPath+".tmp";
-                    File.WriteAllText(temp,text);
-                    File.Replace(temp,configPath,null);
-                }
-                LoadPanel();
-                notice=profile.earthWeather && !earthReady ?
-                    "Procedural weather. Add earth.bin and restart for replay." :
-                    profile.replayDefines!=startupDefines ? "Saved. Restart KSP for shader options." : "Profile reloaded.";
+            try {
+                Dictionary<string,string> data;
+                Profile next=defaults.Apply(configPath,original,values,rss,out data);
+                InstallProfile(data,next);
+                notice=profile.replayDefines!=startupDefines || profile.weatherFile!=startupFile ?
+                    "Saved. Restart KSP for weather or shader changes." : "Settings applied.";
                 Debug.Log(Prefix+notice);
+            } catch (Exception e) { notice="Apply failed. "+e.Message; }
+        }
+
+        void DrawSettings()
+        {
+            foreach (string group in Groups) {
+                string section=group=="PLANET" ? (rss ? "EARTH" : "KERBIN") : group;
+                string prefix=section+"/";
+                if (group=="QUALITY") {
+                    if (profile.preset=="ULTRA" || !active) continue;
+                    prefix+=profile.preset+"/";
+                }
+                bool open=expanded.Contains(group);
+                string label=section.Replace('_',' ')+(group=="EXPERIMENTAL" ? " (restart KSP)" : "");
+                if (GUILayout.Button((open ? "- " : "+ ")+label)) {
+                    if (open) expanded.Remove(group); else expanded.Add(group);
+                }
+                if (!open) continue;
+                foreach (string key in defaults.Keys) {
+                    if (!key.StartsWith(prefix,StringComparison.Ordinal)) continue;
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label(key.Substring(prefix.Length)+(values[key]!=original[key] ? " *" : ""),GUILayout.Width(185));
+                    values[key]=GUILayout.TextField(values[key],key==SettingsFile.Archive ? 180 : 32,GUILayout.Width(222));
+                    GUILayout.EndHorizontal();
+                }
             }
-            catch (Exception e) { notice="Reload failed. "+e.Message; }
         }
 
         void EnsureToolbar()
@@ -619,20 +438,27 @@ namespace asvc
 
         void OnGUI()
         {
-            if (!show || button==null || values==null) return;
-            panel.height=Mathf.Min(620,Screen.height-20);
+            if (!show || button==null) return;
+            panel.height=Mathf.Min(665,Screen.height-20);
             panel.x=Mathf.Clamp(panel.x,0,Mathf.Max(0,Screen.width-panel.width));
             panel.y=Mathf.Clamp(panel.y,0,Mathf.Max(0,Screen.height-panel.height));
-            panel=GUILayout.Window(GetInstanceID(),panel,DrawPanel,"ASVC   /   "+Path.GetFileName(configPath));
+            panel=GUILayout.Window(GetInstanceID(),panel,DrawPanel,"ASVC   /   "+(rss ? "Earth" : "Kerbin"));
         }
 
         void DrawPanel(int id)
         {
-            GUILayout.Label("Alt+C   Toggle clouds");
-            active=GUILayout.Toggle(active,"Clouds enabled");
+            if (startupError!=null) {
+                GUILayout.Label(startupError);
+                if (GUILayout.Button("Close")) button.SetFalse(false);
+                GUI.DragWindow();
+                return;
+            }
+            GUILayout.Label("Quality"+(profile.preset!=original[SettingsFile.Selection] ? " *" : "")+"     Alt+C toggles clouds");
+            int current=Array.IndexOf(SettingsFile.Presets,profile.preset);
+            int choice=GUILayout.Toolbar(current,SettingsFile.Presets);
+            if (choice!=current && choice>=0) SelectPreset(SettingsFile.Presets[choice]);
             highQualityScreenshots=GUILayout.Toggle(highQualityScreenshots,"High-quality F1 screenshot");
-            bool replay = earthReady && earthReplay && profile.earthWeather;
-            if (replay) {
+            if (active) {
                 semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
                 if (!semanticMap) {
                     rayView=GUILayout.Toolbar(rayView,new[]{"Normal","Fresh rays","Probe count"});
@@ -643,31 +469,24 @@ namespace asvc
                     }
                 }
             }
-            if (replay && semanticMap) {
+            if (active && semanticMap) {
                 GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
                 GUILayout.Label("Orange = broken    White = overcast");
-            } else if (!replay || rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            float reserved = 24 + (replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300);
+            } else if (active && rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
+            float reserved = 32 + (active ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300);
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
-            for (int i=0;i<keys.Length;i++) {
-                if (!replay && (i>=generalKeys.Length || keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
-                if (keys[i]=="horizonFade" && !replay) continue;
-                if (keys[i]=="horizonScattering" && (!replay || Path.GetFileName(configPath)!="rss.cfg")) continue;
-                if (i==generalKeys.Length) GUILayout.Label("Orbit detail (m/pixel, reloadable)");
-                if (keys[i]=="sparseCumulus") GUILayout.Label("Experimental replay options (restart KSP)");
-                GUILayout.BeginHorizontal();
-                GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
-                values[i]=GUILayout.TextField(values[i],32,GUILayout.Width(135));
-                GUILayout.EndHorizontal();
-            }
+            DrawSettings();
             GUILayout.EndScrollView();
-            GUILayout.Label(notice=="" ? "Reload saves starred edits and reads the file." : notice);
+            GUILayout.Label(notice=="" ? "Apply saves starred edits and reloads settings." : notice);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Discard edits")) { values=(string[])original.Clone(); notice=""; }
-            if (GUILayout.Button("Reload config")) ReloadPanel();
+            if (GUILayout.Button("Discard edits")) {
+                values=new Dictionary<string,string>(original);
+                SelectPreset(original[SettingsFile.Selection]);
+            }
+            if (GUILayout.Button("Apply (Reload)")) ReloadPanel();
             if (GUILayout.Button("Close")) { show=false; button.SetFalse(false); }
             GUILayout.EndHorizontal();
-            GUILayout.Box(stats, GUILayout.Width(370), GUILayout.Height(100));
+            GUILayout.Box(stats, GUILayout.Width(450), GUILayout.Height(100));
             GUI.DragWindow(new Rect(0,0,panel.width,24));
         }
 
@@ -692,28 +511,25 @@ namespace asvc
         // Rotate geographic coordinates, never the camera or the light.
         void SubmitWeather(double time,int bodyId)
         {
-            if (earthReplay)
-            {
-                double angle=profile.weatherLongitude*(Math.PI/180);
-                double c=Math.Cos(angle), s=Math.Sin(angle);
-                for (int i=0;i<3;i++) {
-                    double x=axes[i], z=axes[i+8];
-                    axes[i]=(float)(x*c-z*s);
-                    axes[i+8]=(float)(x*s+z*c);
-                }
-                // The fourth column is padding in the 3x3 geographic transform.
-                axes[3]=profile.replayLow;
-                axes[7]=profile.replayMid;
-                axes[11]=profile.replayHigh;
-                // Negative values distinguish replay closure from old clients'
-                // nonnegative procedural coverage without changing the frame ABI.
-                frame[22]=-1f-profile.overcastClosure;
-                // Replay derives phase from UT. Use the otherwise unused
-                // phase slot to signal a fade (including zero) to the renderer.
-                frame[26]=-(profile.horizonScattering ? 10f : 12f)-profile.horizonFade;
-                time*=profile.replaySpeed;
+            double angle=profile.weatherLongitude*(Math.PI/180);
+            double c=Math.Cos(angle), s=Math.Sin(angle);
+            for (int i=0;i<3;i++) {
+                double x=axes[i], z=axes[i+8];
+                axes[i]=(float)(x*c-z*s);
+                axes[i+8]=(float)(x*s+z*c);
             }
-            Native.SubmitEarth(sequence,frame,time,profile.seed,bodyId,axes);
+            // The fourth column is padding in the 3x3 geographic transform.
+            axes[3]=profile.replayLow;
+            axes[7]=profile.replayMid;
+            axes[11]=profile.replayHigh;
+            // Negative values distinguish replay closure from old clients'
+            // nonnegative procedural coverage without changing the frame ABI.
+            frame[22]=-1f-profile.overcastClosure;
+            // Replay derives phase from UT. Use the otherwise unused
+            // phase slot to signal a fade (including zero) to the renderer.
+            frame[26]=-(profile.horizonScattering ? 10f : 12f)-profile.horizonFade;
+            time*=profile.replaySpeed;
+            Native.SubmitEarth(sequence,frame,time,0,bodyId,axes);
         }
 
         // The title scene has a rotating display mesh, no flight frame.
@@ -767,18 +583,13 @@ namespace asvc
             // Distinguish the landscape pass from scaled flight and map views.
             Put(12,basis*t.forward,2);
             Put(16,basis*(menuSun == null ? offset.normalized : -menuSun.transform.forward),profile.shadows);
-            SetWeather(Time.time,true,false);
+            SetWeather(true,false);
             if (seen.Add(cam.GetInstanceID()))
                 Debug.Log(Prefix+"Menu globe "+planet.name+" camera "+cam.name+" radius "+radius
                     +" stage "+CameraEvent.BeforeForwardAlpha);
             ++sequence;
-            if (earthReady && profile.earthWeather)
-            {
-                Array.Copy(menuAxes,axes,12);
-                SubmitWeather(earthReplay ? 0.0 : Time.time,globe.GetInstanceID());
-            }
-            else
-                Native.Submit(sequence,frame);
+            Array.Copy(menuAxes,axes,12);
+            SubmitWeather(0.0,globe.GetInstanceID());
             // The submenu labels are transparent meshes on this camera.
             // Composite after opaque globe depth but before those labels.
             Attach(cam,false,CameraEvent.BeforeForwardAlpha);
@@ -1008,7 +819,7 @@ namespace asvc
 
         void CaptureExhaust(Camera cam)
         {
-            if (!profile.restoreExhaust || profile.diagnostics!=0) return;
+            if (profile.diagnostics!=0) return;
             if (cam.allowMSAA && QualitySettings.antiAliasing>1 &&
                 cam.actualRenderingPath!=RenderingPath.DeferredShading)
             {
@@ -1076,16 +887,9 @@ namespace asvc
             float units = scaled ? (float)(ScaledSpace.ScaledToLocalSpace(Vector3.right)
                 - ScaledSpace.ScaledToLocalSpace(Vector3.zero)).magnitude : 1f;
             double time = Planetarium.GetUniversalTime();
-            // Only the selected home world can use the provider. Keep the
-            // existing RSS body guard for the legacy synoptic preview.
-            bool useWeather = earthReady && profile.earthWeather &&
-                (rss ? body.Radius > 6300000 && body.Radius < 6450000 &&
-                    (body.bodyName == "Earth" || body.bodyName == "Kerbin")
-                 : earthReplay && body.bodyName == "Kerbin");
-            bool staticReplay = useWeather && earthReplay;
-            double phase = staticReplay ? 0.0 : time * profile.wind / body.Radius;
-            Quaternion basis = Quaternion.AngleAxis((float)(-phase * Mathf.Rad2Deg % 360), Vector3.up)
-                             * Quaternion.Inverse(body.bodyTransform.rotation);
+            if (rss ? (body.Radius<=6300000 || body.Radius>=6450000 ||
+                       (body.bodyName!="Earth" && body.bodyName!="Kerbin")) : body.bodyName!="Kerbin") return;
+            Quaternion basis = Quaternion.Inverse(body.bodyTransform.rotation);
             float tan = Mathf.Tan(cam.fieldOfView * Mathf.Deg2Rad * .5f);
             Put(0, basis * (Vector3)offset, (float)body.Radius);
             float near = cam.nearClipPlane, far = cam.farClipPlane;
@@ -1124,7 +928,7 @@ namespace asvc
             Put(12, basis * t.forward, scaled ? 1 : 0);
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
-            SetWeather(time,scaled,hold);
+            SetWeather(scaled,hold);
             CameraEvent drawStage = Stages[profile.stage];
             if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
@@ -1138,62 +942,44 @@ namespace asvc
             if (show) { cameraAltitude=offset.magnitude-body.Radius; cameraFov=cam.fieldOfView; }
             lastFrame = Time.frameCount;
             ++sequence;
-            if (useWeather)
+            Quaternion world = Quaternion.Inverse(basis);
+            GeographicColumn(0,body,world * Vector3.right);
+            GeographicColumn(1,body,world * Vector3.up);
+            GeographicColumn(2,body,world * Vector3.forward);
+            if (newView)
             {
-                Quaternion world = Quaternion.Inverse(basis);
-                GeographicColumn(0,body,world * Vector3.right);
-                GeographicColumn(1,body,world * Vector3.up);
-                GeographicColumn(2,body,world * Vector3.forward);
-                if (newView)
-                {
-                    Vector3 n = new Vector3(frame[0],frame[1],frame[2]).normalized;
-                    double x = n.x*axes[0]+n.y*axes[1]+n.z*axes[2];
-                    double y = n.x*axes[4]+n.y*axes[5]+n.z*axes[6];
-                    double z = n.x*axes[8]+n.y*axes[9]+n.z*axes[10];
-                    Debug.Log(Prefix + "Body latitude " + Math.Atan2(y,Math.Sqrt(x*x+z*z))*180/Math.PI
-                        + " longitude " + Math.Atan2(z,x)*180/Math.PI
-                        + " weather offset " + profile.weatherLongitude + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
-                }
-                // Session-only diagnostic. SetWeather restores the configured
-                // view each frame, including after switching to another body.
-                if (semanticMap && earthReplay) frame[27]=6;
-                else if (rayView!=0 && earthReplay && !scaled && scene==GameScenes.FLIGHT)
-                    frame[27]=7+rayView;
-                SubmitWeather(time,body.GetInstanceID());
+                Vector3 n = new Vector3(frame[0],frame[1],frame[2]).normalized;
+                double x = n.x*axes[0]+n.y*axes[1]+n.z*axes[2];
+                double y = n.x*axes[4]+n.y*axes[5]+n.z*axes[6];
+                double z = n.x*axes[8]+n.y*axes[9]+n.z*axes[10];
+                Debug.Log(Prefix + "Body latitude " + Math.Atan2(y,Math.Sqrt(x*x+z*z))*180/Math.PI
+                    + " longitude " + Math.Atan2(z,x)*180/Math.PI
+                    + " weather offset " + profile.weatherLongitude + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
             }
-            else Native.Submit(sequence,frame);
+            // Session-only diagnostic. SetWeather restores the configured
+            // view each frame, including after switching to another body.
+            if (semanticMap) frame[27]=6;
+            else if (rayView!=0 && !scaled && scene==GameScenes.FLIGHT)
+                frame[27]=7+rayView;
+            SubmitWeather(time,body.GetInstanceID());
             bool overlays=scaled && profile.stage==0;
             Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
             if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)
                 QueueAurora(cam,body.scaledBody.transform);
         }
 
-        void SetWeather(double time,bool scaled,bool hold)
+        void SetWeather(bool scaled,bool hold)
         {
-            frame[20] = profile.bottom; frame[21] = profile.top;
-            frame[22] = profile.cover; frame[23] = profile.extinction;
-            frame[24] = profile.scale; frame[25] = profile.steps;
-            bool staticReplay = earthReady && earthReplay && !earthReplayV2 && profile.earthWeather;
-            frame[26] = (profile.wind == 0 || staticReplay) ? 0 : (float)((time % 21600) * (2 * Math.PI / 21600));
-            frame[27] = profile.diagnostics;
-            // A negative divisor requests paused image reuse.
-            frame[28] = scaled ? profile.mapDivisor : hold ? -profile.divisor : profile.divisor;
-            frame[29] = QualitySettings.activeColorSpace == ColorSpace.Linear ? 1 : 0;
-            frame[30] = profile.haze;
-            frame[31] = profile.stormTop;
-            frame[32] = profile.shafts;
-            frame[33] = profile.shine;
-            frame[34] = profile.sunlightProbes;
-            frame[35] = profile.cameraTermination;
-            if (screenshot)
-            {
-                // Override only the outgoing frame. The profile and any edits
-                // in the toolbar stay untouched. Positive divisor skips pause reuse.
-                frame[25] = 160;
-                frame[28] = 1;
-                frame[34] = 32; // Reserved for direct lighting on this frame.
-                frame[35] = Mathf.Min(profile.cameraTermination, .012f);
-            }
+            // Native replay supplies the integration bounds and SubmitWeather sets
+            // the closure and horizon slots before the frame is submitted.
+            frame[23]=profile.extinction;
+            frame[24]=profile.scale;
+            frame[27]=profile.diagnostics;
+            frame[29]=QualitySettings.activeColorSpace==ColorSpace.Linear ? 1 : 0;
+            frame[30]=profile.haze;
+            frame[32]=profile.shafts;
+            frame[33]=profile.shine;
+            profile.SetQuality(frame,scaled,hold,screenshot);
         }
 
         CommandBuffer flarePass;

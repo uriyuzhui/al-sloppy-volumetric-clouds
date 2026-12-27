@@ -30,3 +30,6 @@ shader_cache/
 !/GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll
 !/GameData/AlSloppyVolumetricClouds/PluginData/asvc64.d3d11
 !/GameData/AlSloppyVolumetricClouds/PluginData/billow.raw
+
+/GameData/AlSloppyVolumetricClouds/PluginData/settings.cfg
+/GameData/AlSloppyVolumetricClouds/PluginData/Weather/*.asvr

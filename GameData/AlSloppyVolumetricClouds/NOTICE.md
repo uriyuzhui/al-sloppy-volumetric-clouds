@@ -7,3 +7,9 @@ The project uses locally installed KSP and Unity assemblies as API references. T
 The native build uses Zig 0.13.0 and MinGW-w64. Their notices are included under `notices/`. Python, NumPy, SciPy and Pillow are development dependencies. No Python environment or compiler is included in the distribution.
 
 The project is independent of the game and other mod authors.
+
+## ERA5 weather
+
+Contains modified Copernicus Climate Change Service information (2026). The bundled weather archive uses 1962–1963 ERA5 reanalysis produced by ECMWF for C3S, accessed through WeatherBench 2 and ARCO-ERA5. ASVC resamples the fields, derives cloud properties and motion, blends the annual seam and compresses the results.
+
+Hersbach et al., ERA5 hourly data on [single levels](https://doi.org/10.24381/cds.adbb2d47) and [pressure levels](https://doi.org/10.24381/cds.bd0915c6), Copernicus Climate Data Store. The source data is provided under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Neither the European Commission nor ECMWF is responsible for any use made of the information.

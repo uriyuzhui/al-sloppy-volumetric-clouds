@@ -7,7 +7,7 @@ Minimal local setup for building and running ASVC offscreen tests on Windows.
 - 64-bit Windows with a Direct3D 11 GPU
 - Python 3.10+
 - .NET Framework 4.x C# compiler (`csc.exe`, built into Windows)
-- A KSP 1.12.5 installation (only required to compile `src/asvc.cs`)
+- A KSP 1.12.5 installation (needed to compile the managed plugin)
 
 ## Install Python dependencies
 
@@ -22,6 +22,18 @@ python -m pip install --target .build/deps -r requirements.txt
 ```
 
 ## Build plugins and release outputs
+
+Put the bundled `era5_1962_1963.asvr` from an ASVC release in `.build/replay/earth_1962_1963.asvr` or pass its path with `--replay`. The file is required for release builds and excluded from Git. With `--sync-gamedata` the local GameData tree also receives a copy.
+
+Run the managed settings tests from the repository root with PowerShell.
+
+```powershell
+& "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /out:.build/settings.exe src\settings.cs tests\settings.cs
+.build/settings.exe
+```
+
+Build the release package with the KSP installation path.
+
 
 ```powershell
 python build.py --ksp "C:\Kerbal Space Program" --sync-gamedata
@@ -42,7 +54,7 @@ Pass `--assets-only` to reuse already-compiled `.build/asvc-native.dll` and `.bu
 | `replay_atlas.exe` | Optional | Built directly via `zig c++` (below); needed only for replay tests |
 | `shader_cache/` | Optional | Auto-populated on first compile by `build.py`, `asvc-native.dll`, and `tools/run_tests.py` (safe to delete) |
 | `replay/earth.bin` | Optional | `python tools/build_replay_snapshot.py` (needed only for replay tests; otherwise pass `--skip-replay`) |
-| `weather/climate/earth.bin` | Optional | `python tools/weather/climate.py --fetch` (needed only for `--earth-preview`) |
+| `weather/climate/earth.bin` | Optional | `python tools/weather/climate.py --fetch` (legacy weather research) |
 
 Direct harness build commands (PowerShell):
 
@@ -911,7 +923,7 @@ blur and noise before interpreting a lower score as an improvement.
 
 ## Shared Kerbin and RSS replay
 
-Run `python build.py --ksp "<KSP_DIR>" --replay .build/replay/earth_1962_1963.asvr` to stage a local `dist/replay/GameData` with both profiles enabled. Add `--install` only for the intended KSP copy. The standard ZIPs contain no weather data. The two profiles share the existing replay shader variant and cache.
+The standard release ZIP bundles global ERA5 weather for both planets. Add `--install` only for the intended KSP copy. The source ZIP excludes the archive.
 
 After building the replay harness, run `.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr kerbin --kerbin --shader-cache .build/shader_cache`. It checks a fixed-weather return to nadir, 40 held frames, deck-height sensitivity and a scaled globe capture. Review the raw 1280×720 RGBA captures in `.build/runs/kerbin/replay`. Also check the camera reversal in a real stock flight at 160 km, since offscreen depth lacks KSP terrain.
 

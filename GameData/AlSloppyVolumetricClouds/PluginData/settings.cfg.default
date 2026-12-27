@@ -1,0 +1,195 @@
+// Edit settings.cfg. ASVC creates it from this template on first launch.
+ASVC
+{
+    // ---- General ----
+    GENERAL
+    {
+        // Show clouds on the main menu (1 on, 0 off).
+        menuClouds = 1
+
+        // Reuse frames while paused to reduce GPU load.
+        reducePausedRendering = 1
+    }
+
+    // ---- Weather simulation ----
+    WEATHER
+    {
+        // ERA5 archive in PluginData/Weather. Restart KSP after changing files.
+        weatherFile = era5_1962_1963.asvr
+
+        // Weather seconds per game second (0-100). Zero freezes weather.
+        weatherSpeed = 1
+    }
+
+    // ---- Quality presets ----
+    QUALITY
+    {
+        // ULTRA (F1 photo quality), HIGH, BALANCED, FAST, CUSTOM or NONE (clouds off).
+        preset = BALANCED
+
+        // CUSTOM starts at minimum quality. Tune it without changing other presets.
+        // Divisors (1 full to 4 quarter). Lower is sharper and slower.
+        // Steps (16-192). More steps smooth flight detail at higher cost.
+        // Sunlight probes (1-15). More samples preserve long shadows at a cost.
+        // Light cutoff (0.001-0.1). Higher is faster but can shift cloud brightness.
+
+        HIGH
+        {
+            flightDivisor = 1
+            mapDivisor = 1
+            steps = 64
+            sunlightProbes = 12
+            cameraTermination = 0.02
+        }
+
+        BALANCED
+        {
+            flightDivisor = 2
+            mapDivisor = 1
+            steps = 32
+            sunlightProbes = 8
+            cameraTermination = 0.03
+        }
+
+        FAST
+        {
+            flightDivisor = 3
+            mapDivisor = 2
+            steps = 24
+            sunlightProbes = 3
+            cameraTermination = 0.04
+        }
+
+        CUSTOM
+        {
+            flightDivisor = 4
+            mapDivisor = 4
+            steps = 16
+            sunlightProbes = 1
+            cameraTermination = 0.1
+        }
+    }
+
+    // ---- Cloud appearance ----
+    APPEARANCE
+    {
+        // Reflected light and ground shadow strength (0-1).
+        planetShine = 0.65
+        shadows = 0.5
+
+        // Higher values fill more gaps in low overcast clouds in flight (0-1).
+        overcastClosure = 0.6
+
+        // Higher values fade distant clouds near the horizon in flight (0-1).
+        horizonFade = 0.61
+    }
+
+    // ---- Planet settings (selected automatically) ----
+    KERBIN
+    {
+        // Orbital cloud layer heights in metres.
+        cloudLowAltitude = 2700
+        cloudMidAltitude = 5550
+        cloudHighAltitude = 9150
+
+        // Weather offset in degrees east (-180 to 180).
+        weatherOffsetLongitude = 174
+
+        // Cloud size (0.1-10) and light absorption (0-0.02).
+        cloudScale = 1
+        extinction = 0.0026
+
+        // Sun shaft and haze strength (0-1).
+        sunShafts = 0.8
+        haze = 0.85
+    }
+
+    EARTH
+    {
+        // Orbital cloud layer heights in metres.
+        cloudLowAltitude = 2500
+        cloudMidAltitude = 6500
+        cloudHighAltitude = 12500
+
+        // Weather offset in degrees east (-180 to 180).
+        weatherOffsetLongitude = 0
+
+        // Cloud size (0.1-10) and light absorption (0-0.02).
+        cloudScale = 1.65
+        extinction = 0.0017
+
+        // Sun shaft and haze strength (0-1).
+        sunShafts = 0.45
+        haze = 0
+
+        // Set to 0 to leave horizon scattering to Scatterer.
+        horizonScattering = 1
+    }
+
+    // ---- Orbital detail ----
+    ORBIT_DETAIL
+    {
+        // Metres per display pixel at the cloud layer or ground (0-100000).
+        // Zoom and viewing angle affect these distances. Keep Start below End.
+        // Lower thresholds soften detail sooner and can improve performance.
+        // Wider intervals smooth the transition.
+
+        // Smooth 30 km cloud patterns in two stages (metres per display pixel).
+        cloud30Start = 470
+        cloud30End = 810
+        cloud30FarStart = 1590
+        cloud30FarEnd = 2270
+
+        // Smooth 84 km cloud patterns.
+        cloud84Start = 1350
+        cloud84End = 1950
+
+        // Smooth lighting on 30 km and 84 km cloud patterns.
+        lighting30Start = 320
+        lighting30End = 620
+        lighting84Start = 790
+        lighting84End = 1280
+
+        // Fade fine shading on cloud tops.
+        reliefStart = 470
+        reliefEnd = 1250
+
+        // Soften ground shadow edges and fade individual low cloud shadows.
+        shadowStart = 640
+        shadowEnd = 1410
+        lowShadowStart = 680
+        lowShadowEnd = 1480
+    }
+
+    // ---- Experimental (restart KSP, 0 disables each option) ----
+    EXPERIMENTAL
+    {
+        // 1 produces fewer, larger cumulus clouds.
+        sparseCumulus = 0
+
+        // Distant sunlight sample cap (1-15). Lower saves work but shortens shadows.
+        distantSunProbes = 0
+
+        // Skip faint cloud layers to save work (1 below 3.5%, 2 below 5%).
+        weakLayerCut = 0
+
+        // Fewer distant samples trade detail for speed (1 moderate, 2 aggressive).
+        distantSampling = 0
+
+        // 1 samples weather less often on Earth and can miss small clouds.
+        coarseWeather = 0
+    }
+
+    // ---- Troubleshooting ----
+    DEBUG
+    {
+        // Vertical orientation (0 automatic, -1 or 1 to override).
+        flipY = 0
+
+        // 0 normal, 1 opacity, 2 depth, 3 shadows, 4 rays, 5 cloud cross-section.
+        diagnostics = 0
+
+        // Camera draw order (0-4). Leave at 0 unless troubleshooting other mods.
+        stage = 0
+    }
+}

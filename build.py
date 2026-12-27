@@ -4,7 +4,6 @@ import ctypes
 import filecmp
 import hashlib
 import importlib.util
-import json
 import os
 from pathlib import Path
 import shutil
@@ -45,7 +44,7 @@ def compile_code(ksp):
     csc = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     subprocess.run([csc,'/nologo','/target:library','/optimize+',
                     f'/out:{CACHE/"asvc.dll"}',
-                    *[f'/r:{libs}/{lib}.dll' for lib in refs], str(ROOT/'src/asvc.cs')],check=True)
+                    *[f'/r:{libs}/{lib}.dll' for lib in refs], str(ROOT/'src/asvc.cs'), str(ROOT/'src/settings.cs')],check=True)
     prune_build_temps()
 
 
@@ -70,35 +69,12 @@ def validate():
         print(f'WARNING: ASVC_EARTH shader compile took {dt_earth:.1f}s (> 15s threshold)!')
 
 
-def earth_preview(files):
-    """Create a separate local preview without putting climate data in release ZIPs."""
-    atlas = CACHE/'weather/climate/earth.bin'
-    if not atlas.is_file():
-        raise SystemExit('Generate the atlas with python tools/weather/climate.py --fetch first')
-    data = atlas.read_bytes()
-    manifest = json.loads(atlas.with_suffix('.json').read_text(encoding='utf8'))
-    if len(data) != 240*120*4*24 or hashlib.sha256(data).hexdigest() != manifest['sha256']:
-        raise SystemExit('Earth atlas verification failed')
-    preview = ROOT/'dist'/'earth-preview'
-    folder = preview/OUT.relative_to(ROOT/'dist')
-    for item in files:
-        target = folder/item.relative_to(OUT)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, target)
-    plugin = folder/'PluginData'
-    shutil.copy2(atlas, plugin/'earth.bin')
-    shutil.copy2('tools/weather/synoptic.hlsl', plugin/'synoptic.hlsl')
-    profile = plugin/'rss.cfg'
-    source = profile.read_text(encoding='utf8')
-    if source.count('earthWeather = 0') != 1:
-        raise SystemExit('Expected disabled Earth provider in release profile')
-    profile.write_text(source.replace('earthWeather = 0', 'earthWeather = 1'), encoding='utf8')
-    print('Local RSS Earth preview built in dist/earth-preview/GameData')
-    return preview
+ARCHIVE = Path('Weather/era5_1962_1963.asvr')
 
 
-def replay_preview(files, stream):
-    """Stage one shared stream outside both redistribution ZIPs."""
+def check_weather(stream):
+    if not stream.is_file():
+        raise SystemExit(f'Missing {stream}. Supply the bundled ERA5 archive with --replay.')
     with stream.open('rb') as src:
         header = src.read(64)
         if len(header) != 64 or header[:8] != b'ASVR\x02\x00\x00\x00':
@@ -107,25 +83,20 @@ def replay_preview(files, stream):
         index, = struct.unpack_from('<Q', header, 48)
         if not frames or not interval or not 4 <= maps <= 8 or index < 64 + 16*maps or index + 288*frames > stream.stat().st_size:
             raise SystemExit('Invalid or truncated ASVR v2 index')
-    folder = ROOT/'dist'/'replay'
-    for item in files:
-        target = folder/item.relative_to(ROOT/'dist')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, target)
-    data = folder/DATA.relative_to(ROOT/'dist')
-    for name in ('rss.cfg', 'rss_default.cfg'):
-        profile = data/name
-        profile.write_bytes(profile.read_bytes().replace(b'earthWeather = 0', b'earthWeather = 1'))
-    target = data/'earth.bin'
-    if stream.resolve() != target.resolve():
-        shutil.copy2(stream, target)
-    if not filecmp.cmp(stream, target, shallow=False):
-        raise SystemExit('Replay verification failed')
-    print(f'Local Kerbin and RSS replay in {folder} ({frames} frames)')
-    return folder
+
+
+def digest(src):
+    result = hashlib.sha256()
+    for chunk in iter(lambda: src.read(1024*1024), b''):
+        result.update(chunk)
+    return result.hexdigest()
 
 
 def build(args):
+    stream = args.replay or CACHE/'replay/earth_1962_1963.asvr'
+    if not args.replay and not stream.exists():
+        stream = SOURCE/ARCHIVE
+    check_weather(stream)
     if not args.assets_only:
         compile_code(args.ksp)
     validate()
@@ -151,8 +122,8 @@ def build(args):
     (OUT/'Plugins').mkdir(exist_ok=True)
     version_file = SOURCE.parent/'AlSloppyVolumetricClouds.version'
     files = {version_file:OUT/version_file.name,
-             SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'home.cfg':DATA/'home.cfg',
-             ROOT/'profiles/rss.cfg':DATA/'rss.cfg', SOURCE.parent/'Profile.cfg':OUT/'Profile.cfg',
+             SOURCE/'asvc.hlsl':DATA/'asvc.hlsl', SOURCE/'settings.cfg.default':DATA/'settings.cfg.default',
+             stream:DATA/ARCHIVE, SOURCE.parent/'Profile.cfg':OUT/'Profile.cfg',
              SOURCE.parent/'RSSVE.cfg':OUT/'RSSVE.cfg',
              NOISE:DATA/'billow.raw', NATIVE:DATA/'asvc64.d3d11',
              CACHE/'asvc.dll':OUT/'Plugins'/'asvc.dll'}
@@ -163,12 +134,9 @@ def build(args):
         files[ROOT/'notices'/name] = OUT/'notices'/name
     for src,dst in files.items():
         dst.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copy2(src,dst)
-    # Snapshot the shipped profiles before any local preview overrides.
+        if not dst.exists() or not filecmp.cmp(src,dst,shallow=False):
+            shutil.copy2(src,dst)
     files = list(files.values())
-    for active, reference in [('home.cfg', 'home_default.cfg'), ('rss.cfg', 'rss_default.cfg')]:
-        shutil.copy2(DATA/active, DATA/reference)
-        files.append(DATA/reference)
     # Keep links usable when the README is installed outside the repository.
     url = 'https://github.com/uriyuzhui/al-sloppy-volumetric-clouds'
     readme = OUT/'README.md'
@@ -179,15 +147,16 @@ def build(args):
     name = 'asvc.zip'
     with zipfile.ZipFile(ROOT/'dist'/name,'w',zipfile.ZIP_DEFLATED) as archive:
         for path in paths:
-            archive.write(folder/path, path)
+            archive.write(folder/path, path, compress_type=zipfile.ZIP_STORED if path.suffix=='.asvr' else zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(ROOT/'dist'/name) as package:
         for path in paths:
-            if package.read(path.as_posix()) != (folder/path).read_bytes():
-                raise SystemExit(f'Package verification failed for {path}')
-    sources = ['profiles/rss.cfg','GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
+            with package.open(path.as_posix()) as packed, (folder/path).open('rb') as source:
+                if digest(packed)!=digest(source):
+                    raise SystemExit(f'Package verification failed for {path}')
+    sources = ['GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                version_file.relative_to(ROOT).as_posix(), 'NetKAN/asvc.netkan',
-               'src/asvc.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
+               'src/asvc.cs','src/settings.cs','tests/settings.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
                'docs/technical-note.md','tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
@@ -203,31 +172,20 @@ def build(args):
                'tools/asvr_pack.py','docs/development.md',
                'notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
-               'GameData/AlSloppyVolumetricClouds/PluginData/home.cfg']
+               'GameData/AlSloppyVolumetricClouds/PluginData/settings.cfg.default']
     with zipfile.ZipFile('dist/asvc-source.zip','w',zipfile.ZIP_DEFLATED) as archive:
         for name in sources:
             archive.write(name,'asvc/'+name)
     with Path('dist/SHA256SUMS.txt').open('w', encoding='ascii', newline='\n') as sums:
         for name in ('asvc-source.zip', 'asvc.zip'):
-            digest = hashlib.sha256((ROOT/'dist'/name).read_bytes()).hexdigest()
-            print(digest, name, sep='  ', file=sums)
+            with (ROOT/'dist'/name).open('rb') as src:
+                print(digest(src), name, sep='  ', file=sums)
     if args.sync_gamedata:
         for relative in paths:
             target = ROOT/relative
             target.parent.mkdir(parents=True,exist_ok=True)
-            if not target.exists() or target.read_bytes() != (folder/relative).read_bytes():
+            if not target.exists() or not filecmp.cmp(target,folder/relative,shallow=False):
                 shutil.copy2(folder/relative,target)
-    if args.earth_preview:
-        folder = earth_preview(files)
-        paths.extend(DATA.relative_to(ROOT/'dist')/name for name in ('earth.bin','synoptic.hlsl'))
-        if not args.assets_only or args.test or args.uhd:
-            test = CACHE/'earth.exe'
-            subprocess.run([*compiler(),'tests/earth.cpp','-ld3dcompiler_47','-ld3d11','-o',test],check=True)
-            subprocess.run([test],check=True)
-            subprocess.run([sys.executable,'tests/check_earth.py'],check=True)
-    if args.replay:
-        folder = replay_preview(files, args.replay)
-        paths.append(DATA.relative_to(ROOT/'dist')/'earth.bin')
     if args.install:
         if not (args.ksp/'KSP_x64.exe').exists():
             raise SystemExit('Invalid KSP path')
@@ -235,10 +193,10 @@ def build(args):
             path = args.ksp/relative
             item = folder/relative
             path.parent.mkdir(parents=True,exist_ok=True)
-            if not path.exists() or path.read_bytes()!=item.read_bytes():
+            if not path.exists() or not filecmp.cmp(path,item,shallow=False):
                 shutil.copy2(item,path)
                 print('Installed',path)
-            if path.read_bytes()!=item.read_bytes():
+            if not filecmp.cmp(path,item,shallow=False):
                 raise SystemExit(f'Install verification failed for {path}')
     print('Verified',len(files),'release files')
 
@@ -247,9 +205,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--ksp',type=Path,default=Path(r'C:\Kerbal Space Program'))
     parser.add_argument('--assets-only',action='store_true',help='reuse compiled native and managed code')
-    weather = parser.add_mutually_exclusive_group()
-    weather.add_argument('--replay', type=Path, metavar='ASVR', help='stage shared ASVR v2 weather in dist/replay')
-    weather.add_argument('--earth-preview',action='store_true',help='build and optionally install a local RSS climate preview')
+    parser.add_argument('--replay', type=Path, metavar='ASVR', help='input path for the bundled 1962-63 ERA5 archive')
     parser.add_argument('--sync-gamedata',action='store_true',help='refresh the repository GameData from the standard release')
     parser.add_argument('--install',action='store_true',help='also update the specified KSP installation')
     parser.add_argument('--test',action='store_true',help='run offscreen D3D11 tests before packaging')

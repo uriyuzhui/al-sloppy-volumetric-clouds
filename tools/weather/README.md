@@ -99,13 +99,9 @@ For the correlation matrix, normalize the squared gradient averaged at 1° by lo
 
 The `seasonal_flow` summaries group synthetic maps into three-month seasons starting in December, March, June and September. For example, northern low-cloud coherence was 0.537 in December–February and 0.493 in June–August. Six snapshots cannot establish the seasonal distribution. Inspect individual scenes for parallel bands with implausibly uniform spacing, especially in the Southern Hemisphere.
 
-## RSS renderer preview
+## Historical RSS renderer preview
 
-After building the atlas and installing the normal project build dependencies, run `python build.py --earth-preview`. Use `--ksp` to specify the game folder for compilation. The build verifies the cached atlas against its manifest. It adds the atlas and generator only to `dist/earth-preview/GameData`, where it enables `earthWeather` in the RSS profile. Both public ZIPs exclude the generated data. Keep the preview local.
-
-The build runs `tests/earth.cpp` on D3D11. It exercises shader fallback, the two camera paths, partial builds, time interpolation, depth rejection, camera motion, reverse seeks, orientation and seed changes. The default 640 by 360 test exercises temporal history at half resolution. For 1920 by 1080 output with both camera divisors set to one, run `.build/earth.exe --full` followed by `python tests/check_earth.py`. This checks the matched orbit cameras for byte equality and tests for visible repetition at both projected texture periods.
-
-For GPU timings, run `.build/earth.exe --bench` followed by `python tests/check_earth.py --bench`. The benchmark uses a 3840 by 2160 output, a full-resolution orbital pass and a half-resolution flight target. Four scenes hold the camera and time fixed near Cape Canaveral, including a horizontal view from 250 m. The ascent starts at 85 km looking toward the horizon and advances 20 m and 40 ms of game time per frame. After warm-up each scene records three groups of ten frames using D3D11 timestamps. Readback is outside the timed intervals. The checks flag low contrast, excess grain, repeated orbital detail and systematic brightness differences between sampling positions. The same run captures seven more orbital views outside the timed intervals. The shadow-on and shadow-off pair uses a constant sand background and a low sun to isolate surface darkening. The disk, map and zoom views test two-dimensional autocorrelation over local crops, including diagonal offsets. The dawn and dusk views reverse sunlight at fixed weather to check that small highlights respond. Inspect `.build/earth-{disk,map,zoom,oblique,dawn,dusk,pad,horizon,deck,ascent}.rgba` at full resolution as well. These RGBA8 images use a constant background and synthetic depth. The timings exclude KSP, terrain and other mods.
+The monthly atlas and synoptic generator are research fixtures. The shipping plugin loads the bundled ASVR v2 archive. The older preview build option has been retired.
 
 ## Reconstruction files
 
