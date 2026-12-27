@@ -2889,9 +2889,13 @@ float rayFraction(float index, float count, float shift, float bias, float nearW
     u += warp*u*(1-u);
     float original = lerp(u,u*u*lerp(1,u,nearWeight),bias);
 
-    // Stabilize the nearest lighting intervals. Fade the random offset
-    // back in before the widening steps can trace bands across a bank.
-    float x = lerp(index/count,u,smoothstep(5,16,index));
+    // Stabilize the nearest lighting intervals. Thin replay decks show
+    // contours if neighboring rays keep sampling at the same distances.
+    float fade = smoothstep(5,16,index);
+#ifdef ASVC_REPLAY
+    if (hasWeather()) fade = smoothstep(0,6,index);
+#endif
+    float x = lerp(index/count,u,fade);
     float local = x*lerp(nearRate,1,x*x*x);
     return lerp(original,local,anchor);
 }
