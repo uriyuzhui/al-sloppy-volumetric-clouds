@@ -391,6 +391,7 @@ int main(int argc, char** argv) {
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
+    bool zoomContinuity = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -419,6 +420,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
         else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
         else if (!strcmp(argv[ai], "--rss-decks")) { morphology = compareDecks = true; }
@@ -715,6 +717,57 @@ int main(int argc, char** argv) {
             }
             EXPECT(clouds && shadows && leaks==0);
             free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
+        if (zoomContinuity) {
+            // Flight zoom pulls the eye back and raises it. Recenter
+            // the horizon strip at roughly the 720p trace pixel pitch.
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=1280, h=192;
+            const float bg[]={.37f,.60f,.76f,1};
+            ut=681615;
+            y=.154f; x=y*w/h;
+            unsigned char* frames[3][2];
+            for (int i=0;i<3;i++) for (int j=0;j<2;j++) {
+                Params p=pose(240+30*i,2.7f,327);
+                p.camera[1]=-310*i*cosf(327*.017453293f);
+                p.camera[2]=-310*i*sinf(327*.017453293f);
+                p.style[1]=j ? 160.f : 32.f;
+                p.style[2]=-10.61f;
+                p.options[0]=1;
+                p.effects[2]=8; p.effects[3]=.03f;
+                p.layer[2]=-1.6f;
+                p.sun[0]=.27f; p.sun[1]=-.57f; p.sun[2]=-.7768f;
+                renderer.resetHistory();
+                snprintf(out,sizeof out,"%s/zoom_%d_%d.rgba",outDir,i,int(p.style[1]));
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,0,out,&ms,bg));
+                frames[i][j]=(unsigned char*)loadFile(out);
+            }
+            // Subtract the reference at each pose to remove real parallax.
+            // Pool over a lobe edge so uncorrelated jitter averages out.
+            int worst=0, swing=0, peak=0;
+            constexpr int area=24*6;
+            for (int row=40;row<=108;row++) for (int col=310;col<=621;col+=4) {
+                int lo=255*area, hi=-lo;
+                for (int i=0;i<3;i++) {
+                    int delta=0, ref=0;
+                    for (int v=row;v<row+6;v++) for (int u=col;u<col+24;u++) {
+                        int k=4*(v*w+u);
+                        ref+=frames[i][1][k];
+                        delta+=frames[i][0][k]-frames[i][1][k];
+                    }
+                    if (ref>peak) peak=ref;
+                    if (abs(delta)>worst) worst=abs(delta);
+                    if (delta<lo) lo=delta;
+                    if (delta>hi) hi=delta;
+                }
+                if (hi-lo>swing) swing=hi-lo;
+            }
+            for (auto& pair:frames) for (auto pixels:pair) free(pixels);
+            printf("Cape zoom peak %.2f, maximum lobe error %.2f, swing %.2f / 255\n",
+                   double(peak)/area,double(worst)/area,double(swing)/area);
+            free(src); free(snap); free(shader); free(noise);
+            EXPECT(peak>150*area && worst<50*area && swing<50*area);
             return 0;
         }
         if (horizonGaps) {

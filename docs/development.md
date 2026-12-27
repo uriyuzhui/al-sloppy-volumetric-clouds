@@ -930,6 +930,26 @@ the horizon. Upward rays must stay clear at every height, as must the
 whole frame at and below sea level. The test disables haze to isolate
 the cloud overlay.
 
+### Low-flight zoom continuity
+
+KSP flight zoom can move the camera while the FOV stays fixed. Use the
+annual Earth replay to check the same Cape cloud at 240, 270 and 300 m
+as the camera moves back 620 m. The fixture recenters the sky strip at
+approximately the pixel pitch of a 60° flight view traced at 1280 × 720.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --zoom-continuity --out-dir .build/runs/zoom --shader-cache .build/shader_cache
+```
+
+Compare the three 1280 × 192 RGBA8 `zoom_*_32` frames with their
+`zoom_*_160` references. Look for a shoulder popping out above the
+left cloud bank. Each pose starts without history. Subtracting the
+reference at each pose accounts for parallax. The test checks both
+the absolute error and its change between poses in 24 × 6 pixel
+windows of the red channel, which has strong cloud-to-sky contrast.
+For a live check, repeat the pullback and return at 60° on Balanced
+with history active.
+
 ### Low-flight horizon gaps
 
 Use the annual Earth replay to check the transition from short rays to
