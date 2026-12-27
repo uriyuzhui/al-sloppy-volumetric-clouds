@@ -4,6 +4,8 @@ cbuffer Frame : register(b0) {
     float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit, foregroundFX;
     float4 lightEast, lightNorth, lightUp, lightInfo; // tangent-radial lighting volume
     float4 replayShells; // configured low, middle, high shell altitudes (m)
+    // Pairs of smoothstep edges in metres per pixel. See Profile.OrbitKeys.
+    float4 orbitMip30, orbitMip84Light30, orbitLight84Relief, orbitShadow;
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -525,11 +527,12 @@ float4 replaySampleLEO(float3 gn, float footprint, int layerIdx) {
     float microW = 1.0 - smoothstep(220.0, 4000.0, footprint);
     [branch] if (microW > .01 && max(atl.r, max(atl.g, atl.b)) > .005) {
         float3 pKm = gn * 6371.0;
-        float subW = 1.0 - smoothstep(180.0, 2600.0, footprint);
+        // Keep the neutral fine-band bias without sampling the old 13 km octave.
+        float subW = 1.0 - smoothstep(300.0, 980.0, footprint);
         bool isDyn = abs(replayAdvect.z) > .5;
         float2 vLay = isDyn ? replayLayerVel(gn, layerIdx) : 0;
         const float TpLEO = 7200.0;
-        float4 m0 = .5, m1 = .5, m2 = .5, m3 = .5;
+        float4 m0 = .5, m1 = .5, m2 = .5;
         [loop] for (int ph = 0; ph < 2; ph++) {
             float tw = ph == 1 ? 1.0 : 0.0;
             float3 pCurKm = pKm;
@@ -543,18 +546,19 @@ float4 replaySampleLEO(float3 gn, float footprint, int layerIdx) {
             if (tw > .005) {
                 float3 bend = (noise3(rotA(pCurKm) * (1.0 / 240.0)).abr - .5) * 18.0;
                 float4 a0 = noise3(rotA(pCurKm) * (1.0 / 260.0));
-                float4 a1 = noise3(rotB(pCurKm + bend) * (1.0 / 84.0));
-                float4 a2 = noise3(rotC(pCurKm + bend * .50) * (1.0 / 30.0) + .14 * (a1.abr - .5));
-                float4 a3 = subW > .02 ? noise3(rotA(pCurKm + bend * .25) * (1.0 / 13.0) + .12 * (a2.bra - .5)) : float4(.5,.5,.5,.5);
+                float4 a1 = field.SampleLevel(wrapLinear, rotB(pCurKm + bend) * (1.0 / 84.0),
+                    smoothstep(orbitMip84Light30.x, orbitMip84Light30.y, footprint));
+                float4 a2 = field.SampleLevel(wrapLinear, rotC(pCurKm + bend * .50) * (1.0 / 30.0) + .14 * (a1.abr - .5),
+                    smoothstep(orbitMip30.x, orbitMip30.y, footprint) +
+                    smoothstep(orbitMip30.z, orbitMip30.w, footprint));
                 m0 += tw * (a0 - .5);
                 m1 += tw * (a1 - .5);
                 m2 += tw * (a2 - .5);
-                m3 += tw * (a3 - .5);
             }
         }
 
-        float puff = .44 * (m1.r - .49) + .42 * (m2.r - .49) + .36 * (m3.r - .49) * subW;
-        float wisp = .44 * (m1.a - .49) + .38 * (m2.a - .49) + .26 * (m3.a - .49) * subW;
+        float puff = .44 * (m1.r - .49) + .42 * (m2.r - .49) + .36 * (.5 - .49) * subW;
+        float wisp = .44 * (m1.a - .49) + .38 * (m2.a - .49) + .26 * (.5 - .49) * subW;
         float envR = atl.r * (1.0 - atl.r) * 2.60 + .22 * smoothstep(.04, .28, atl.r) * (1.0 - atl.r);
         float envG = atl.g * (1.0 - atl.g) * 2.35 + .20 * smoothstep(.04, .28, atl.g) * (1.0 - atl.g);
         float envB = atl.b * (1.0 - atl.b) * 1.55 + .14 * smoothstep(.04, .24, atl.b) * (1.0 - atl.b);
@@ -567,15 +571,15 @@ float4 replaySampleLEO(float3 gn, float footprint, int layerIdx) {
         atl.g = lerp(gNew, smoothstep(.09, .86, gNew), sharpW);
         atl.b = bNew;
         // Multi-scale overcast relief hierarchy (Worley .g strictly in HEIGHT, never alpha!):
-        // Strictly guard 13-30 km Worley domes OUT of High cirrus & Hurricane CDO canopies so Irma/Jose/Arctic
-        // stay silky smooth while Low/Mid overcast plains get unclipped 260/84/30/13 km multi-scale relief!
+        // Strictly guard 30 km Worley domes OUT of High cirrus & Hurricane CDO canopies so Irma/Jose/Arctic
+        // stay silky smooth while Low/Mid overcast plains get unclipped 260/84/30 km multi-scale relief!
         float cloudPresence = smoothstep(.05, .28, max(atl.r, max(atl.g, atl.b)));
         float scGuard = smoothstep(.52, .14, atl.b);
         float fineMask = smoothstep(.34, .06, atl.b);
         float macroSwell = .22 * (m0.r - .48) + .12 * (m0.b - .48);
         float scaleMix = smoothstep(.18, .82, m0.g);
         float broadDome = (m1.g - .48) * .54 * scGuard;
-        float fineDome = (m2.g - .48) * .38 * scGuard + (m3.g - .48) * .12 * subW * fineMask;
+        float fineDome = (m2.g - .48) * .38 * scGuard + (.5 - .48) * .12 * subW * fineMask;
         float dome = macroSwell + lerp(broadDome, fineDome, scaleMix) + .18 * (m2.g - .48) * scGuard;
         float rawInt = m0.a * .54 + m1.r * .46;
         float clusterW = lerp(.20, 1.44, smoothstep(.22, .80, rawInt)) + .60 * pow(saturate(m0.a * .45 + m1.r * .55), 2.5);
@@ -592,7 +596,7 @@ float4 replaySampleLEO(float3 gn, float footprint) {
 }
 
 // Smooth heightfield evaluator strictly for normal maps & sunward shadows:
-// Matched 260/84/30/13 km multi-scale relief with strict High/CDO silkiness guard -> ZERO drywall stucco!
+// Matched 260/84/30 km multi-scale relief with strict High/CDO silkiness guard -> ZERO drywall stucco!
 float replaySmoothHeight(float3 gn, float foot, float4 chW, int layerIdx) {
     float4 s = replayAtlasRaw(gn, max(foot, 950.0), layerIdx);
     float h = dot(s, chW);
@@ -600,14 +604,16 @@ float replaySmoothHeight(float3 gn, float foot, float4 chW, int layerIdx) {
     float cloudPresence = smoothstep(.05, .28, max(s.r, max(s.g, s.b)));
     if (microW > .02 && cloudPresence > .02) {
         float3 pKm = gn * 6371.0;
-        float subW = 1.0 - smoothstep(180.0, 2600.0, foot);
+        // Keep the neutral fine-band bias without sampling the old 13 km octave.
+        float subW = 1.0 - smoothstep(240.0, 850.0, foot);
         float isLowMid = 1.0 - step(.05, chW.z);
         float scGuard = smoothstep(.52, .14, s.b) * isLowMid;
         float fineMask = smoothstep(.34, .06, s.b) * isLowMid;
         bool isDyn = abs(replayAdvect.z) > .5;
         float2 vLay = isDyn ? replayLayerVel(gn, layerIdx) : 0;
         const float TpLEO = 7200.0;
-        float4 m0 = .5, m1 = .5, m2 = .5, m3 = .5;
+        float midW = 1.0 - smoothstep(orbitLight84Relief.z, orbitLight84Relief.w, foot);
+        float4 m0 = .5, m1 = .5, m2 = .5;
         [loop] for (int ph = 0; ph < 2; ph++) {
             float tw = ph == 1 ? 1.0 : 0.0;
             float3 pCurKm = pKm;
@@ -620,19 +626,22 @@ float replaySmoothHeight(float3 gn, float foot, float4 chW, int layerIdx) {
             }
             if (tw > .005) {
                 float4 a0 = noise3(rotA(pCurKm) * (1.0 / 260.0));
-                float4 a1 = noise3(rotB(pCurKm) * (1.0 / 84.0));
-                float4 a2 = noise3(rotC(pCurKm) * (1.0 / 30.0) + .12 * (a1.abr - .5));
-                float4 a3 = (subW > .02 && fineMask > .02) ? noise3(rotA(pCurKm) * (1.0 / 13.0) + .12 * (a2.bra - .5)) : float4(.5,.5,.5,.5);
+                float4 a1 = field.SampleLevel(wrapLinear, rotB(pCurKm) * (1.0 / 84.0),
+                    smoothstep(orbitLight84Relief.x, orbitLight84Relief.y, foot));
+                float4 a2 = .5;
+                [branch] if (midW > .005) {
+                    a2 = lerp(.5, field.SampleLevel(wrapLinear, rotC(pCurKm) * (1.0 / 30.0) + .12 * (a1.abr - .5),
+                        smoothstep(orbitMip84Light30.z, orbitMip84Light30.w, foot)), midW);
+                }
                 m0 += tw * (a0 - .5);
                 m1 += tw * (a1 - .5);
                 m2 += tw * (a2 - .5);
-                m3 += tw * (a3 - .5);
             }
         }
         float macroSwell = .22 * (m0.r - .48) + .12 * (m0.b - .48);
         float scaleMix = smoothstep(.18, .82, m0.g);
         float broadDome = (m1.g - .48) * .54 * scGuard;
-        float fineDome = (m2.g - .48) * .38 * scGuard + (m3.g - .48) * .12 * subW * fineMask;
+        float fineDome = (m2.g - .48) * .38 * scGuard + (.5 - .48) * .12 * subW * fineMask;
         float dome = macroSwell + lerp(broadDome, fineDome, scaleMix) + .18 * (m2.g - .48) * scGuard;
         float rawInt = m0.a * .54 + m1.r * .46;
         float clusterW = lerp(.20, 1.44, smoothstep(.22, .80, rawInt)) + .60 * pow(saturate(m0.a * .45 + m1.r * .55), 2.5);
@@ -1347,7 +1356,7 @@ float3 replayHazeCol(float e, float mu) {
 }
 
 // Soot-free 3-tap smooth analytic normal map + consistent 5-step sunward heightfield shadow march!
-// Uses replaySmoothHeight (NEVER m3 opacity cliffs!) and compares shadow taps against consistent
+// Uses replaySmoothHeight and compares shadow taps against consistent
 // raw atlas height h0Raw -> crisp sunlit cumulus puffs & sweeping shadows, ZERO charcoal spray-paint!
 void replayReliefLight(float3 gn, float3 sunGeo, float e, float foot, float reliefM, float4 chW,
                        int layerIdx, float grazing, out float slope, out float selfShadow) {
@@ -3345,8 +3354,7 @@ Result Orbit(Raster r) {
         }
 
         // ---- EXACT 3-LAYER GROUND / OCEAN SHADOWS (3 km / 11.5 km / 22 km offset parallax shadows!) ----
-        // Match shadow sampling to replaySampleLEO when zoomed in (pitch < 2800 m) only inside active
-        // shadow edges so sub-texel cloud gaps NEVER inherit coarse shadows while opaque clouds stay fast!
+        // Fade refined bank edges and low cumulus shadows independently as ground pixels widen.
         if (sun.w > 0 && surface < 1e8 && o.light.a < .97) {
             float3 ground = p + d * surface;
             float3 gNrm = normalize(ground);
@@ -3354,7 +3362,8 @@ Result Orbit(Raster r) {
             if (eG > 0 && length(ground) < eye.w + hHigh) {
                 float pitch = surface * pixel;
                 float viewPath = 1.0 / max(.18, abs(dot(gNrm, d)));
-                float useLeo = 1.0 - smoothstep(1600.0, 2800.0, pitch);
+                float useLeo = 1.0 - smoothstep(orbitShadow.x, orbitShadow.y, pitch);
+                float shLow = detail * (1.0 - smoothstep(orbitShadow.z, orbitShadow.w, pitch));
                 float diskSh = smoothstep(3500.0, 10000.0, pitch);
                 float trans = 1.0;
                 [loop] for (int sh = 0; sh < 3; sh++) {
@@ -3376,8 +3385,8 @@ Result Orbit(Raster r) {
                     float maxOp = sh == 0 ? lerp(.42, .50, diskSh) : (sh == 1 ? lerp(.45, .54, diskSh) : lerp(.22, .28, diskSh));
                     float shadow = smoothstep(edgeA, edgeB, shVal) * maxOp;
 #ifdef ASVC_REPLAY
-                    [branch] if (sh==0 && detail>0) {
-                        float3 low = orbitalLow(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),detail);
+                    [branch] if (sh==0 && shLow>.001) {
+                        float3 low = orbitalLow(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),shLow);
                         // The resolved column already includes extinction.
                         // Match flight's vertical air attenuation here. The
                         // grazing path and user shadow strength apply below.

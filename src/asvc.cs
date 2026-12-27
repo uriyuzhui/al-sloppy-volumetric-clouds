@@ -33,6 +33,8 @@ namespace asvc
         internal delegate void SubmitProc(int id, float[] values);
         internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
         internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise, string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+        internal delegate int OrbitDetailProc(float[] edges, int count);
+        internal static OrbitDetailProc SetOrbitDetail;
         internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
         internal delegate void StatusProc(StringBuilder result, int length);
         internal static SetupProc Setup;
@@ -61,6 +63,7 @@ namespace asvc
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
             IntPtr efPtr = GetProcAddress(dll, "SetupEarthFile");
             SetupEarthFile = efPtr != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(efPtr, typeof(SetupEarthFileProc)) as SetupEarthFileProc : null;
+            SetOrbitDetail = Bind<OrbitDetailProc>(dll,"SetOrbitDetail");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
             Status = Bind<StatusProc>(dll,"Status");
         }
@@ -87,6 +90,21 @@ namespace asvc
         public readonly bool menuClouds, restoreExhaust;
         public readonly string replayDefines;
         public readonly ulong seed;
+
+        // Pair order matches the final four registers of the shader's Frame buffer.
+        internal static readonly string[] OrbitKeys = {
+            "orbitMip30Start", "orbitMip30End",
+            "orbitMip30FarStart", "orbitMip30FarEnd",
+            "orbitMip84Start", "orbitMip84End",
+            "orbitLightMip30Start", "orbitLightMip30End",
+            "orbitLightMip84Start", "orbitLightMip84End",
+            "orbitReliefStart", "orbitReliefEnd",
+            "orbitShadowStart", "orbitShadowEnd",
+            "orbitLowShadowStart", "orbitLowShadowEnd"
+        };
+        public readonly float[] orbitDetail = {
+            470,810, 1590,2270, 1350,1950, 320,620, 790,1280, 470,1250, 640,1410, 680,1480
+        };
 
         public Profile(ConfigNode data, bool earth)
         {
@@ -130,6 +148,12 @@ namespace asvc
             replayHigh = data.HasValue("replayHigh") ? Read(data,"replayHigh",102,50000) : 22000;
             if (!(replayLow < replayMid && replayMid < replayHigh))
                 throw new FormatException("Expected replayLow < replayMid < replayHigh");
+            for (int i=0; i<OrbitKeys.Length; i++) {
+                string key=OrbitKeys[i];
+                if (data.HasValue(key)) orbitDetail[i]=Read(data,key,0,100000);
+                if (i%2==1 && orbitDetail[i]<=orbitDetail[i-1])
+                    throw new FormatException(key+" must exceed "+OrbitKeys[i-1]);
+            }
             weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;
             replaySpeed = data.HasValue("replaySpeed") ? Read(data,"replaySpeed",0,100) : 1;
             overcastClosure = data.HasValue("overcastClosure") ? Read(data,"overcastClosure",0,1) : .6f;
@@ -302,9 +326,9 @@ namespace asvc
                 Debug.Log(Prefix + "Selected profile " + selected);
                 rss = selected == "Earth";
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
+                Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 LoadPanel();
                 startupDefines=profile.replayDefines;
-                Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
                 IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
@@ -490,13 +514,20 @@ namespace asvc
         Rect panel = new Rect(120,95,390,490);
         Vector2 scroll;
         string notice = "";
-        readonly string[] keys = {
+        static readonly string[] generalKeys = {
             "divisor","mapDivisor","steps","sunlightProbes","cameraTermination",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
             "earthWeather","overcastClosure","sparseCumulus","distantSunProbes",
             "weakLayerCut","distantSampling","coarseWeather"
         };
+        static readonly string[] keys = PanelKeys();
+        static string[] PanelKeys()
+        {
+            var all = new List<string>(generalKeys);
+            all.AddRange(Profile.OrbitKeys);
+            return all.ToArray();
+        }
         static bool QualityOption(string key)
         {
             return key=="sparseCumulus" || key=="distantSunProbes" || key=="weakLayerCut"
@@ -513,12 +544,15 @@ namespace asvc
             {
                 string k=keys[i];
                 fields[i]=node.GetValue(k) ?? (
+                    i>=generalKeys.Length ? next.orbitDetail[i-generalKeys.Length].ToString(CultureInfo.InvariantCulture) :
                     QualityOption(k) ? "0" :
                     k=="sunlightProbes" ? Profile.DefaultSunlightProbes.ToString(CultureInfo.InvariantCulture) :
                     k=="cameraTermination" ? Profile.DefaultCameraTermination.ToString(CultureInfo.InvariantCulture) :
                     k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
                     k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
             }
+            if (Native.SetOrbitDetail(next.orbitDetail,next.orbitDetail.Length)==0)
+                throw new InvalidOperationException("Invalid orbital detail settings");
             original=fields;
             values=(string[])fields.Clone();
             profile=next;
@@ -612,7 +646,8 @@ namespace asvc
             float reserved = 24 + (replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300);
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
-                if (!replay && (keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
+                if (!replay && (i>=generalKeys.Length || keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
+                if (i==generalKeys.Length) GUILayout.Label("Orbit detail (m/pixel, reloadable)");
                 if (keys[i]=="sparseCumulus") GUILayout.Label("Experimental replay options (restart KSP)");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));

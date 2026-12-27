@@ -959,6 +959,22 @@ int main(int argc, char** argv) {
             for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.stillFrames==12);
             puts("PASS: Paused screenshot uses full direct lighting and resumes normal reuse.");
+            // A reload invalidates paused history. Reject partial or reversed
+            // intervals without disturbing the most recent valid settings.
+            float edges[16];
+            memcpy(edges,renderer.previous.orbitDetail,sizeof edges);
+            EXPECT(edges[0]==470 && edges[15]==1480);
+            edges[0]=350;
+            EXPECT(SetOrbitDetail(edges,16));
+            edges[0]=edges[1];
+            EXPECT(!SetOrbitDetail(edges,16) && !SetOrbitDetail(edges,15));
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.previous.orbitDetail[0]==350 && !renderer.stillFrames && renderer.age==1);
+            edges[0]=470;
+            EXPECT(SetOrbitDetail(edges,16));
+            stepFrame(pPause,pauseUT,nullptr);
+            for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.stillFrames==12);
             // Reloading either flight setting while paused must invalidate
             // the converged image and start a fresh history immediately.
             pPause.effects[2]=15.f;
