@@ -74,7 +74,20 @@ def save_strip(imgs, out_path, view, region):
           [t for t, _ in imgs], [(region, [im for _, im in imgs])])
 
 
-def check_cumulus_drift(folder: Path, panels: Path, streets: bool = False) -> int:
+def overlap_ncc(a: np.ndarray, b: np.ndarray, dx: float, dy: float) -> float:
+    """Score the integer correlation peak without wrapping the camera edges."""
+    x, y = round(dx), round(dy)
+    h, w = a.shape
+    # The FFT can find the shift, but water entering the frame has no
+    # counterpart on the opposite edge. Compare only the common footprint.
+    u = a[max(0, -y):min(h, h-y), max(0, -x):min(w, w-x)]
+    v = b[max(0, y):min(h, h+y), max(0, x):min(w, w+x)]
+    if min(u.std(), v.std()) < .5:
+        return 0.
+    return float(np.corrcoef(u.ravel(), v.ravel())[0, 1])
+
+
+def check_cumulus_drift(folder: Path, panels: Path, kind: str) -> int:
     """Check the crosswind fixtures on either side of the orbital blend."""
     # The synthetic column has -12 m/s east and +15 m/s north. The camera
     # looks down, north is up and the layer spans 100 m per display pixel.
@@ -83,14 +96,14 @@ def check_cumulus_drift(folder: Path, panels: Path, streets: bool = False) -> in
     ticks = (0, 24, 48, 72, 96, 104)
     rows = []
     failed = False
-    if streets:
+    if kind == "streets":
         from check_sampling import aligned_streets, street_axis
 
         expected_axis = np.degrees(np.arctan2(-pixels_per_sec[1], pixels_per_sec[0]))
     print("km tick expectedXY cloudXY shadowXY (display pixels)")
     for km in (40, 55, 70):
         frames = [load_rgba(folder / f"drift-{km}-{t:02d}.rgba", 640, 360) for t in ticks]
-        if streets:
+        if kind == "streets":
             # A translating field can have the right speed but the wrong
             # orientation. The fixed camera covers the same 36 km as --cu-climb.
             for tick, img in zip(ticks, frames):
@@ -108,18 +121,18 @@ def check_cumulus_drift(folder: Path, panels: Path, streets: bool = False) -> in
             expected = pixels_per_sec * (6 * min(96, tick))
             offsets = []
             for name, masks in (("cloud", cloud), ("shadow", shade)):
-                dx, dy, score, _ = ncc_shift(masks[0], masks[i], 16, 16)
+                dx, dy, _, _ = ncc_shift(masks[0], masks[i], 16, 16)
+                score = overlap_ncc(masks[0], masks[i], dx, dy)
                 offset = np.array([dx, dy])
                 offsets.append(offset)
                 # Allow parallax, partial shadow occlusion and UNORM wind rounding.
-                if (masks[0].std() < .5 or masks[i].std() < .5 or score < .8
-                        or np.linalg.norm(offset - expected) > 1):
+                if not (score >= .8 and np.linalg.norm(offset - expected) <= 1):
                     print(f"FAIL {km} km tick {tick} {name} shift {offset.round(2)} "
                           f"expected {expected.round(2)} correlation {score:.2f}")
                     failed = True
             print(km, tick, expected.round(2), *(v.round(2) for v in offsets))
-    name, title = ("streets", "Cloud streets") if streets else ("cumulus", "Cumulus")
-    panel(panels / f"{name}-drift.png", f"{title} and ground shadows",
+    title = {"streets": "Cloud streets", "open": "Open cells", "cumulus": "Cumulus"}[kind]
+    panel(panels / f"{kind}-drift.png", f"{title} and ground shadows",
           "Kerbin   /   1:1 crops   /   Wind toward the upper left   /   Last column after eight frozen ticks",
           ["0 s", "144 s", "288 s", "432 s", "576 s", "Hold"], rows)
     return int(failed)
@@ -131,16 +144,19 @@ def main() -> int:
     ap.add_argument("--log", type=Path, default=None)
     ap.add_argument("--panels", type=Path, default=None)
     drift = ap.add_mutually_exclusive_group()
-    drift.add_argument("--cu-drift", action="store_true", help="check 640x360 Kerbin cu-crosswind frames")
-    drift.add_argument("--streets-drift", action="store_true",
+    drift.add_argument("--cu-drift", dest="drift", action="store_const", const="cumulus",
+                       help="check 640x360 Kerbin cu-crosswind frames")
+    drift.add_argument("--open-drift", dest="drift", action="store_const", const="open",
+                       help="check 640x360 Kerbin open-crosswind frames")
+    drift.add_argument("--streets-drift", dest="drift", action="store_const", const="streets",
                        help="check alignment and motion of 640x360 Kerbin streets-crosswind frames")
     args = ap.parse_args()
 
     out_dir = args.dir
     panels = args.panels or (out_dir.parent / "panel")
     panels.mkdir(parents=True, exist_ok=True)
-    if args.cu_drift or args.streets_drift:
-        return check_cumulus_drift(out_dir, panels, args.streets_drift)
+    if args.drift:
+        return check_cumulus_drift(out_dir, panels, args.drift)
 
     winds: dict[str, tuple[float, float, float, float]] = {}
     if args.log and args.log.is_file():

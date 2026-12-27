@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, '.build/deps')
 import numpy as np
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import gaussian_filter, label, map_coordinates, maximum_filter
 
 
 def frames(folder, scene, mode):
@@ -93,11 +93,27 @@ def aligned_streets(axis, strength, expected_deg):
     return error <= 12 and strength >= .45
 
 
-def cumulus_climb(folder, street_deg=None):
+def clear_centres(mask):
+    """Return enclosed clear interiors in km² in the fixed 36 km climb."""
+    scale = len(mask) / 36
+    # Smooth out the smallest puffs. Bridge rim breaks of up to 1 km
+    # before measuring the remaining clear core. Exclude cropped cells.
+    rims = gaussian_filter(mask.astype('f'), .15 * scale) > .38
+    water = ~maximum_filter(rims, size=2 * round(.50 * scale) + 1)
+    centres, _ = label(water)
+    area = np.bincount(centres.ravel()) / scale**2
+    area[0] = 0
+    area[centres[[0, -1], :]] = 0
+    area[centres[:, [0, -1]]] = 0
+    return area[area > 4]
+
+
+def cumulus_climb(folder, street_deg=None, open_cells=False):
     """Track apparent cloud area and overlap across the fixed-footprint climb."""
     from PIL import Image
     print(folder, 'altitude_m bright_pct overlap_with_40km_pct',
-          'row_deg concentration' if street_deg is not None else '')
+          'row_deg concentration' if street_deg is not None else
+          'centres clear_km2' if open_cells else '')
     failed = []
     baseline = np.memmap(folder / 'climb-40000.rgba', dtype='u1', mode='r')
     baseline = baseline.reshape(540, 960, 4)[:, :, 0] > 120
@@ -116,7 +132,17 @@ def cumulus_climb(folder, street_deg=None):
             stats = f'{axis:.2f} {strength:.2f}'
             if not aligned_streets(axis, strength, street_deg):
                 failed.append(altitude)
+        if open_cells:
+            areas = clear_centres(mask)
+            stats = f'{len(areas)} {areas.sum():.1f}'
+            # For this isolated column only. Reject nearly solid sheets,
+            # isolated wisps and the loss of features at the orbital blend.
+            if not (.10 < mask.mean() < .60 and overlap >= 60 and
+                    len(areas) >= 2 and areas.sum() >= 35):
+                failed.append(altitude)
         print(altitude, '%.2f %.2f' % (100 * mask.mean(), overlap), stats)
+    if failed and open_cells:
+        raise SystemExit(f'Missing open cells or poor flight/orbit overlap at {failed} m')
     if failed:
         raise SystemExit(f'Weak or misaligned streets (expected {street_deg:g} degrees) at {failed} m')
 
@@ -132,15 +158,20 @@ def main():
                     help='save 960x540 field PNGs and measure stripes in the road view')
     cu.add_argument('--cu-climb', action='store_true',
                     help='save 960x540 ascent PNGs and compare with the 40 km view')
-    ap.add_argument('--street-deg', type=float,
-                    help='check isolated --cu-climb rows against this angle north of east')
+    shape = ap.add_mutually_exclusive_group()
+    shape.add_argument('--street-deg', type=float,
+                       help='check isolated --cu-climb rows against this angle north of east')
+    shape.add_argument('--open-cells', action='store_true',
+                       help='check clear centres in the isolated open --cu-climb fixture')
     args = ap.parse_args()
+    if args.open_cells and not args.cu_climb:
+        ap.error('--open-cells requires --cu-climb')
     if args.street_deg is not None and (not args.cu_climb or not np.isfinite(args.street_deg)):
         ap.error('--street-deg requires --cu-climb and a finite angle')
     if args.cu_climb:
         if args.reference:
             cumulus_climb(args.reference)
-        cumulus_climb(args.captures, args.street_deg)
+        cumulus_climb(args.captures, args.street_deg, args.open_cells)
         return
     if args.cu_replay or args.cu_field:
         if args.reference:

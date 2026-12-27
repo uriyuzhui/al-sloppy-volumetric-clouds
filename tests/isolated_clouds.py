@@ -40,6 +40,8 @@ CASES = {
     "clear": column(),
     "closed": column(.94, closed=1, base=450, top=1350, liquid=55),
     "open": column(.54, open_cell=1, liquid=27),
+    "open-crosswind": column(.54, open_cell=1, liquid=27, wind=(-12, 15)),
+    "open-mixed": column(.54, closed=.08, open_cell=.48, street=.22, liquid=27),
     "streets": column(.54, street=1, liquid=27),
     "streets-ne": column(.54, street=1, liquid=27, wind=(8, 8)),
     "streets-n": column(.54, street=1, liquid=27, wind=(0, 9)),
