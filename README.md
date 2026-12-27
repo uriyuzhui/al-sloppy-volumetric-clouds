@@ -35,6 +35,8 @@ ASVC is tested on KSP 1.12.5. Starting with ASVC 0.1.2, the version file allows 
 
 The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS installs, the bundled ModuleManager patch selects the Earth profile.
 
+With EVE Redux and BoulderCo on stock Kerbin, ModuleManager removes BoulderCo’s Kerbin clouds and their shadow at startup. City lights, eclipses and clouds on other bodies remain. Selecting **NONE** turns off ASVC clouds without restoring BoulderCo’s Kerbin layer.
+
 ## High-quality screenshots
 
 Open **SLOP**, enable **High-quality F1 screenshot**, then close the panel. Press **F1** or your remapped KSP screenshot key. KSP saves the picture as usual, including Historian’s overlay when enabled. The toggle starts off each session and never writes to your settings.
