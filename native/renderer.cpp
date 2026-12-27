@@ -1271,7 +1271,8 @@ struct Renderer {
         bool same=!screenshot && filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
         // Keep the original, altitude-scaled history rejection distance.
         float cut=1000.f + .10f*fmaxf(0.f, altitude - p.layer[1]);
-        bool historyReset = !same || distanceSquared(p.camera,previous.camera)>=cut*cut ||
+        const float travel2=distanceSquared(p.camera,previous.camera);
+        bool historyReset = !same || travel2>=cut*cut ||
             distanceSquared(p.forward,previous.forward)>=.05f;
         if (historyReset) age=0;
         if (age) {
@@ -1286,11 +1287,11 @@ struct Renderer {
             if (!request) return false;
             p.orbit[3]=0; // resource pressure: use the condition maps without an orbital bake
         }
-        // In steady flight render a rotating sub-grid, then reconstruct
-        // the normal history resolution. Keep full updates on cuts, warp,
-        // nearby rapid motion and diagnostic views. Bake passes borrow orbit.z,
-        // so always set it again before tracing the blended flight image.
-        UINT stride=1;
+        // Cap valid flight updates from 60 m/frame onward. A full trace at
+        // high speed can itself increase displacement on the following frame.
+        // The steady-flight rules below may still choose a cheaper grid.
+        constexpr float fastTravel=60.f;
+        UINT stride=!historyReset && !(experiment & 4) && travel2>=fastTravel*fastTravel ? 2 : 1;
         bool slow=request ? ((earth->replayMode && !earth->replayV2) || (!previewEarth && fabs(request->time-earth->schedule.previous)<.5 && flightDeltaMag<4.f)) :
             fabsf(p.style[2]-previous.style[2])<.00015f;
         // A pure FOV zoom keeps the eye and forward axis fixed while the view
@@ -1299,7 +1300,7 @@ struct Renderer {
         float upNow=p.up[0]*p.up[0]+p.up[1]*p.up[1]+p.up[2]*p.up[2];
         float upOld=previous.up[0]*previous.up[0]+previous.up[1]*previous.up[1]+previous.up[2]*previous.up[2];
         bool fovChange=!(experiment & 32) && filter && age && upOld>1e-12f &&
-            distanceSquared(p.camera,previous.camera)<1e-4f &&
+            travel2<1e-4f &&
             distanceSquared(p.forward,previous.forward)<1e-8f &&
             directionDot(p.right,previous.right)>.99999f && directionDot(p.up,previous.up)>.99999f &&
             upOld>upNow*1.075f; // fast zoom-in only
@@ -1313,7 +1314,6 @@ struct Renderer {
         bool fixedLens=upNow>0 && fabsf(upNow-upOld)<.001f*upNow;
         if (!fovChange && !(experiment & 4) && slow && filter &&
             (age>=2 || (age==1 && previous.orbit[2]==2))) {
-            float travel2=distanceSquared(p.camera,previous.camera);
             float turn2=fmaxf(distanceSquared(p.forward,previous.forward),
                 fmaxf(distanceSquared(p.up,previous.up),distanceSquared(p.right,previous.right)));
             // Above all layers, translation in metres overestimates parallax.
@@ -1325,12 +1325,9 @@ struct Renderer {
                 float gap=fminf(cloudRangeBound(p,ice),cloudRangeBound(previous,ice));
                 pixel=2.f*sqrtf(fminf(upNow,upOld))*gap/rh;
             }
-            // Use a smaller entry than exit budget to avoid rapid switching
-            // when frame time fluctuates. 2.5 is the separate zoom layout.
-            float last=previous.orbit[2];
-            float two=fmaxf(100.f,pixel*(last>=2 && last!=2.5f ? 7.f : 6.f));
-            float three=fmaxf(60.f,pixel*(last>=3 ? 3.3f : 2.85f));
-            if (travel2<two*two && turn2<.0025f) {
+            // Use a smaller entry than exit budget for the 3x3 grid.
+            float three=fmaxf(fastTravel,pixel*(previous.orbit[2]>=3 ? 3.3f : 2.85f));
+            if (turn2<.0025f) {
                 bool gentle=turn2<.0004f;
                 stride=age>=6 && p.orbit[0]==0 && travel2<three*three && gentle ? 3 : 2;
             }

@@ -625,9 +625,9 @@ pixels. Keep loaded runs separate from isolated performance comparisons.
 Each track saves the moving endpoint and a 32-frame settled view at the same
 pose and weather time under `.build/runs/cape/replay/`. Compare 2560 by 1440
 RGBA8 images at full scale and check the mean and p99 RGB errors on the
-`lag` lines. The default configuration checks the old 60 and 100 m/frame
-boundaries, a speed sweep across the 3x3 and 2x2 grids in both directions,
-and the close-range full refresh. The pan and turn tracks isolate rotation.
+`lag` lines. The default configuration checks low flight across 60 and
+100 m/frame, zoom, camera cuts, screenshot overrides and a speed sweep
+across the 3x3 and 2x2 grids in both directions. The pan and turn tracks isolate rotation.
 The arc and spin tracks combine rotation with translation, then check the
 first stopped frame and a skipped frame ID. Compare down_set.rgba with
 down_map.rgba for the same 149.81 km view, UT and wind in both modes.
@@ -636,11 +636,13 @@ settled reference. Keep a separate same-weather run for performance attribution.
 The final rollover line measures only the atlas stage during a 900 second
 epoch change at normal speed. It checks that the incomplete map stays hidden.
 
-Above the ice veil the renderer estimates the physical width of a trace pixel
-at a conservative cloud range. It uses the narrower lens and shorter range
-of the two frames and different limits for entering and leaving a grid.
-The original translation limits remain the minimum. Cuts, fast turns, wind,
-zoom and the transition to orbital shells retain their separate safeguards.
+With valid flight history, camera travel of 60 m/frame or more caps fresh
+samples at one per 2x2 block. Crossing 100 m/frame no longer switches to
+full refresh. Above the ice veil a conservative estimate of cloud range
+and the narrower lens can still allow a cheaper 3x3 grid, with different
+limits for entering and leaving it. Moderate pure zoom keeps its 2x1
+layout. Screenshots and ordinary camera cuts use full refresh. The existing
+distant spin path can reconstruct from current neighbours across a cut.
 This changes refresh frequency only. The same volume and lighting functions
 evaluate every fresh sample.
 

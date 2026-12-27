@@ -1585,7 +1585,7 @@ int main(int argc, char** argv) {
                         lastStride=stride;
                         if (i>0 && i<19 && official) {
                             if (sc.metres>=59 && sc.metres<=300 && sc.height>80000) EXPECT(stride>=3);
-                            if (!strcmp(sc.name,"low")) EXPECT(stride==1);
+                            if (!strcmp(sc.name,"low")) EXPECT(renderer.previous.orbit[2]==2.f);
                             // Full refresh stalls and 3x3 raises fast-pan lag.
                             if (turn || pivot) EXPECT(stride==2);
                             if (pivot) EXPECT((renderer.age==1)==(sc.yaw==6));
@@ -1654,6 +1654,29 @@ int main(int argc, char** argv) {
                 snprintf(file,sizeof file,"%s_live.rgba",sc.name); saveBuf(file,live);
                 snprintf(file,sizeof file,"%s_set.rgba",sc.name); saveBuf(file,settled);
                 free(live); free(settled);
+                if (official && !strcmp(sc.name,"low")) {
+                    // Exercise both thresholds after timing and readback.
+                    Params p=pose(19);
+                    auto advance=[&](float metres) {
+                        p.camera[2]+=metres;
+                        renderFrame(p,axes,nullptr);
+                        return renderer.lastId==H.frameId ? renderer.previous.orbit[2] : -1.f;
+                    };
+                    EXPECT(advance(59)==3);
+                    const float steps[]={60,99,100,101,500};
+                    for (float metres : steps) EXPECT(advance(metres)==2);
+                    for (int j=0;j<3;++j) {
+                        p.up[j]*=.95f;
+                        p.right[j]*=.95f;
+                    }
+                    EXPECT(advance(0)==2.5f);
+                    EXPECT(advance(2000)==0 && renderer.age==1);
+                    EXPECT(advance(60)==2);
+                    H.frameId+=10;
+                    EXPECT(advance(100)==0);
+                    p.effects[2]=32;
+                    EXPECT(advance(150)==0 && advance(150)==0);
+                }
                 if (clearControl && below && profilePass==ProfilePass::Normal) {
                     // Exercise a body switch outside the measured window.
                     EXPECT(renderer.localMarch.p && renderer.localMarch.p!=renderer.march.p);
