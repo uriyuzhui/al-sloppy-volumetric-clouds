@@ -4552,13 +4552,28 @@ Result Accumulate(Raster r) {
     float separation = max(parallax*(1-smoothstep(.35,.96,current.a)), parallax*spread*1.5);
     float refresh = smoothstep(1.5,12,separation);
     confidence *= 1-.86*refresh;
-    float4 prior = history.SampleLevel(wrapLinear,uv,0);
     float motion = length((uv-r.uv)*size);
     float fovDelta = abs(1 - length(dy.xyz)/max(1e-6,length(oldDy.xyz)));
-    [branch] if (orbit.z>=2 && motion>.005 && old.w>=1.25 && (old.z<.8*old.x || distant)) {
-        float4 cubic = sampleHistory(uv,size);
+    // The centre passed the depth check, but filtering can still pull a
+    // tower or vessel into the sky. Test the full cubic footprint, including
+    // its outer lobes. At an edge reuse only the validated centre texel.
+    bool cubic = orbit.z>=2 && motion>.005 && old.w>=1.25 && (old.z<.8*old.x || distant);
+    bool edge = false;
+    [branch] if (motion>.005 && orbit.x==0) {
+        float4 z;
+        [branch] if (cubic) {
+            float2 at = (clamp(floor(uv*size-.5),1,size-3)+1)/size;
+            z = min(min(ranges.GatherRed(wrapLinear,at,int2(-1,-1)),ranges.GatherRed(wrapLinear,at,int2(1,-1))),
+                    min(ranges.GatherRed(wrapLinear,at,int2(-1, 1)),ranges.GatherRed(wrapLinear,at,int2(1, 1))));
+        } else z = ranges.GatherRed(wrapLinear,uv);
+        float nearestZ = min(min(z.x,z.y),min(z.z,z.w));
+        edge = nearestZ < min(30000,min(.92*old.x,forward));
+    }
+    float4 prior = edge ? history.Load(int3(int2(uv*size),0)) : history.SampleLevel(wrapLinear,uv,0);
+    [branch] if (cubic && !edge) {
+        float4 filtered = sampleHistory(uv,size);
         // Limit ringing and keep empty pixels transparent.
-        prior += clamp(cubic-prior,-.025,.025);
+        prior += clamp(filtered-prior,-.025,.025);
         prior = prior.a>0 ? prior/max(1,prior.a) : 0;
     }
 
