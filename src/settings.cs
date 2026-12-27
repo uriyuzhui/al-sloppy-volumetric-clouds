@@ -214,7 +214,7 @@ namespace asvc
         internal readonly string preset, weatherFile, replayDefines;
         internal readonly float divisor, mapDivisor, steps, cameraTermination, extinction, shadows, scale, flip, diagnostics;
         internal readonly float haze, shafts, shine, replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed;
-        internal readonly float horizonFade, overcastClosure;
+        internal readonly float horizonFade, lowAltitudeOpticalDepth, overcastClosure;
         internal readonly bool reducePausedRendering, menuClouds, horizonScattering;
         internal readonly int stage, sunlightProbes;
 
@@ -267,6 +267,7 @@ namespace asvc
             shafts=Read(data,planet+"sunShafts",0,1);
             haze=Read(data,planet+"haze",0,1);
             horizonScattering=earth && Int(data,planet+"horizonScattering",0,1)==1;
+            lowAltitudeOpticalDepth=earth ? Read(data,planet+"lowAltitudeOpticalDepth",0,1) : .5f;
             replayLow=Read(data,planet+"cloudLowAltitude",100,49998);
             replayMid=Read(data,planet+"cloudMidAltitude",101,49999);
             replayHigh=Read(data,planet+"cloudHighAltitude",102,50000);

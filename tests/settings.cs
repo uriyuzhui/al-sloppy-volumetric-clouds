@@ -59,6 +59,7 @@ static class SettingsTests
         Check(original[SettingsFile.Selection]=="BALANCED" && File.ReadAllText(path)==partial,"Fallback");
         var edits=new Dictionary<string,string>(original);
         Check(new Profile(original,true).WarpDivisor(1000)==1,"Fallback for pre-warp settings");
+        Check(new Profile(original,true).lowAltitudeOpticalDepth==.5f,"Legacy cloud haze default");
         const string balanced="QUALITY/BALANCED/warpDivisors";
         var legacy=new SettingsFile("ASVC\n{\n ORBIT_DETAIL\n {\n warpDivisors = 1,1,2,4,8,16\n }\n}\n");
         var inherited=legacy.WithDefaults(defaults);
@@ -70,11 +71,14 @@ static class SettingsTests
         edits[balanced]="2,4, 8 ,16, 1, 2";
         edits["QUALITY/FAST/warpDivisors"]="1,2,8,16,32,32";
         edits["EARTH/cloudScale"]="2";
+        edits["EARTH/lowAltitudeOpticalDepth"]="0.75";
         edits["QUALITY/CUSTOM/steps"]="36";
         edits["QUALITY/CUSTOM/flightDivisor"]="3";
         edits["QUALITY/FAST/steps"]="27";
         File.AppendAllText(path,"// external edit\n");
         earth=defaults.Apply(path,original,edits,true,out data);
+        Check(earth.lowAltitudeOpticalDepth==.75f && new Profile(data,false).lowAltitudeOpticalDepth==.5f,
+              "Earth-only haze strength");
         string saved=File.ReadAllText(path);
         Check(saved.Contains("preset = BALANCED // keep") && saved.Contains("// external edit"),"Comments and casing");
         data=new SettingsFile(saved).WithDefaults(defaults);

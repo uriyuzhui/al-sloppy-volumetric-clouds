@@ -639,6 +639,8 @@ namespace asvc
             // Replay supplies its own integration bounds. Negative layer.x
             // carries the orbit atlas divisor selected by KSP's warp rate.
             frame[20]=-profile.WarpDivisor(warpRate);
+            // Tag the unused upper bound so old positive heights keep the default.
+            frame[21]=-1f-profile.lowAltitudeOpticalDepth;
             // Negative values distinguish replay closure from old clients'
             // nonnegative procedural coverage without changing the frame ABI.
             frame[22]=-1f-profile.overcastClosure;

@@ -141,6 +141,9 @@ ASVC
 
         // Set to 0 to leave horizon scattering to Scatterer.
         horizonScattering = 1
+
+        // Distant cloud haze below 4 km (0-1). Higher values soften the horizon.
+        lowAltitudeOpticalDepth = 0.5
     }
 
     // ---- Orbital detail ----
