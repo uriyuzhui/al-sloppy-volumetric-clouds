@@ -19,7 +19,7 @@ namespace asvc
         readonly Dictionary<string,int> ends = new Dictionary<string,int>();
         readonly List<string> lines;
         readonly string newline;
-        static readonly Regex Assignment = new Regex(@"^(\s*(\w+)\s*=\s*)([^/\s]+)(\s*(?://.*)?)$");
+        static readonly Regex Assignment = new Regex(@"^(\s*(\w+)\s*=\s*)([^/,\s]+(?:\s*,\s*[^/,\s]+)*)(\s*(?://.*)?)$");
 
         internal static string Preset(string name)
         {
@@ -73,7 +73,8 @@ namespace asvc
             var missing=new Dictionary<string,string>();
             foreach (var edit in changes) {
                 string value=edit.Value.Trim();
-                if (!Regex.IsMatch(value,@"^[a-zA-Z0-9_.+\-]+$"))
+                bool list=edit.Key.EndsWith("/warpDivisors",StringComparison.Ordinal);
+                if (!Regex.IsMatch(value,list ? @"^[0-9, \t]+$" : @"^[a-zA-Z0-9_.+\-]+$"))
                     throw new FormatException("Invalid "+edit.Key);
                 int i;
                 if (positions.TryGetValue(edit.Key,out i)) {
@@ -109,6 +110,11 @@ namespace asvc
         internal Dictionary<string,string> WithDefaults(SettingsFile defaults)
         {
             var data=new Dictionary<string,string>(defaults.Values);
+            // Preserve the old shared list under BALANCED until the user
+            // saves a preset-specific value. Explicit edits take precedence.
+            string legacy;
+            if (Values.TryGetValue("ORBIT_DETAIL/warpDivisors",out legacy))
+                data["QUALITY/BALANCED/warpDivisors"]=legacy;
             foreach (var kv in Values) data[kv.Key]=kv.Value;
             data[Selection]=Preset(data[Selection]);
             return data;
@@ -216,6 +222,29 @@ namespace asvc
         static readonly string[] OrbitPairs = { "cloud30","cloud30Far","cloud84","lighting30",
                                                "lighting84","relief","shadow","lowShadow" };
         internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2];
+        readonly int[] warpDivisors=new int[6];
+
+        internal int WarpDivisor(float rate)
+        {
+            int threshold=1000000;
+            for (int i=warpDivisors.Length-1;i>=0;i--,threshold/=10)
+                if (rate>=threshold) return warpDivisors[i];
+            return 1;
+        }
+
+        void ReadWarpDivisors(Dictionary<string,string> data,string key)
+        {
+            string[] divisors=data[key].Split(',');
+            if (divisors.Length!=warpDivisors.Length)
+                throw new FormatException(key+" needs six values from 10x to 1000000x");
+            for (int i=0;i<divisors.Length;i++) {
+                int value;
+                if (!int.TryParse(divisors[i].Trim(),NumberStyles.None,CultureInfo.InvariantCulture,out value) ||
+                    value<1 || value>32 || (value & (value-1))!=0)
+                    throw new FormatException("Use 1, 2, 4, 8, 16 or 32 in "+key);
+                warpDivisors[i]=value;
+            }
+        }
 
         internal Profile(Dictionary<string,string> data,bool earth)
         {
@@ -231,6 +260,7 @@ namespace asvc
                 steps=Int(data,quality+"steps",16,192);
                 sunlightProbes=Int(data,quality+"sunlightProbes",1,preset=="ULTRA" ? 32 : 15);
                 cameraTermination=Read(data,quality+"cameraTermination",.001f,.1f);
+                ReadWarpDivisors(data,quality+"warpDivisors");
             }
             extinction=Read(data,planet+"extinction",0,.02f);
             scale=Read(data,planet+"cloudScale",.1f,10);

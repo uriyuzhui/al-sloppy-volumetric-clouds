@@ -1372,13 +1372,20 @@ int main(int argc, char** argv) {
                          {1.65f,fbSteps,0,0},{1,0,0,12500},{.45f,.5f}};
             if (warpBench) {
                 // Exercise repeated 15-minute boundaries and recovery.
-                const double steps[]={50./60,50./30,1000./60,1000./30,10000./60,10000./30};
-                puts("dt tick total_ms setup_ms atlas_ms resolve_ms strips");
-                for (double dt:steps) {
+                struct WarpCase { int rate, fps, divisor; };
+                const WarpCase cases[]={{50,60,1},{50,30,1},{1000,60,1},{1000,30,1},{10000,60,4},{10000,30,4},
+                                        {100,60,1},{100,30,1},{1000,20,1},{100000,60,8},{1000000,30,16},
+                                        {1000,50,2},{1000000,60,32},{100000,30,32},{10000,44,32},
+                                        {1000,40,4},{1000,45,8},{10000,45,2}};
+                puts("dt tick total_ms setup_ms atlas_ms resolve_ms strips rate fps height");
+                for (auto test:cases) {
+                    double dt=double(test.rate)/test.fps;
+                    view.layer[0]=-float(test.divisor);
                     benchUT=ceil((benchUT+1800.)/900.)*900.-.1;
                     for (int i=0;i<48;i++) renderFrame(view,axes,nullptr);
                     EXPECT(renderer.nxtMix==1 && !renderer.warpSize);
                     int completed=0;
+                    int firstEpoch=(int)floor((benchUT+dt)/900.);
                     int count=dt<5 ? 260 : (int)ceil(3600./dt)+4;
                     for (int i=0;i<count;i++) {
                         benchUT+=dt;
@@ -1387,33 +1394,52 @@ int main(int argc, char** argv) {
                         int epoch=(int)floor(benchUT/900.), cur=epoch&1;
                         EXPECT(ms>=0 && renderer.epoch[cur]==epoch && renderer.readyStrips[cur]==256);
                         int next=renderer.readyStrips[1-cur];
-                        if (dt<5) EXPECT(next>=completed && next-completed<=4);
+                        if (test.divisor==32) {
+                            for (int slot=0;slot<3;slot++)
+                                if (renderer.atlas[slot].height==128)
+                                    EXPECT(renderer.atlas[slot].width==256 && renderer.readyStrips[slot]%2==0);
+                        }
+                        if (test.divisor==1) {
+                            EXPECT(!renderer.warpSize && renderer.atlas[cur].height==4096);
+                            EXPECT(renderer.atlas[1-cur].height==4096);
+                        }
+                        if (dt>=900.) {
+                            // A single draw can skip several whole epochs.
+                            EXPECT(renderer.atlas[cur].height==UINT(4096/test.divisor));
+                        } else if (dt<5) EXPECT(next>=completed && next-completed<=(test.rate==50 ? 4 : 6));
                         else {
                             EXPECT(renderer.epoch[1-cur]==epoch+1);
-                            // First boundary can arrive before prefetch starts.
-                            EXPECT(next==256 || i<(dt<50 ? 8 : 1));
-                            if (next==256) EXPECT(renderer.nxtMix==1);
+                            // Allow late entry to catch up over several epochs.
+                            if (epoch>=firstEpoch+4) EXPECT(next==256 && renderer.nxtMix==1);
+                            if (test.divisor!=1) {
+                                int size=4096/test.divisor;
+                                EXPECT(renderer.warpSize==size && renderer.atlas[1-cur].height==UINT(size));
+                                if (epoch>firstEpoch) EXPECT(renderer.atlas[cur].height==UINT(size));
+                                if (next==256) EXPECT(renderer.nxtMix==1);
+                            }
                         }
                         if (dt>5 && i==count-1) {
                             uint8_t* pixels=nullptr;
                             EXPECT(readFrame(&pixels));
                             char name[64];
-                            snprintf(name,sizeof name,"warp_%d.rgba",(int)dt);
-                            saveBuf(name,pixels);
+                            snprintf(name,sizeof name,"warp_%d_%d.rgba",test.rate,test.fps);
+                            EXPECT(saveBuf(name,pixels));
                             free(pixels);
                         }
                         completed=next;
-                        printf("%.5f %d %.4f %.4f %.4f %.4f %d\n",dt,i,ms,parts[0],parts[1],parts[5],next);
+                        printf("%.5f %d %.4f %.4f %.4f %.4f %d %d %d %u\n",dt,i,ms,parts[0],parts[1],parts[5],next,
+                               test.rate,test.fps,renderer.atlas[cur].height);
                     }
                     for (int i=0;i<48;i++) renderFrame(view,axes,nullptr);
                     EXPECT(renderer.nxtMix==1 && !renderer.warpSize);
                     EXPECT(renderer.atlas[0].height==4096 && renderer.atlas[1].height==4096);
+                    EXPECT(renderer.atlas[2].height<=1024);
                     if (dt>5) {
                         uint8_t* pixels=nullptr;
                         EXPECT(readFrame(&pixels));
                         char name[64];
-                        snprintf(name,sizeof name,"full_%d.rgba",(int)dt);
-                        saveBuf(name,pixels);
+                        snprintf(name,sizeof name,"full_%d_%d.rgba",test.rate,test.fps);
+                        EXPECT(saveBuf(name,pixels));
                         free(pixels);
                     }
                     fflush(stdout);

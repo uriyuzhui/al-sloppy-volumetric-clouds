@@ -28,7 +28,9 @@ ASVC
         preset = BALANCED
 
         // CUSTOM starts at minimum quality. Tune it without changing other presets.
-        // Divisors (1 full to 4 quarter). Lower is sharper and slower.
+        // Flight and map divisors (1 full to 4 quarter). Lower is sharper and slower.
+        // Orbit texture divisors at 10x, 100x, 1000x, 10000x, 100000x and 1000000x+.
+        // Use 1, 2, 4, 8, 16 or 32. Larger values are faster and blur fine detail.
         // Steps (16-192). More steps smooth flight detail at higher cost.
         // Sunlight probes (1-15, ULTRA 1-32). At 32, history and cached lighting are disabled.
         // Light cutoff (0.001-0.1). Higher is faster but can shift cloud brightness.
@@ -41,6 +43,7 @@ ASVC
             steps = 160
             sunlightProbes = 32
             cameraTermination = 0.012
+            warpDivisors = 1, 1, 1, 2, 4, 8
         }
 
         HIGH
@@ -50,6 +53,7 @@ ASVC
             steps = 64
             sunlightProbes = 12
             cameraTermination = 0.02
+            warpDivisors = 1, 1, 1, 4, 8, 16
         }
 
         BALANCED
@@ -59,6 +63,7 @@ ASVC
             steps = 32
             sunlightProbes = 8
             cameraTermination = 0.03
+            warpDivisors = 1, 1, 1, 4, 8, 16
         }
 
         FAST
@@ -68,6 +73,7 @@ ASVC
             steps = 24
             sunlightProbes = 3
             cameraTermination = 0.04
+            warpDivisors = 1, 2, 4, 8, 16, 32
         }
 
         CUSTOM
@@ -77,6 +83,7 @@ ASVC
             steps = 16
             sunlightProbes = 1
             cameraTermination = 0.1
+            warpDivisors = 1, 4, 8, 16, 32, 32
         }
     }
 

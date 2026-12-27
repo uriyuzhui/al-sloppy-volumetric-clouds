@@ -22,6 +22,9 @@ static class SettingsTests
         var data=file.WithDefaults(defaults);
         var kerbin=new Profile(data,false);
         var earth=new Profile(data,true);
+        Check(earth.WarpDivisor(100)==1 && earth.WarpDivisor(1000)==1 && kerbin.WarpDivisor(9999)==1 &&
+              earth.WarpDivisor(10000)==4 && earth.WarpDivisor(100000)==8 && earth.WarpDivisor(1000000)==16,
+              "Default orbit warp tiers");
         Check(kerbin.replayMid==5550 && kerbin.weatherLongitude==174 && earth.replayMid==6500 &&
               earth.weatherLongitude==0 && earth.orbitDetail[15]==1480,"Planet selection");
         float[] frame=new float[36];
@@ -29,12 +32,18 @@ static class SettingsTests
             new float[]{1,1,160,32,.012f},new float[]{1,1,64,12,.02f},
             new float[]{2,1,32,8,.03f},new float[]{3,2,24,3,.04f},new float[]{4,4,16,1,.1f}
         };
+        int[][] warp={
+            new[]{1,1,1,2,4,8},new[]{1,1,1,4,8,16},new[]{1,1,1,4,8,16},
+            new[]{1,2,4,8,16,32},new[]{1,4,8,16,32,32}
+        };
         for(int i=0;i<SettingsFile.Presets.Length;i++) {
             string name=SettingsFile.Presets[i];
             data[SettingsFile.Selection]=name.Substring(0,1)+name.Substring(1).ToLowerInvariant();
             var profile=new Profile(data,true);
             Check(profile.preset==name,"Case insensitive "+name);
             if (name=="NONE") continue;
+            for (int j=0,rate=10;j<6;j++,rate*=10)
+                Check(profile.WarpDivisor(rate)==warp[i][j],name+" warp "+rate);
             var row=expected[i];
             profile.SetQuality(frame,false,true,true);
             Check(frame[28]==1 && frame[25]==160 && frame[34]==32 && frame[35]==.012f,"F1");
@@ -49,6 +58,17 @@ static class SettingsTests
         var original=SettingsFile.Open(path,defaults,true).WithDefaults(defaults);
         Check(original[SettingsFile.Selection]=="BALANCED" && File.ReadAllText(path)==partial,"Fallback");
         var edits=new Dictionary<string,string>(original);
+        Check(new Profile(original,true).WarpDivisor(1000)==1,"Fallback for pre-warp settings");
+        const string balanced="QUALITY/BALANCED/warpDivisors";
+        var legacy=new SettingsFile("ASVC\n{\n ORBIT_DETAIL\n {\n warpDivisors = 1,1,2,4,8,16\n }\n}\n");
+        var inherited=legacy.WithDefaults(defaults);
+        Check(new Profile(inherited,true).WarpDivisor(1000)==2,"Old shared warp list");
+        inherited[SettingsFile.Selection]="FAST";
+        Check(new Profile(inherited,false).WarpDivisor(1000)==4,"Independent FAST default");
+        var scoped=new SettingsFile(legacy.Edit(new Dictionary<string,string>{{balanced,"1,1,8,8,16,32"}}));
+        Check(new Profile(scoped.WithDefaults(defaults),true).WarpDivisor(1000)==8,"Preset overrides legacy");
+        edits[balanced]="2,4, 8 ,16, 1, 2";
+        edits["QUALITY/FAST/warpDivisors"]="1,2,8,16,32,32";
         edits["EARTH/cloudScale"]="2";
         edits["QUALITY/CUSTOM/steps"]="36";
         edits["QUALITY/CUSTOM/flightDivisor"]="3";
@@ -58,6 +78,28 @@ static class SettingsTests
         string saved=File.ReadAllText(path);
         Check(saved.Contains("preset = BALANCED // keep") && saved.Contains("// external edit"),"Comments and casing");
         data=new SettingsFile(saved).WithDefaults(defaults);
+        Check(earth.WarpDivisor(9.99f)==1 && earth.WarpDivisor(10)==2 && earth.WarpDivisor(99)==2 &&
+              earth.WarpDivisor(100)==4 && earth.WarpDivisor(999)==4 && earth.WarpDivisor(1000)==8 &&
+              earth.WarpDivisor(10000)==16 && earth.WarpDivisor(100000)==1 && earth.WarpDivisor(10000000)==2,
+              "Custom warp tiers");
+        string commented=saved.Replace("2,4, 8 ,16, 1, 2","2,4, 8 ,16, 1, 2 // my list");
+        File.WriteAllText(path,commented);
+        edits=new Dictionary<string,string>(data);
+        edits[balanced]="1,1,1,4,8,16";
+        defaults.Apply(path,data,edits,true,out data);
+        saved=File.ReadAllText(path);
+        Check(saved.Contains("warpDivisors = 1,1,1,4,8,16 // my list"),"Warp list comments");
+        Check(data["QUALITY/FAST/warpDivisors"]=="1,2,8,16,32,32","Independent FAST edit");
+        foreach (string bad in new[]{"1,1,4,8,16","1,1,1,4,8,16,16","1,1,3,4,8,16","1,1,0,4,8,16",
+                                    "1,1,1,4,8,64","1,1,,4,8,16","1,1,1.5,4,8,16"}) {
+            edits["QUALITY/CUSTOM/warpDivisors"]=bad;
+            try {
+                Dictionary<string,string> unused;
+                defaults.Apply(path,data,edits,true,out unused);
+                throw new Exception("Invalid warpDivisors accepted "+bad);
+            } catch (FormatException) {}
+            Check(File.ReadAllText(path)==saved,"Bad warp list changed settings");
+        }
         Check(data["KERBIN/cloudScale"]=="1" && earth.scale==2 && earth.steps==32 &&
               data["QUALITY/CUSTOM/steps"]=="36" && data["QUALITY/FAST/steps"]=="27","Scoped inserts");
         // Upgrade a settings file that predates the editable ULTRA section.

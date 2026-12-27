@@ -509,7 +509,7 @@ namespace asvc
         }
 
         // Rotate geographic coordinates, never the camera or the light.
-        void SubmitWeather(double time,int bodyId)
+        void SubmitWeather(double time,int bodyId,float warpRate = 0)
         {
             double angle=profile.weatherLongitude*(Math.PI/180);
             double c=Math.Cos(angle), s=Math.Sin(angle);
@@ -522,6 +522,9 @@ namespace asvc
             axes[3]=profile.replayLow;
             axes[7]=profile.replayMid;
             axes[11]=profile.replayHigh;
+            // Replay supplies its own integration bounds. Negative layer.x
+            // carries the orbit atlas divisor selected by KSP's warp rate.
+            frame[20]=-profile.WarpDivisor(warpRate);
             // Negative values distinguish replay closure from old clients'
             // nonnegative procedural coverage without changing the frame ABI.
             frame[22]=-1f-profile.overcastClosure;
@@ -961,7 +964,7 @@ namespace asvc
             if (semanticMap) frame[27]=6;
             else if (rayView!=0 && !scaled && scene==GameScenes.FLIGHT)
                 frame[27]=7+rayView;
-            SubmitWeather(time,body.GetInstanceID());
+            SubmitWeather(time,body.GetInstanceID(),TimeWarp.fetch == null ? 0f : TimeWarp.CurrentRate);
             bool overlays=scaled && profile.stage==0;
             Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
             if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)

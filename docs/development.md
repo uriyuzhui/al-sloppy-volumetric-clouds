@@ -579,17 +579,24 @@ python tests/check_semantics.py .build/runs/layers/replay
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr warp --warp --shader-cache .build/shader_cache
 ```
 
-The warp harness preloads both maps, prints GPU timings at 50x, 1,000x
-and 10,000x assuming 60 and 30 FPS, then pauses to verify full resolution.
-The faster cases cross multiple boundaries. Inspect both maxima and p95.
-This harness excludes KSP CPU time. The scheduler uses actual simulation
-seconds per render. After two fast steps, the scheduler reduces future
-atlases to 2048x1024 at 8 seconds per render and 1024x512 at 80 seconds
-per render. Both retain the same 900 s epochs.
-A third slot prepares the following epoch while the current pair is visible.
-Only completed maps are displayed. After three frames below 5 simulation
-seconds per render the full-resolution rebuild begins.
-A missing future map uses the current epoch advected to the live time.
+The warp harness preloads both maps and simulates fixed frame intervals at
+50x through 1,000,000x, including all six supported divisors. It verifies
+atlas dimensions, epoch changes, lookahead and recovery on pause. Inspect
+both maxima and p95. GPU timings exclude KSP CPU time.
+
+In orbit the managed plugin selects a divisor from `QUALITY/<preset>/warpDivisors`
+using KSP's current rate. Replay carries it in the negated lower integration
+bound (`frame[20]`). The native renderer restores the bound before rendering.
+Flight and untagged clients retain the 8 and 80 weather seconds per draw
+thresholds for 2048x1024 and 1024x512 maps.
+
+Weather epochs remain 900 seconds apart. Fast orbit draws budget strips by
+the area of the two Lambert disks and the actual weather time step. A third
+slot prepares the following epoch while the current pair is visible. A full
+8192x4096 lookahead with mipmaps adds about 171 MiB. Only complete maps are
+displayed. Until the next one is ready the renderer advects the current map.
+After three stationary draws it releases full-size lookahead and starts
+rebuilding reduced maps at normal resolution.
 
 The overlay projects 12 km filtered layer masks onto the reference globe
 or visible terrain. Each layer uses a smooth opacity gate from .055 to

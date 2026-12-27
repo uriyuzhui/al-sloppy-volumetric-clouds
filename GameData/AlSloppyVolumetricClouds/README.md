@@ -43,15 +43,15 @@ Expect a brief pause for that frame. ASVC renders clouds at full resolution. Fli
 
 Choose a preset in **SLOP** to preview it immediately. **Apply (Reload)** saves starred edits and reads the latest settings from disk. **Discard edits** restores the last applied values. Preset names are case-insensitive. Each editable preset keeps its own settings.
 
-| Preset | Flight divisor | Map divisor | Steps | Sunlight probes | Transmission cutoff |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ULTRA | 1 | 1 | 160 | 32 | 0.012 |
-| HIGH | 1 | 1 | 64 | 12 | 0.02 |
-| BALANCED (default) | 2 | 1 | 32 | 8 | 0.03 |
-| FAST | 3 | 2 | 24 | 3 | 0.04 |
-| CUSTOM | 4 | 4 | 16 | 1 | 0.1 |
+| Preset | Flight divisor | Map divisor | Steps | Sunlight probes | Transmission cutoff | Warp divisors |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| ULTRA | 1 | 1 | 160 | 32 | 0.012 | 1, 1, 1, 2, 4, 8 |
+| HIGH | 1 | 1 | 64 | 12 | 0.02 | 1, 1, 1, 4, 8, 16 |
+| BALANCED (default) | 2 | 1 | 32 | 8 | 0.03 | 1, 1, 1, 4, 8, 16 |
+| FAST | 3 | 2 | 24 | 3 | 0.04 | 1, 2, 4, 8, 16, 32 |
+| CUSTOM | 4 | 4 | 16 | 1 | 0.1 | 1, 4, 8, 16, 32, 32 |
 
-ULTRA starts at F1 quality. You can edit all five values without changing high-quality F1 screenshots. ULTRA accepts 1–32 sunlight probes. At 32, ASVC bypasses frame history and cached lighting, which can be very slow. Other presets accept 1–15 probes. CUSTOM starts at minimum quality for experimenting. NONE turns off clouds, including for screenshots.
+ULTRA starts at F1 quality. High-quality F1 keeps its fixed sampling settings and uses the current orbital weather textures. ULTRA accepts 1–32 sunlight probes. At 32, ASVC bypasses frame history and cached lighting, which can be very slow. Other presets accept 1–15 probes. CUSTOM starts at minimum quality for experimenting. NONE turns off clouds, including for screenshots.
 
 Larger divisors reduce the number of rendered pixels on both axes. More flight steps can smooth edges. Fewer sunlight probes can miss long shadows near sunrise or sunset. Higher transmission cutoffs save work in dense clouds and can change brightness.
 
@@ -64,6 +64,8 @@ The included `PluginData/Weather/era5_1962_1963.asvr` contains 1,460 six-hourly 
 `horizonFade` sets the maximum fraction of cloud opacity removed near the flight horizon. The default of `0.61` leaves 39% at maximum fade. Use `0` to keep all cloud opacity or `1` for full fade. Surface shadows fade separately. On RSS, `horizonScattering = 1` adds an atmospheric band based on altitude and sun direction. Set it to `0` to compare with Scatterer alone. Both controls work with **Apply (Reload)**.
 
 `overcastClosure` sets how strongly stable low decks fill gaps in flight. The default is `0.6` on both planets. Try `0` for more openings or `1` for a denser sheet. Use **Apply (Reload)** after editing. The setting leaves the orbital coverage maps unchanged.
+
+Under **QUALITY**, each preset's `warpDivisors` sets the orbital cloud texture resolution at 10×, 100×, 1,000×, 10,000×, 100,000× and 1,000,000× or higher. Each value applies up to the next threshold. Below 10× the texture stays at full resolution. Use 1, 2, 4, 8, 16 or 32 to divide both dimensions of the 8192×4096 weather map. Larger divisors save GPU time and soften fine detail. An older shared list in **ORBIT DETAIL** applies to BALANCED until you save a list for that preset.
 
 Orbital detail transitions use metres per display pixel at the cloud layer or ground. Zoom, viewing angle and display resolution affect the transition altitude. Each row gives a pair of keys, such as `cloud30Start` and `cloud30End`. Keep Start below End. Lower thresholds soften detail sooner. Wider intervals give a more gradual transition.
 
