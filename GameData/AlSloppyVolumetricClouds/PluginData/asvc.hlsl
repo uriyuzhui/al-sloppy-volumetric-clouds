@@ -3940,6 +3940,14 @@ Result Volume(Raster r) {
     // Long grazing paths are not near-field rays: forcing the first intervals onto
     // the metre-scale near ladder leaves irregular jumps through the 10-60 km deck.
     stable *= 1-smoothstep(12000,30000,span/style.x);
+#ifdef ASVC_REPLAY
+    // At high step counts the fixed near grid can pin samples across an
+    // entire thin bank. Let the shifted intervals take over on downward
+    // rays, leaving the grazing and above-deck schedules alone.
+    float downBank = hasWeather() ? inside*(1-descent)*smoothstep(.12,.32,-slope) : 0;
+    float fineGrid = smoothstep(48,112,style.y);
+    stable *= 1-downBank*fineGrid;
+#endif
     float t = start;
     float mu = dot(d,sun.xyz);
     // Zero-filled frames from older clients use the profile defaults.
@@ -4072,6 +4080,14 @@ Result Volume(Raster r) {
         float cuDepth = max(.05,max(wa[1].x,wb[1].x));
         float cuBase = max(wa[0].z,wb[0].z);
         float cuWeight = max(wa[2].w,wb[2].w);
+        // Refine the translucent base by at most one probe. At normal
+        // quality the first 850 scaled metres already get finer sampling.
+        float baseWeight = 1-smoothstep(.05,.10,hMin-cuBase);
+        float rangeWeight = 1-smoothstep(2000,4000,t/style.x);
+        rangeWeight *= max(fineGrid,smoothstep(600,950,t/style.x));
+        float spacing = downBank*baseWeight*rangeWeight*(hMax-hMin);
+        if (mayLow && samples<5 && spacing>.004*samples)
+            samples++;
         if (mayLow && cuWeight>0 && slope>0 && t<12000*style.x) {
             cuCrossing = cuWeight*smoothstep(0,.12,slope)*(1-smoothstep(6500,12000,t/style.x))
                        * (1-smoothstep(.92*cuDepth,1.53*cuDepth,hMin-cuBase));
