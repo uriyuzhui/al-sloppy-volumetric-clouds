@@ -33,6 +33,8 @@ namespace asvc
         internal delegate void SubmitProc(int id, float[] values);
         internal delegate IntPtr SetupEarthProc(IntPtr texture, byte[] noise, string shader, byte[] atlas, int size);
         internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise, string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+        internal delegate int OrbitDetailProc(float[] edges, int count);
+        internal static OrbitDetailProc SetOrbitDetail;
         internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
         internal delegate void StatusProc(StringBuilder result, int length);
         internal static SetupProc Setup;
@@ -61,6 +63,7 @@ namespace asvc
             SetupEarth = Bind<SetupEarthProc>(dll,"SetupEarth");
             IntPtr efPtr = GetProcAddress(dll, "SetupEarthFile");
             SetupEarthFile = efPtr != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(efPtr, typeof(SetupEarthFileProc)) as SetupEarthFileProc : null;
+            SetOrbitDetail = Bind<OrbitDetailProc>(dll,"SetOrbitDetail");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
             Status = Bind<StatusProc>(dll,"Status");
         }
@@ -88,6 +91,21 @@ namespace asvc
         public readonly bool menuClouds, restoreExhaust;
         public readonly string replayDefines;
         public readonly ulong seed;
+
+        // Pair order matches the final four registers of the shader's Frame buffer.
+        internal static readonly string[] OrbitKeys = {
+            "orbitMip30Start", "orbitMip30End",
+            "orbitMip30FarStart", "orbitMip30FarEnd",
+            "orbitMip84Start", "orbitMip84End",
+            "orbitLightMip30Start", "orbitLightMip30End",
+            "orbitLightMip84Start", "orbitLightMip84End",
+            "orbitReliefStart", "orbitReliefEnd",
+            "orbitShadowStart", "orbitShadowEnd",
+            "orbitLowShadowStart", "orbitLowShadowEnd"
+        };
+        public readonly float[] orbitDetail = {
+            470,810, 1590,2270, 1350,1950, 320,620, 790,1280, 470,1250, 640,1410, 680,1480
+        };
 
         public Profile(ConfigNode data, bool earth)
         {
@@ -133,6 +151,12 @@ namespace asvc
             replayHigh = data.HasValue("replayHigh") ? Read(data,"replayHigh",102,50000) : (earth ? 12500 : 22000);
             if (!(replayLow < replayMid && replayMid < replayHigh))
                 throw new FormatException("Expected replayLow < replayMid < replayHigh");
+            for (int i=0; i<OrbitKeys.Length; i++) {
+                string key=OrbitKeys[i];
+                if (data.HasValue(key)) orbitDetail[i]=Read(data,key,0,100000);
+                if (i%2==1 && orbitDetail[i]<=orbitDetail[i-1])
+                    throw new FormatException(key+" must exceed "+OrbitKeys[i-1]);
+            }
             weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;
             replaySpeed = data.HasValue("replaySpeed") ? Read(data,"replaySpeed",0,100) : 1;
             overcastClosure = data.HasValue("overcastClosure") ? Read(data,"overcastClosure",0,1) : .6f;
@@ -252,6 +276,9 @@ namespace asvc
         int sequence, lastFrame;
         bool active = true;
         bool paused, ownsInterval;
+        bool highQualityScreenshots;
+        int screenshotRender = -1;
+        bool screenshot;
         bool lastScaled;
         Camera stockCamera;
         bool stockInverted;
@@ -301,10 +328,11 @@ namespace asvc
                 configPath = Path.Combine(directory,selected == "Earth" ? "rss.cfg" : "home.cfg");
                 Debug.Log(Prefix + "Selected profile " + selected);
                 rss = selected == "Earth";
+                if (rss) auroraAltitude=EarthAuroraAltitude();
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
+                Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 LoadPanel();
                 startupDefines=profile.replayDefines;
-                Native.Load(Path.Combine(directory,"asvc64.d3d11"));
                 byte[] bytes = File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
                 if (bytes.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
                 IntPtr anchor = Texture2D.whiteTexture.GetNativeTexturePtr();
@@ -314,8 +342,8 @@ namespace asvc
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
-                Camera.onPreRender += DrawMapFlare;
-                Camera.onPostRender += RestoreMapFlare;
+                Camera.onPreRender += DrawMapOverlays;
+                Camera.onPostRender += RestoreMapOverlays;
                 Debug.Log(Prefix + "Ready. Alt+C toggles clouds. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
@@ -399,7 +427,25 @@ namespace asvc
             }
         }
 
-        void OnDisable() { SetPausedRendering(false); }
+        void OnDisable()
+        {
+            screenshot = false;
+            SetPausedRendering(false);
+        }
+
+        void UpdateScreenshot()
+        {
+            // Stock ScreenShot and Historian both poll this binding in Update.
+            // Leave the actual capture and GUI alone. A paused game may skip
+            // renders, so expire the override after one render, not one update.
+            int rendered = Time.renderedFrameCount;
+            screenshot = active && highQualityScreenshots &&
+                (GameSettings.TAKE_SCREENSHOT.GetKeyDown(false) ||
+                 (screenshot && screenshotRender == rendered));
+            screenshotRender = rendered;
+            SetPausedRendering(active && !screenshot && profile.reducePausedRendering &&
+                HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
+        }
 
         void Update()
         {
@@ -408,8 +454,7 @@ namespace asvc
                 active = !active;
                 Debug.Log(Prefix + "Active " + active);
             }
-            SetPausedRendering(active && profile.reducePausedRendering &&
-                HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
+            UpdateScreenshot();
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
             if (backdrop != null && Time.realtimeSinceStartup-lastParticles>2) ReleaseBackdrop();
             EnsureToolbar();
@@ -473,13 +518,20 @@ namespace asvc
         Rect panel = new Rect(120,95,390,490);
         Vector2 scroll;
         string notice = "";
-        readonly string[] keys = {
+        static readonly string[] generalKeys = {
             "divisor","mapDivisor","steps","sunlightProbes","cameraTermination",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
             "earthWeather","overcastClosure","horizonFade","horizonScattering","sparseCumulus","distantSunProbes",
             "weakLayerCut","distantSampling","coarseWeather"
         };
+        static readonly string[] keys = PanelKeys();
+        static string[] PanelKeys()
+        {
+            var all = new List<string>(generalKeys);
+            all.AddRange(Profile.OrbitKeys);
+            return all.ToArray();
+        }
         static bool QualityOption(string key)
         {
             return key=="sparseCumulus" || key=="distantSunProbes" || key=="weakLayerCut"
@@ -496,12 +548,15 @@ namespace asvc
             {
                 string k=keys[i];
                 fields[i]=node.GetValue(k) ?? (
+                    i>=generalKeys.Length ? next.orbitDetail[i-generalKeys.Length].ToString(CultureInfo.InvariantCulture) :
                     QualityOption(k) ? "0" :
                     k=="sunlightProbes" ? Profile.DefaultSunlightProbes.ToString(CultureInfo.InvariantCulture) :
                     k=="cameraTermination" ? Profile.DefaultCameraTermination.ToString(CultureInfo.InvariantCulture) :
                     k=="horizonFade" ? "0.61" : k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
                     k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
             }
+            if (Native.SetOrbitDetail(next.orbitDetail,next.orbitDetail.Length)==0)
+                throw new InvalidOperationException("Invalid orbital detail settings");
             original=fields;
             values=(string[])fields.Clone();
             profile=next;
@@ -575,6 +630,7 @@ namespace asvc
         {
             GUILayout.Label("Alt+C   Toggle clouds");
             active=GUILayout.Toggle(active,"Clouds enabled");
+            highQualityScreenshots=GUILayout.Toggle(highQualityScreenshots,"High-quality F1 screenshot");
             bool replay = earthReady && earthReplay && profile.earthWeather;
             if (replay) {
                 semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
@@ -591,12 +647,13 @@ namespace asvc
                 GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
                 GUILayout.Label("Orange = broken    White = overcast");
             } else if (!replay || rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            float reserved = replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300;
+            float reserved = 24 + (replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300);
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
-                if (!replay && (keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
+                if (!replay && (i>=generalKeys.Length || keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
                 if (keys[i]=="horizonFade" && !replay) continue;
                 if (keys[i]=="horizonScattering" && (!replay || Path.GetFileName(configPath)!="rss.cfg")) continue;
+                if (i==generalKeys.Length) GUILayout.Label("Orbit detail (m/pixel, reloadable)");
                 if (keys[i]=="sparseCumulus") GUILayout.Label("Experimental replay options (restart KSP)");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
@@ -1105,7 +1162,10 @@ namespace asvc
                 SubmitWeather(time,body.GetInstanceID());
             }
             else Native.Submit(sequence,frame);
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,scaled && profile.stage==0);
+            bool overlays=scaled && profile.stage==0;
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
+            if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)
+                QueueAurora(cam,body.scaledBody.transform);
         }
 
         void SetWeather(double time,bool scaled,bool hold)
@@ -1125,6 +1185,15 @@ namespace asvc
             frame[33] = profile.shine;
             frame[34] = profile.sunlightProbes;
             frame[35] = profile.cameraTermination;
+            if (screenshot)
+            {
+                // Override only the outgoing frame. The profile and any edits
+                // in the toolbar stay untouched. Positive divisor skips pause reuse.
+                frame[25] = 160;
+                frame[28] = 1;
+                frame[34] = 32; // Reserved for direct lighting on this frame.
+                frame[35] = Mathf.Min(profile.cameraTermination, .012f);
+            }
         }
 
         CommandBuffer flarePass;
@@ -1155,11 +1224,32 @@ namespace asvc
         MeshFilter mapFilter;
         Camera mapCamera, suppressedCamera;
         CommandBuffer mapPass;
-        bool mapFlareLogged;
+        bool mapFlareLogged, auroraLogged, mapPassAttached;
+        double auroraAltitude=double.PositiveInfinity;
+        MeshRenderer auroraRenderer, queuedAurora, queuedFlare;
+        MeshFilter auroraFilter;
+        MaterialPropertyBlock auroraProperties;
+
+        // RSSVE supplies a luminous EVE 2D layer. Use the patched altitude so
+        // observers below it still see clouds in front of the aurora.
+        static double EarthAuroraAltitude()
+        {
+            foreach (ConfigNode group in GameDatabase.Instance.GetConfigNodes("EVE_CLOUDS"))
+                foreach (ConfigNode layer in group.GetNodes("OBJECT"))
+                {
+                    double altitude;
+                    if (layer.GetValue("name")=="EarthAurorasBase" && layer.GetValue("body")=="Earth" &&
+                        layer.HasNode("layer2D") && double.TryParse(layer.GetValue("altitude"),
+                        NumberStyles.Float,CultureInfo.InvariantCulture,out altitude) && altitude>0)
+                        return altitude;
+                }
+            return double.PositiveInfinity;
+        }
+
         float nextMapSearch;
 
         // RSSVE can cover the entire globe during transparency. Leave clouds
-        // after that pass and defer only Scatterer's scaled Sun mesh. Its hook
+        // after that pass and defer individual foreground meshes. The Sun hook
         // still updates the material before rendering and clears it afterwards.
         void FindMapFlare(Camera cam)
         {
@@ -1178,40 +1268,73 @@ namespace asvc
             }
         }
 
-        void QueueMapFlare(Camera cam)
+        // EVE reparents its sphere between local and scaled space. Look only
+        // under this body's scaled transform, never the same-named PQS object.
+        void QueueAurora(Camera cam,Transform planet)
         {
-            if (mapHook==null || !mapHook.isActiveAndEnabled || mapRenderer==null ||
-                !mapRenderer.enabled || !mapRenderer.gameObject.activeInHierarchy ||
-                (cam.cullingMask & (1<<mapRenderer.gameObject.layer))==0 || mapFilter==null) return;
-            Mesh mesh=mapFilter.sharedMesh;
-            Material material=mapRenderer.sharedMaterial;
-            if (mesh==null || material==null || mesh.subMeshCount!=1) return;
-            suppressedCamera=cam;
-            mapRenderer.enabled=false;
+            if (auroraRenderer==null || auroraRenderer.transform.parent!=planet)
+            {
+                Transform shell=planet.Find("EVE Clouds: EarthAurorasBase");
+                if (shell==null) return;
+                auroraRenderer=shell.GetComponent<MeshRenderer>();
+                auroraFilter=shell.GetComponent<MeshFilter>();
+            }
+            queuedAurora=SuppressMapMesh(cam,auroraRenderer,auroraFilter);
         }
 
-        // Recording at pre-cull captures Scatterer's cleared material. Record
-        // after its camera hook updates the current Sun position and visibility.
-        void DrawMapFlare(Camera cam)
+        MeshRenderer SuppressMapMesh(Camera cam,MeshRenderer renderer,MeshFilter filter)
         {
-            if (suppressedCamera!=cam || mapRenderer==null || mapFilter==null) return;
-            if (mapPass==null) mapPass=new CommandBuffer { name="ASVC / scaled Sun flare" };
+            if (renderer==null || !renderer.enabled || !renderer.gameObject.activeInHierarchy ||
+                (cam.cullingMask & (1<<renderer.gameObject.layer))==0 || filter==null ||
+                filter.sharedMesh==null || filter.sharedMesh.subMeshCount!=1 ||
+                renderer.sharedMaterial==null) return null;
+            suppressedCamera=cam;
+            renderer.enabled=false;
+            return renderer;
+        }
+
+        // Record after the camera hooks have updated the materials. The
+        // native cloud buffer is already attached at this same camera event.
+        void DrawMapOverlays(Camera cam)
+        {
+            if (suppressedCamera!=cam || mapPassAttached) return;
+            if (mapPass==null) mapPass=new CommandBuffer { name="ASVC / scaled aurora and Sun flare" };
             mapPass.Clear();
             mapPass.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            mapPass.DrawMesh(mapFilter.sharedMesh,mapRenderer.localToWorldMatrix,mapRenderer.sharedMaterial);
-            cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
-            if (!mapFlareLogged)
+            if (queuedAurora!=null && auroraFilter!=null)
             {
-                Debug.Log(Prefix+"Scaled Sun flare queued after clouds");
-                mapFlareLogged=true;
+                if (auroraProperties==null) auroraProperties=new MaterialPropertyBlock();
+                queuedAurora.GetPropertyBlock(auroraProperties);
+                mapPass.DrawMesh(auroraFilter.sharedMesh,queuedAurora.localToWorldMatrix,
+                    queuedAurora.sharedMaterial,0,-1,auroraProperties);
+                if (!auroraLogged)
+                {
+                    Debug.Log(Prefix+"EarthAurorasBase queued after clouds, original queue "+
+                        queuedAurora.sharedMaterial.renderQueue);
+                    auroraLogged=true;
+                }
             }
+            if (queuedFlare!=null && mapFilter!=null)
+            {
+                mapPass.DrawMesh(mapFilter.sharedMesh,queuedFlare.localToWorldMatrix,queuedFlare.sharedMaterial);
+                if (!mapFlareLogged)
+                {
+                    Debug.Log(Prefix+"Scaled Sun flare queued after clouds");
+                    mapFlareLogged=true;
+                }
+            }
+            cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            mapPassAttached=true;
         }
 
-        void RestoreMapFlare(Camera cam)
+        void RestoreMapOverlays(Camera cam)
         {
             if (ReferenceEquals(suppressedCamera,null) || suppressedCamera!=cam) return;
-            if (mapRenderer!=null) mapRenderer.enabled=true;
-            if (cam!=null && mapPass!=null) cam.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            if (queuedAurora!=null) queuedAurora.enabled=true;
+            if (queuedFlare!=null) queuedFlare.enabled=true;
+            queuedAurora=queuedFlare=null;
+            if (cam!=null && mapPassAttached) cam.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            mapPassAttached=false;
             suppressedCamera=null;
         }
 
@@ -1258,7 +1381,8 @@ namespace asvc
             if (flight && drawStage!=CameraEvent.AfterSkybox) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
-            if (mapFlare) QueueMapFlare(cam);
+            if (mapFlare && mapHook!=null && mapHook.isActiveAndEnabled)
+                queuedFlare=SuppressMapMesh(cam,mapRenderer,mapFilter);
             stage = drawStage;
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
@@ -1267,7 +1391,7 @@ namespace asvc
         void Detach(Camera cam)
         {
             if (attached != cam) return;
-            RestoreMapFlare(cam);
+            RestoreMapOverlays(cam);
             if (cam != null) cam.RemoveCommandBuffer(stage, buffer);
             if (flareAttached && cam!=null) cam.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha,flarePass);
             flareAttached=false;
@@ -1280,8 +1404,8 @@ namespace asvc
                 ApplicationLauncher.Instance.RemoveModApplication(button);
             if (icon!=null) Destroy(icon);
             Camera.onPreCull -= Prepare;
-            Camera.onPreRender -= DrawMapFlare;
-            Camera.onPostRender -= RestoreMapFlare;
+            Camera.onPreRender -= DrawMapOverlays;
+            Camera.onPostRender -= RestoreMapOverlays;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
             if (flarePass!=null) flarePass.Release();
