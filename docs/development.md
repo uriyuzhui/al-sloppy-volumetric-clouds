@@ -152,13 +152,23 @@ This spatial approximation can change marginal cloud edges. It adds
 no temporal smoothing. The atlas timer includes this local draw.
 The orbital shell, high layer and global atlas refresh schedule are unchanged.
 
-## Scaled-space solar glare
+## Scaled-space aurora and solar glare
 
 Map view, tracking station and local flight use `AfterForwardAlpha` by default.
 RSSVE can overwrite earlier map draws, including the regional cover overlay.
-At `stage = 0` the scaled camera defers Scatterer's Sun mesh until just after
-the cloud composite. Stage 4 leaves the original transparent flare draw in
-place. Missing or incompatible hooks fall back to that ordering.
+At `stage = 0`, the scaled camera draws ASVC clouds, RSSVE's Earth aurora,
+then Scatterer's Sun flare. EVE normally draws the aurora at queue 2999,
+before ASVC. Above the altitude in the patched `EarthAurorasBase` config
+(40 km by default), ASVC suppresses that scaled mesh during culling and
+records its draw with the current EVE material in the late command buffer.
+The renderer is restored after the camera finishes. The flare and aurora
+are selected independently. Stage 4 leaves both original draws in place.
+
+For an RSS night-side check, center the polar glow over a cloud bank and
+compare stages 4 and 0 with the camera fixed. Look for a continuous aurora
+across the cloud edge and unchanged brightness over clear areas. Check
+the `EarthAurorasBase queued after clouds` log entry. Toggle ASVC off and
+back on, return to flight and confirm the original EVE layer still renders.
 
 Check daylight clouds and regional cover first, including a map-to-flight
 round trip. Use an off-center globe to make vertical inversion obvious. Check

@@ -298,6 +298,7 @@ namespace asvc
                 configPath = Path.Combine(directory,selected == "Earth" ? "rss.cfg" : "home.cfg");
                 Debug.Log(Prefix + "Selected profile " + selected);
                 rss = selected == "Earth";
+                if (rss) auroraAltitude=EarthAuroraAltitude();
                 shaderTime = File.GetLastWriteTimeUtc(shaderPath);
                 LoadPanel();
                 startupDefines=profile.replayDefines;
@@ -311,8 +312,8 @@ namespace asvc
                 if (render == IntPtr.Zero) throw new InvalidOperationException(Native.Report());
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
-                Camera.onPreRender += DrawMapFlare;
-                Camera.onPostRender += RestoreMapFlare;
+                Camera.onPreRender += DrawMapOverlays;
+                Camera.onPostRender += RestoreMapOverlays;
                 Debug.Log(Prefix + "Ready. Alt+C toggles clouds. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) { Debug.LogError(Prefix + ex); enabled = false; }
@@ -1097,7 +1098,10 @@ namespace asvc
                 SubmitWeather(time,body.GetInstanceID());
             }
             else Native.Submit(sequence,frame);
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,scaled && profile.stage==0);
+            bool overlays=scaled && profile.stage==0;
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
+            if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)
+                QueueAurora(cam,body.scaledBody.transform);
         }
 
         void SetWeather(double time,bool scaled,bool hold)
@@ -1147,11 +1151,32 @@ namespace asvc
         MeshFilter mapFilter;
         Camera mapCamera, suppressedCamera;
         CommandBuffer mapPass;
-        bool mapFlareLogged;
+        bool mapFlareLogged, auroraLogged, mapPassAttached;
+        double auroraAltitude=double.PositiveInfinity;
+        MeshRenderer auroraRenderer, queuedAurora, queuedFlare;
+        MeshFilter auroraFilter;
+        MaterialPropertyBlock auroraProperties;
+
+        // RSSVE supplies a luminous EVE 2D layer. Use the patched altitude so
+        // observers below it still see clouds in front of the aurora.
+        static double EarthAuroraAltitude()
+        {
+            foreach (ConfigNode group in GameDatabase.Instance.GetConfigNodes("EVE_CLOUDS"))
+                foreach (ConfigNode layer in group.GetNodes("OBJECT"))
+                {
+                    double altitude;
+                    if (layer.GetValue("name")=="EarthAurorasBase" && layer.GetValue("body")=="Earth" &&
+                        layer.HasNode("layer2D") && double.TryParse(layer.GetValue("altitude"),
+                        NumberStyles.Float,CultureInfo.InvariantCulture,out altitude) && altitude>0)
+                        return altitude;
+                }
+            return double.PositiveInfinity;
+        }
+
         float nextMapSearch;
 
         // RSSVE can cover the entire globe during transparency. Leave clouds
-        // after that pass and defer only Scatterer's scaled Sun mesh. Its hook
+        // after that pass and defer individual foreground meshes. The Sun hook
         // still updates the material before rendering and clears it afterwards.
         void FindMapFlare(Camera cam)
         {
@@ -1170,40 +1195,73 @@ namespace asvc
             }
         }
 
-        void QueueMapFlare(Camera cam)
+        // EVE reparents its sphere between local and scaled space. Look only
+        // under this body's scaled transform, never the same-named PQS object.
+        void QueueAurora(Camera cam,Transform planet)
         {
-            if (mapHook==null || !mapHook.isActiveAndEnabled || mapRenderer==null ||
-                !mapRenderer.enabled || !mapRenderer.gameObject.activeInHierarchy ||
-                (cam.cullingMask & (1<<mapRenderer.gameObject.layer))==0 || mapFilter==null) return;
-            Mesh mesh=mapFilter.sharedMesh;
-            Material material=mapRenderer.sharedMaterial;
-            if (mesh==null || material==null || mesh.subMeshCount!=1) return;
-            suppressedCamera=cam;
-            mapRenderer.enabled=false;
+            if (auroraRenderer==null || auroraRenderer.transform.parent!=planet)
+            {
+                Transform shell=planet.Find("EVE Clouds: EarthAurorasBase");
+                if (shell==null) return;
+                auroraRenderer=shell.GetComponent<MeshRenderer>();
+                auroraFilter=shell.GetComponent<MeshFilter>();
+            }
+            queuedAurora=SuppressMapMesh(cam,auroraRenderer,auroraFilter);
         }
 
-        // Recording at pre-cull captures Scatterer's cleared material. Record
-        // after its camera hook updates the current Sun position and visibility.
-        void DrawMapFlare(Camera cam)
+        MeshRenderer SuppressMapMesh(Camera cam,MeshRenderer renderer,MeshFilter filter)
         {
-            if (suppressedCamera!=cam || mapRenderer==null || mapFilter==null) return;
-            if (mapPass==null) mapPass=new CommandBuffer { name="ASVC / scaled Sun flare" };
+            if (renderer==null || !renderer.enabled || !renderer.gameObject.activeInHierarchy ||
+                (cam.cullingMask & (1<<renderer.gameObject.layer))==0 || filter==null ||
+                filter.sharedMesh==null || filter.sharedMesh.subMeshCount!=1 ||
+                renderer.sharedMaterial==null) return null;
+            suppressedCamera=cam;
+            renderer.enabled=false;
+            return renderer;
+        }
+
+        // Record after the camera hooks have updated the materials. The
+        // native cloud buffer is already attached at this same camera event.
+        void DrawMapOverlays(Camera cam)
+        {
+            if (suppressedCamera!=cam || mapPassAttached) return;
+            if (mapPass==null) mapPass=new CommandBuffer { name="ASVC / scaled aurora and Sun flare" };
             mapPass.Clear();
             mapPass.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            mapPass.DrawMesh(mapFilter.sharedMesh,mapRenderer.localToWorldMatrix,mapRenderer.sharedMaterial);
-            cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
-            if (!mapFlareLogged)
+            if (queuedAurora!=null && auroraFilter!=null)
             {
-                Debug.Log(Prefix+"Scaled Sun flare queued after clouds");
-                mapFlareLogged=true;
+                if (auroraProperties==null) auroraProperties=new MaterialPropertyBlock();
+                queuedAurora.GetPropertyBlock(auroraProperties);
+                mapPass.DrawMesh(auroraFilter.sharedMesh,queuedAurora.localToWorldMatrix,
+                    queuedAurora.sharedMaterial,0,-1,auroraProperties);
+                if (!auroraLogged)
+                {
+                    Debug.Log(Prefix+"EarthAurorasBase queued after clouds, original queue "+
+                        queuedAurora.sharedMaterial.renderQueue);
+                    auroraLogged=true;
+                }
             }
+            if (queuedFlare!=null && mapFilter!=null)
+            {
+                mapPass.DrawMesh(mapFilter.sharedMesh,queuedFlare.localToWorldMatrix,queuedFlare.sharedMaterial);
+                if (!mapFlareLogged)
+                {
+                    Debug.Log(Prefix+"Scaled Sun flare queued after clouds");
+                    mapFlareLogged=true;
+                }
+            }
+            cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            mapPassAttached=true;
         }
 
-        void RestoreMapFlare(Camera cam)
+        void RestoreMapOverlays(Camera cam)
         {
             if (ReferenceEquals(suppressedCamera,null) || suppressedCamera!=cam) return;
-            if (mapRenderer!=null) mapRenderer.enabled=true;
-            if (cam!=null && mapPass!=null) cam.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            if (queuedAurora!=null) queuedAurora.enabled=true;
+            if (queuedFlare!=null) queuedFlare.enabled=true;
+            queuedAurora=queuedFlare=null;
+            if (cam!=null && mapPassAttached) cam.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha,mapPass);
+            mapPassAttached=false;
             suppressedCamera=null;
         }
 
@@ -1250,7 +1308,8 @@ namespace asvc
             if (flight && drawStage!=CameraEvent.AfterSkybox) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
-            if (mapFlare) QueueMapFlare(cam);
+            if (mapFlare && mapHook!=null && mapHook.isActiveAndEnabled)
+                queuedFlare=SuppressMapMesh(cam,mapRenderer,mapFilter);
             stage = drawStage;
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
@@ -1259,7 +1318,7 @@ namespace asvc
         void Detach(Camera cam)
         {
             if (attached != cam) return;
-            RestoreMapFlare(cam);
+            RestoreMapOverlays(cam);
             if (cam != null) cam.RemoveCommandBuffer(stage, buffer);
             if (flareAttached && cam!=null) cam.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha,flarePass);
             flareAttached=false;
@@ -1272,8 +1331,8 @@ namespace asvc
                 ApplicationLauncher.Instance.RemoveModApplication(button);
             if (icon!=null) Destroy(icon);
             Camera.onPreCull -= Prepare;
-            Camera.onPreRender -= DrawMapFlare;
-            Camera.onPostRender -= RestoreMapFlare;
+            Camera.onPreRender -= DrawMapOverlays;
+            Camera.onPostRender -= RestoreMapOverlays;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
             if (flarePass!=null) flarePass.Release();
