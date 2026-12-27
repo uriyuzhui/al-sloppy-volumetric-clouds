@@ -753,8 +753,8 @@ int main(int argc, char** argv) {
             const float bg[]={.33f,.49f,.63f,1};
             snprintf(out,sizeof out,"%s/warm.rgba",outDir);
             EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,64,out));
-            int last[32][512]={}, prev[32][512]={};
-            int flashes=0, peak=0;
+            unsigned short last[32][512][3]={}, prev[32][512][3]={};
+            int flashes[3]={}, peak[3]={};
             double contrast=0, detail=0;
             for (int i=0;i<65;i++) {
                 float alt=35000-350*i;
@@ -773,21 +773,27 @@ int main(int argc, char** argv) {
                 for (int u=0;u<512;u++) {
                     int lo=255*16, hi=0;
                     for (int v=0;v<32;v++) {
-                        int b=0;
+                        int rgb[3]={};
                         for (int j=0;j<4;j++) for (int k=0;k<4;k++)
-                            b+=pixels[4*((128+4*v+j)*w+256+4*u+k)+2];
-                        if (i>=17) {
-                            int delta=abs(2*last[v][u]-prev[v][u]-b);
-                            if (delta>peak) peak=delta;
-                            if (delta>10*32) flashes++;
+                            for (int c=0;c<3;c++)
+                                rgb[c]+=pixels[4*((128+4*v+j)*w+256+4*u+k)+c];
+                        // Low sun can flash strongly in red with little blue change.
+                        for (int c=0;c<3;c++) {
+                            if (i>=17) {
+                                int delta=abs(2*last[v][u][c]-prev[v][u][c]-rgb[c]);
+                                if (delta>peak[c]) peak[c]=delta;
+                                if (delta>10*32) flashes[c]++;
+                            }
+                            prev[v][u][c]=last[v][u][c];
+                            last[v][u][c]=(unsigned short)rgb[c];
                         }
-                        prev[v][u]=last[v][u]; last[v][u]=b;
                         if (v>=10 && v<22) {
+                            int b=rgb[2];
                             if (b<lo) lo=b;
                             if (b>hi) hi=b;
                             // Check structure across the bank as well. A
                             // smooth sky gradient alone has vertical contrast.
-                            if (u>=52 && u<168) detail+=abs(b-last[v][u-4]);
+                            if (u>=52 && u<168) detail+=abs(b-last[v][u-4][2]);
                         }
                     }
                     if (u>=48 && u<168) contrast+=hi-lo;
@@ -796,10 +802,11 @@ int main(int argc, char** argv) {
             }
             contrast/=50*120*16;
             detail/=50*12*116*16;
-            printf("Cape descent: %d flashes, peak %.2f, bank contrast %.2f, detail %.2f / 255\n",
-                   flashes,peak/32.,contrast,detail);
+            printf("Cape descent RGB flashes %d/%d/%d, peaks %.2f/%.2f/%.2f, bank contrast %.2f, detail %.2f / 255\n",
+                   flashes[0],flashes[1],flashes[2],peak[0]/32.,peak[1]/32.,peak[2]/32.,contrast,detail);
             free(src); free(snap); free(shader); free(noise);
-            EXPECT(flashes<250 && peak<30*32 && contrast<35 && detail>.5);
+            EXPECT(flashes[0]<250 && flashes[1]<250 && flashes[2]<250);
+            EXPECT(peak[0]<40*32 && peak[1]<25*32 && peak[2]<20*32 && contrast<35 && detail>.5);
             return 0;
         }
         if (zoomContinuity) {

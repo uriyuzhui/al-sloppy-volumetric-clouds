@@ -3880,6 +3880,14 @@ Result Volume(Raster r) {
     jitter = lerp(jitter,.5,.965*overhead);
     float span = end-start;
     float budget = lerp(style.y,max(12,style.y*.38),orbit.x);
+#if defined(ASVC_REPLAY) && !defined(ASVC_FULL_HORIZON_SAMPLING)
+    // Only thin shallow rays when even the nearest possible hit is
+    // distant and unresolved. Zoom and reference renders keep full steps.
+    float footprint = start*2*length(dy.xyz)/ceil(target.y/options.x);
+    float unresolved = smoothstep(80000,180000,start)*smoothstep(80,220,footprint)
+                     * (1-smoothstep(.12,.24,-slope))*horizonSettings.y;
+    budget -= min(.25*budget,max(0,budget-24))*unresolved*(1-smoothstep(48,64,style.y));
+#endif
     float stepCount = min(budget,max(1,span/(style.x*42)));
     // For long paths starting in cloud, shorten the first steps even
     // further. Otherwise the near wall is lit in visible horizontal slices.
@@ -4436,6 +4444,20 @@ Result Accumulate(Raster r) {
     // A sparse spin can cross the camera cut. Fill missing pixels from
     // this frame alone before returning, without reading invalid history.
     if (temporal.x==0 && fresh) return o;
+    float kernel = 3;
+#ifdef ASVC_REPLAY
+    // Use the same footprint for traced and reconstructed pixels. A
+    // rotating 2x2 grid otherwise flashes as a thin bank passes through
+    // the centre tap. Keep the narrow kernel on misses and close hits.
+    float blur = 0;
+    if (orbit.z==2 && horizonSettings.y>0) {
+        float slope = abs(dot(normalize(eye.xyz),rayAt(r.uv)));
+        float pitch = guide.z*2*length(dy.xyz)/size.y;
+        blur = smoothstep(120000,240000,guide.z)*smoothstep(90,210,pitch)
+             * (1-smoothstep(.10,.20,slope))*horizonSettings.y;
+        kernel = lerp(3,.5,blur);
+    }
+#endif
     float4 estimate=0;
     float2 guides=0;
     float spreadSum=0;
@@ -4468,7 +4490,7 @@ Result Accumulate(Raster r) {
         // Spatial fallback for a newly uncovered pixel. Reject samples
         // on the opposite side of a depth discontinuity, even on a cut.
         float2 delta = float2(i,j)-residualPixel;
-        float k = exp2(-3*dot(delta,delta));
+        float k = exp2(-kernel*dot(delta,delta));
         // A sky/terrain discontinuity behind a cloud or across the distant planet
         // limb does not invalidate the cloud; rejecting empty sky above the limb
         // would give a lower cloud neighbour 100% weight and clone it into clear sky.
@@ -4487,16 +4509,8 @@ Result Accumulate(Raster r) {
     }
     current.rgb += residual*(.87*smoothstep(.74,.99,current.a)/support);
 #ifdef ASVC_REPLAY
-    // Moving 2x2 rays undersample thin distant banks. Share the existing
-    // depth-aware footprint with freshly traced pixels on shallow rays.
-    // Leave nearby silhouettes, settled views and zoom detail intact.
-    if (fresh && orbit.z==2 && horizonSettings.y>0 && total>0 && nearest<1e10) {
-        float slope = abs(dot(normalize(eye.xyz),rayAt(r.uv)));
-        float pitch = nearest*2*length(dy.xyz)/size.y;
-        float blend = smoothstep(120000,240000,nearest)*smoothstep(90,210,pitch)
-                    * (1-smoothstep(.10,.20,slope))*horizonSettings.y;
-        current = lerp(current,estimate/total,blend);
-    }
+    if (fresh && blur>0 && total>.0001)
+        current = lerp(current,estimate/total,blur);
 #endif
     if (!fresh) {
         if (total<.0001) {

@@ -946,10 +946,11 @@ and cloud. Use the resulting loss of contrast to blend toward the view
 table's sky colour. This approximation uses green Rayleigh extinction for
 all three channels. It leaves opacity and the ground shadow mask alone.
 The additional blend starts at 65 km range and follows the scattering
-control. During 2×2 updates, freshly traced pixels on shallow rays blend
-with the existing depth-aware neighbourhood estimate. This starts beyond
-120 km at a trace footprint above 90 m. Nearby clouds and narrow views
-with smaller footprints keep the original samples.
+control. During 2×2 updates, traced and reconstructed pixels on shallow
+rays share a wider weighting of the same nine depth-aware taps. The
+centre ray must hit a bank beyond 120 km with a trace footprint above
+90 m. Misses, nearby clouds and narrow views with smaller footprints
+keep the narrow kernel.
 
 To check the Cape descent in isolation, run the optional annual replay test.
 
@@ -960,9 +961,10 @@ To check the Cape descent in isolation, run the optional annual replay test.
 The 65 frames descend 350 m per frame under low sun at fixed weather time.
 The 2560×384 strip follows the sea tangent at the central pixel pitch of
 a 60° 1440p view, with divisor 2 and 48 steps. Inspect the left bank and
-the separated clouds in the centre. The test pools blue values in 4×4
-output blocks. It counts deviations over 10/255 from the average of the
-adjacent frames and measures vertical contrast across the left bank.
+the separated clouds in the centre. The test pools each RGB channel in
+4×4 output blocks and counts deviations over 10/255 from the average of
+the adjacent frames. Red is especially sensitive to low sunlight. The
+blue channel measures vertical contrast across the left bank.
 It also checks horizontal differences over 16 pixels to guard against
 erasing the bank entirely.
 Real motion contributes to this measure. Compare the same trajectory and
@@ -994,7 +996,11 @@ extinction and the separate scene `haze` setting unchanged. `sampling`
 reduces subdivisions only on long grazing intervals with at least five
 samples, an air column over 20 km and a pixel footprint above 32 m.
 It keeps at least four samples on those intervals and leaves entry
-refinement enabled. The reduction fades out by 64 steps. `both` combines
+refinement enabled. On shallow RSS rays with scattering, the outer step
+budget can also fall by up to 25% when the entire shell is distant.
+The reduction ramps from 80 to 180 km at shell entry and from 80 to
+220 m per trace pixel. It never takes the budget below 24 or reduces
+an already smaller budget. Both reductions fade out by 64 steps. `both` combines
 these changes. Replay uses `sampling` by default. `baseline` and `air`
 restore the original sample counts for comparison. The extra lighting
 term from `air` remains a harness experiment.
