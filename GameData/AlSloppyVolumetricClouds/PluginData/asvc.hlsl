@@ -3178,16 +3178,21 @@ float2 bankProfile(float3 n,float footprint,float farWeight,float mid) {
     return lerp(coverage,w.b,lerp(.32*regional,1,farWeight)).xx;
 }
 
-float surfaceDistance(float3 p,float3 d,float z) {
-    float ground = crossings(p,d,eye.w).x;
+float surfaceDistance(float3 p,float3 d,float z,out float ground) {
+    ground = crossings(p,d,eye.w).x;
     float surface = z/max(.01,dot(look.xyz,d));
     // Scaled atmosphere meshes can write depth outside the solid surface.
     // At low orbit a radius-only tolerance could swallow the camera's
     // entire depth range, including nearby vessels in scaled space.
     float tolerance = min(.3*ground,min(eye.w*.15,150000));
-    if (look.w>0 && ground<1e9 && surface>ground-tolerance) surface=ground;
+    if (look.w>0 && ground>0 && ground<1e9 && surface>ground-tolerance) surface=ground;
     if (ground>0) surface=min(ground,surface);
     return surface;
+}
+
+float surfaceDistance(float3 p,float3 d,float z) {
+    float ground;
+    return surfaceDistance(p,d,z,ground);
 }
 
 // After baking, orbit.z selects the grid for both parts of the blend.
@@ -3260,6 +3265,12 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
 }
 #endif
 
+// The map shows the tops of decks below the camera. An exit from a
+// containing shell would project its far side across the sky.
+float orbitHit(float2 hit) {
+    return (look.w==1 || hit.x>0) ? hit.x : hit.y;
+}
+
 Result Orbit(Raster r) {
     if (orbit.z>1) {
         int2 stride = updatePitch();
@@ -3276,13 +3287,17 @@ Result Orbit(Raster r) {
     // Leave room for relief above the highest shell.
     float replayHigh = replayShells.z > 0 ? replayShells.z : 22000.0;
     float2 upper = crossings(p, d, eye.w + max(iceHeight(), replayHigh + 2000.0));
-    float iceT = upper.x>0 ? upper.x : upper.y;
-    if (iceT<=0) return o;
-    float surface = surfaceDistance(p,d,z);
+    if (upper.y<=0) return o;
+    float height = length(p)-eye.w;
+    if (look.w==1 && height<=0) return o;
+    float groundHit;
+    float surface = surfaceDistance(p,d,z,groundHit);
+    // A map depth sample may be atmosphere. Only cast onto a forward
+    // planet hit, never the intersection behind an upward-facing camera.
+    bool receiver = surface>0 && surface<1e8 && (look.w!=1 || (groundHit>0 && groundHit<1e9));
     // Base the cheap representation on the display pixel. A change
     // of internal resolution must not switch the underlying weather.
     float pixel = 2*length(dy.xyz)/target.y;
-    float height = length(p)-eye.w;
     // Keep formation detail while the globe fills most of the view.
     // Project the tangent cone, including zoom, in units of frame height.
     float ratio = height/eye.w;
@@ -3311,7 +3326,7 @@ Result Orbit(Raster r) {
         [loop] for (int sh = 0; sh < 3; sh++) {
             float hShell = sh == 0 ? hLow : (sh == 1 ? hMid : hHigh);
             float2 hitS = crossings(p, d, eye.w + hShell);
-            float tS = hitS.x > 0 ? hitS.x : hitS.y;
+            float tS = orbitHit(hitS);
             if (tS > 0 && tS < surface) {
                 float3 nS = normalize(p + d * tS);
                 float eS = dot(nS, sun.xyz);
@@ -3435,7 +3450,7 @@ Result Orbit(Raster r) {
 
         // ---- EXACT 3-LAYER GROUND / OCEAN SHADOWS (3 km / 11.5 km / 22 km offset parallax shadows!) ----
         // Fade refined bank edges and low cumulus shadows independently as ground pixels widen.
-        if (sun.w > 0 && surface < 1e8 && o.light.a < .97) {
+        if (sun.w > 0 && receiver && o.light.a < .97) {
             float3 ground = p + d * surface;
             float3 gNrm = normalize(ground);
             float eG = dot(gNrm, sun.xyz);
@@ -3511,7 +3526,7 @@ Result Orbit(Raster r) {
         // the centre sphere. Restrict integration to the near chord.
         float halfDepth = decks==2 ? span*(i==0 ? .19 : .15) : 0;
         float2 lower = crossings(p,d,eye.w+bankHeight+halfDepth);
-        float t = lower.x>0 ? lower.x : lower.y;
+        float t = orbitHit(lower);
         if (t>0 && t<surface) {
             float3 n = normalize(p+d*t);
             float grazing = 0;
@@ -3599,7 +3614,7 @@ Result Orbit(Raster r) {
         }
         // Project both decks onto terrain. Keep spacecraft
         // and other foreground geometry out of the terrain shadow mask.
-        if (sun.w>0 && surface<1e8) {
+        if (sun.w>0 && receiver) {
             float3 ground = p+d*surface;
             float e = dot(normalize(ground),sun.xyz);
             if (e>0 && length(ground)<eye.w+bankHeight) {
@@ -3634,7 +3649,8 @@ Result Orbit(Raster r) {
             }
         }
     }
-    if (iceT<surface) {
+    float iceT = orbitHit(upper);
+    if (iceT>0 && iceT<surface) {
         float3 n = normalize(p+d*iceT);
         float alpha = 0;
 #ifdef ASVC_EARTH

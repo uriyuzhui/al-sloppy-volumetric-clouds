@@ -911,6 +911,25 @@ these changes. Replay uses `sampling` by default. `baseline` and `air`
 restore the original sample counts for comparison. The extra lighting
 term from `air` remains a harness experiment.
 
+### Map camera near the surface
+
+The scaled map camera sees the tops of cloud decks. Use only entry
+intersections in front of the eye and require a forward planet hit
+for ground shadows. A camera at or below the reference radius receives
+neither orbital clouds nor their shadows. Local flight can still look
+up through cloud layers.
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --low-map --out-dir .build/runs/low-map/rss --shader-cache .build/shader_cache
+```
+
+The Cape descent uses a flat blue background and clear depth. Inspect
+the 28.10, 9.65 and −6.85 km frames in sequence. At 9.65 km the
+opacity (`_1`) and shadow (`_3`) passes must both retain signal below
+the horizon. Upward rays must stay clear at every height, as must the
+whole frame at and below sea level. The test disables haze to isolate
+the cloud overlay.
+
 ### Low-flight horizon gaps
 
 Use the annual Earth replay to check the transition from short rays to

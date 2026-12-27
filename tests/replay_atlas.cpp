@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
-    bool stormView = false, towerDeck = false, horizonGaps = false;
+    bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -420,6 +420,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
+        else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
         else if (!strcmp(argv[ai], "--rss-decks")) { morphology = compareDecks = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
         else if (!strcmp(argv[ai], "--tower-deck")) { morphology = isolated = towerDeck = true; }
@@ -671,6 +672,51 @@ int main(int argc, char** argv) {
             }
             return p;
         };
+        if (lowMap) {
+            // Lower the scaled camera past each deck. Clear depth forces the
+            // analytic planet intersection used when map terrain is absent.
+            ut=681615;
+            y=.57735027f; x=y*fbW/fbH;
+            const float bg[]={65.f/255,122.f/255,184.f/255,1};
+            auto mapPose=[&](float height,float pitch) {
+                Params p=pose(height,pitch,0);
+                p.forward[3]=1; p.right[3]=1200; p.up[3]=6e12f;
+                p.options[0]=1; p.options[2]=0;
+                return p;
+            };
+            snprintf(out,sizeof out,"%s/warm.rgba",outDir);
+            EXPECT(H.renderToFileAt(64,64,mapPose(28100,-17),axes,ut,66,out));
+            int leaks=0;
+            bool clouds=false, shadows=false;
+            struct View { int height, pitch, debug; };
+            const View views[]={{28100,-17,0},{9650,-5,0},{9650,-5,3},{9650,-5,1},
+                                {4000,-2,0},{1000,0,0},{0,0,0},{-6850,5,0}};
+            for (auto v:views) {
+                Params p=mapPose(v.height,v.pitch);
+                p.style[3]=(float)v.debug;
+                snprintf(out,sizeof out,"%s/map_%d_%d.rgba",outDir,v.height,v.debug);
+                EXPECT(H.renderToFileAt(fbW,fbH,p,axes,ut,2,out,&ms,bg,false,5));
+                EXPECT(strstr(message,"mode orbit"));
+                auto pixels=(unsigned char*)loadFile(out);
+                int invalid=0;
+                for (int row=0;row<fbH;row++) {
+                    float radial=p.forward[0]+(1-2*(row+.5f)/fbH)*p.up[0];
+                    for (int col=0;col<fbW;col++) {
+                        auto rgb=pixels+4*(row*fbW+col);
+                        bool changed=v.debug ? rgb[0]!=0 : rgb[0]!=65 || rgb[1]!=122 || rgb[2]!=184;
+                        if (v.height<=0 || radial>=0) invalid+=changed;
+                        else if (v.debug==1) clouds|=changed;
+                        else if (v.debug==3) shadows|=changed;
+                    }
+                }
+                free(pixels);
+                printf("Map %d m debug %d: %d stray pixels\n",v.height,v.debug,invalid);
+                leaks+=invalid;
+            }
+            EXPECT(clouds && shadows && leaks==0);
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
         if (horizonGaps) {
             // Narrow, shallow Cape view. Compare cold rays so reconstruction
             // cannot cover up a missing stripe in a low cloud.
