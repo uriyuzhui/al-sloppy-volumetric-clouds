@@ -69,6 +69,7 @@ struct Params {
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
     float horizonSettings[4]; // maximum fade and scattering weight, render-only
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
+    float orbitDetail[16]; // four float4s of replay filter and shadow edges, metres per pixel
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -373,6 +374,7 @@ struct Renderer {
     ~Renderer() { clearEarth(); }
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> immediate, ctx;
+    Ref<ID3D11CommandList> initNoise;
     Ref<ID3D11Buffer> constants;
     Ref<ID3D11SamplerState> sampler;
     Ref<ID3D11ShaderResourceView> noise, blueNoise, depthView;
@@ -558,12 +560,18 @@ struct Renderer {
         CHECK(device->CreateBuffer(&buf,nullptr,&constants.p));
         D3D11_TEXTURE3D_DESC tex = {};
         tex.Width=tex.Height=tex.Depth=128;
-        tex.MipLevels=1; tex.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-        tex.Usage=D3D11_USAGE_IMMUTABLE; tex.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA data = {bytes,128*4,128*128*4};
+        // Replay orbit samples levels 0..2. The device can be reused across
+        // weather providers, so prepare the chain even on procedural startup.
+        tex.MipLevels=3; tex.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        tex.BindFlags=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        tex.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
         Ref<ID3D11Texture3D> volume;
-        CHECK(device->CreateTexture3D(&tex,&data,&volume.p));
+        CHECK(device->CreateTexture3D(&tex,nullptr,&volume.p));
         CHECK(device->CreateShaderResourceView(volume.p,nullptr,&noise.p));
+        // Setup runs on Unity's main thread. Record here, execute once on the render thread.
+        ctx->UpdateSubresource(volume.p,0,nullptr,bytes,128*4,128*128*4);
+        ctx->GenerateMips(noise.p);
+        CHECK(ctx->FinishCommandList(FALSE,&initNoise.p));
         D3D11_TEXTURE2D_DESC bn = {};
         bn.Width=bn.Height=64; bn.MipLevels=bn.ArraySize=1;
         bn.Format=DXGI_FORMAT_R8G8_UNORM; bn.SampleDesc.Count=1;
@@ -635,6 +643,7 @@ struct Renderer {
             && !memcmp(p.options,q.options,sizeof p.options) && !memcmp(p.layer,q.layer,sizeof p.layer)
             && !memcmp(p.target,q.target,sizeof p.target)
             && p.horizonSettings[0]==q.horizonSettings[0] && p.horizonSettings[2]==q.horizonSettings[2]
+            && !memcmp(p.orbitDetail,q.orbitDetail,sizeof p.orbitDetail)
             && !memcmp(p.replayShells,q.replayShells,3*sizeof(float));
     }
 
@@ -1039,6 +1048,10 @@ struct Renderer {
     }
 
     bool draw(Params p, UINT id,const EarthRequest* request) {
+        if (initNoise.p) {
+            immediate->ExecuteCommandList(initNoise.p,TRUE);
+            initNoise.clear();
+        }
 #ifdef ASVC_PROFILE
         // Omit the live replay blend draws as well as the atlas and cloud passes.
         if (profilePass==ProfilePass::Muted) request=nullptr;
@@ -1252,7 +1265,10 @@ struct Renderer {
             }
         }
         bool hadHistory = age > 0;
-        bool same=filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
+        // The managed screenshot preset reserves 32 probes (profiles allow
+        // 1..15). Trace every pixel even on consecutive screenshot frames.
+        const bool screenshot=p.effects[2]==32.f;
+        bool same=!screenshot && filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
         // Keep the original, altitude-scaled history rejection distance.
         float cut=1000.f + .10f*fmaxf(0.f, altitude - p.layer[1]);
         bool historyReset = !same || distanceSquared(p.camera,previous.camera)>=cut*cut ||
@@ -1595,7 +1611,9 @@ struct Renderer {
         p.lightUp[3]=0;
         // TODO(P7): Measure how long coarse shading persists in history
         // after direct lighting resumes. Avoid a full-grid stall on stop.
-        bool useLight=next.bound && (!regional || rapid);
+        // Keep the shared 15-probe volume ready for ordinary flight, but
+        // use the full direct sunlight budget throughout the screenshot.
+        bool useLight=!screenshot && next.bound && (!regional || rapid);
         p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD;
         p.lightInfo[3]=useLight ? 1.f : 0.f;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
@@ -1709,7 +1727,7 @@ struct Renderer {
                  semantic ? "semantics" : orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
                  request ? (earth->replayMode ? "era5-replay" : previewEarth ? "earth-preview" : "earth") : "procedural",stride,
                  zoomColumns ? "x1" : "", restore ? (paired[id&31] ? " particles" : " plume") : "",
-                 flareFrame==id ? " flare" : "", next.bound ? " light" : "");
+                 flareFrame==id ? " flare" : "", screenshot ? " screenshot" : next.bound ? " light" : "");
         return true;
     }
 };
@@ -1831,10 +1849,22 @@ API void SubmitFrame(int id, const float* values) {
     earthFrames[id&31]=false;
     ids[id&31]=id;
 }
+// Snapshot at submission so an in-flight frame never sees a later profile reload.
+// Keep the original frame prefix and SubmitEarth ABI for existing callers.
+static float orbitDetail[16]={470,810,1590,2270,1350,1950,320,620,790,1280,470,1250,640,1410,680,1480};
+API int SetOrbitDetail(const float* edges,int count) {
+    if (!edges || count!=16) return false;
+    for (int i=0;i<count;i+=2)
+        if (!(edges[i]>=0 && edges[i]<edges[i+1] && edges[i+1]<=100000)) return false;
+    Guard lock;
+    memcpy(orbitDetail,edges,sizeof orbitDetail);
+    return true;
+}
 API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {
     Guard lock;
     int slot=id&31;
     memcpy(&frames[slot],values,offsetof(Params,target));
+    memcpy(frames[slot].orbitDetail,orbitDetail,sizeof orbitDetail);
     EarthRequest& request=requests[slot];
     request.time=time;
     request.seed=seed;

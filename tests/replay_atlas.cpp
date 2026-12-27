@@ -1063,6 +1063,41 @@ int main(int argc, char** argv) {
                    renderer.stillFrames, pausedMs, activeMs);
             EXPECT(renderer.stillFrames == 12);
             EXPECT(pausedMs < activeMs * 0.45);
+            // A screenshot must escape paused reuse and the shared sunlight
+            // volume even when the preceding frame was another screenshot.
+            Params shot = pPause;
+            shot.options[0]=1;
+            shot.style[1]=160;
+            shot.effects[2]=32;
+            shot.effects[3]=.012f;
+            for (int i=0; i<2; ++i) {
+                stepFrame(shot,pauseUT,nullptr);
+                EXPECT(renderer.width==tdS.Width && renderer.height==tdS.Height);
+                EXPECT(!renderer.stillFrames && renderer.age==1 && renderer.previous.orbit[2]==0);
+                EXPECT(renderer.previous.lightInfo[3]==0 && renderer.previous.effects[2]==32);
+            }
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.width==tdS.Width/2 && renderer.height==tdS.Height/2);
+            EXPECT(renderer.age==1 && renderer.previous.style[1]==32 && !renderer.stillFrames);
+            for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.stillFrames==12);
+            puts("PASS: Paused screenshot uses full direct lighting and resumes normal reuse.");
+            // A reload invalidates paused history. Reject partial or reversed
+            // intervals without disturbing the most recent valid settings.
+            float edges[16];
+            memcpy(edges,renderer.previous.orbitDetail,sizeof edges);
+            EXPECT(edges[0]==470 && edges[15]==1480);
+            edges[0]=350;
+            EXPECT(SetOrbitDetail(edges,16));
+            edges[0]=edges[1];
+            EXPECT(!SetOrbitDetail(edges,16) && !SetOrbitDetail(edges,15));
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.previous.orbitDetail[0]==350 && !renderer.stillFrames && renderer.age==1);
+            edges[0]=470;
+            EXPECT(SetOrbitDetail(edges,16));
+            stepFrame(pPause,pauseUT,nullptr);
+            for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.stillFrames==12);
             // Reloading either flight setting while paused must invalidate
             // the converged image and start a fresh history immediately.
             pPause.effects[2]=15.f;

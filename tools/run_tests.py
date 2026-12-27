@@ -84,22 +84,17 @@ def run_step(name: str, cmd: list[str], log_path: Path | None = None) -> tuple[s
 def validate_legacy_earth(cache_dir: Path | None, log_path: Path) -> tuple[str, int, float]:
     """[DEPRECATED] Compile-validate legacy procedural ASVC_EARTH shaders."""
     cache_arg = str(cache_dir) if cache_dir else ''
-    code = (
-        "import ctypes, pathlib, sys, time; "
-        "dll = ctypes.CDLL(str(pathlib.Path('.build/asvc-native.dll').resolve())); "
-        "dll.SetShaderCache.argtypes = [ctypes.c_char_p]; "
-        "dll.Validate.argtypes = [ctypes.c_char_p]; dll.Validate.restype = ctypes.c_int; "
-        "dll.Report.restype = ctypes.c_char_p; "
-        f"cache = {cache_arg!r}; "
-        "dll.SetShaderCache(cache.encode('utf-8') if cache else None); "
-        "src = pathlib.Path('GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl').read_text(encoding='utf-8'); "
-        "t0 = time.perf_counter(); "
-        "ok = dll.Validate(('#define ASVC_EARTH 1\\n' + src).encode('utf-8')); "
-        "dt = time.perf_counter() - t0; "
-        "print(f'ASVC_EARTH Validate() {\"OK\" if ok else \"FAIL\"} in {dt:.2f}s'); "
-        "if not ok: print(dll.Report().decode('utf-8', 'replace')); raise SystemExit(1)"
-    )
-    return run_step('legacy_earth_validate', [sys.executable, '-c', code], log_path)
+    # Use the same shader source, native library and error reporting as the release build.
+    code = """
+import ctypes, sys
+import build
+
+dll = ctypes.CDLL(str(build.NATIVE))
+dll.SetShaderCache.argtypes = [ctypes.c_char_p]
+dll.SetShaderCache(sys.argv[1].encode('utf-8') or None)
+build.validate()
+"""
+    return run_step('legacy_earth_validate', [sys.executable, '-c', code, cache_arg], log_path)
 
 
 def main() -> int:
