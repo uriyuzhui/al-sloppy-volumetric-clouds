@@ -60,6 +60,12 @@ ASVC pass count and advancing elapsed time in KSP's loading bar. Confirm
 that the menu renders clouds and that a second launch skips the compile
 message. The standalone build validation uses different shader variants.
 
+On Sol with Sol-Visuals, check the Earth menu again once Scatterer loads.
+The Landscape Camera should log `BeforeImageEffectsOpaque` after Scatterer
+adds its screen copy component. Confirm that the clouds rotate with Earth,
+the limb aligns and the astronauts and Start Game submenu stay in front.
+Without the Sol hook the menu should still log `BeforeForwardAlpha`.
+
 ## `.build/` bootstrap reference
 
 `.build/` is git-ignored. Here is how each expected file or folder is created:
