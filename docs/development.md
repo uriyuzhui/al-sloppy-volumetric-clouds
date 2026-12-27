@@ -266,6 +266,9 @@ The three-way case places cumulus near the midpoint of its transition to a bank
 and includes partial open cells. Mode 3 keeps the live replay mix at 16 bits
 per channel to smooth transitions between snapshots. The fade acts on shape
 weights before density sampling, so strong clouds retain transparent edges.
+For ground shadows, mode 3 samples weather at the first density sample
+and the last sample of each group of four. This keeps the same lookup count
+while reducing the influence of distant weather on weak cloud shadows.
 
 For CPU rendering, rebuild the harness and run
 `python tests/isolated_clouds.py --software --case cumulus --body kerbin`.
