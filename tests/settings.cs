@@ -60,6 +60,34 @@ static class SettingsTests
         data=new SettingsFile(saved).WithDefaults(defaults);
         Check(data["KERBIN/cloudScale"]=="1" && earth.scale==2 && earth.steps==32 &&
               data["QUALITY/CUSTOM/steps"]=="36" && data["QUALITY/FAST/steps"]=="27","Scoped inserts");
+        // Upgrade a settings file that predates the editable ULTRA section.
+        edits=new Dictionary<string,string>(data);
+        edits[SettingsFile.Selection]="ULTRA";
+        edits["QUALITY/ULTRA/flightDivisor"]="2";
+        edits["QUALITY/ULTRA/mapDivisor"]="3";
+        edits["QUALITY/ULTRA/steps"]="112";
+        edits["QUALITY/ULTRA/sunlightProbes"]="24";
+        edits["QUALITY/ULTRA/cameraTermination"]="0.005";
+        defaults.Apply(path,data,edits,true,out data);
+        saved=File.ReadAllText(path);
+        data=new SettingsFile(saved).WithDefaults(defaults);
+        earth=new Profile(data,true);
+        Check(earth.preset=="ULTRA","ULTRA saved");
+        earth.SetQuality(frame,true,false,false);
+        Check(frame[28]==3,"ULTRA map edit");
+        earth.SetQuality(frame,false,true,true);
+        Check(frame[28]==1 && frame[25]==160 && frame[34]==32 && frame[35]==.012f,"Fixed F1 override");
+        earth.SetQuality(frame,false,false,false);
+        Check(frame[28]==2 && frame[25]==112 && frame[34]==24 && frame[35]==.005f,"Restore ULTRA after F1");
+        edits=new Dictionary<string,string>(data);
+        edits[SettingsFile.Selection]="HIGH";
+        edits["QUALITY/ULTRA/sunlightProbes"]="33";
+        try {
+            Dictionary<string,string> unused;
+            defaults.Apply(path,data,edits,true,out unused);
+            throw new Exception("Invalid hidden ULTRA accepted");
+        } catch (FormatException) {}
+        Check(saved==File.ReadAllText(path),"Invalid ULTRA changed settings");
         edits=new Dictionary<string,string>(data);
         edits["QUALITY/CUSTOM/steps"]="8";
         try {

@@ -179,7 +179,7 @@ namespace asvc
             data=edited.WithDefaults(this);
             // A user may have edited several presets before pressing Apply.
             foreach (string name in SettingsFile.Presets) {
-                if (name=="NONE" || name=="ULTRA") continue;
+                if (name=="NONE") continue;
                 var candidate=new Dictionary<string,string>(data);
                 candidate[SettingsFile.Selection]=name;
                 new Profile(candidate,earth);
@@ -224,14 +224,12 @@ namespace asvc
             if (!Regex.IsMatch(weatherFile,@"^[\w-][\w.-]*\.asvr$",RegexOptions.IgnoreCase))
                 throw new FormatException("Expected an .asvr filename in PluginData/Weather");
             string planet=earth ? "EARTH/" : "KERBIN/";
-            if (preset=="ULTRA" || preset=="NONE") {
-                cameraTermination=.012f;
-            } else {
+            if (preset!="NONE") {
                 string quality="QUALITY/"+preset+"/";
                 divisor=Int(data,quality+"flightDivisor",1,4);
                 mapDivisor=Int(data,quality+"mapDivisor",1,4);
                 steps=Int(data,quality+"steps",16,192);
-                sunlightProbes=Int(data,quality+"sunlightProbes",1,15);
+                sunlightProbes=Int(data,quality+"sunlightProbes",1,preset=="ULTRA" ? 32 : 15);
                 cameraTermination=Read(data,quality+"cameraTermination",.001f,.1f);
             }
             extinction=Read(data,planet+"extinction",0,.02f);
@@ -276,12 +274,11 @@ namespace asvc
 
         internal void SetQuality(float[] frame,bool scaled,bool hold,bool screenshot)
         {
-            // 32 probes also tells native code to bypass history and cached lighting.
-            bool photo=screenshot || preset=="ULTRA";
-            frame[25]=photo ? 160 : steps;
-            frame[28]=photo ? 1 : scaled ? mapDivisor : hold ? -divisor : divisor;
-            frame[34]=photo ? 32 : sunlightProbes;
-            frame[35]=photo ? Math.Min(cameraTermination,.012f) : cameraTermination;
+            // F1 always uses the original photo budget, independent of user presets.
+            frame[25]=screenshot ? 160 : steps;
+            frame[28]=screenshot ? 1 : scaled ? mapDivisor : hold ? -divisor : divisor;
+            frame[34]=screenshot ? 32 : sunlightProbes;
+            frame[35]=screenshot ? .012f : cameraTermination;
         }
 
         static int Int(Dictionary<string,string> data,string key,int min,int max)

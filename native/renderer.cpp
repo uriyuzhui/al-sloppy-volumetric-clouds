@@ -1265,8 +1265,8 @@ struct Renderer {
             }
         }
         bool hadHistory = age > 0;
-        // The managed screenshot preset reserves 32 probes (profiles allow
-        // 1..15). Trace every pixel even on consecutive screenshot frames.
+        // F1 always requests 32 probes. Editable ULTRA defaults to the same budget.
+        // Trace every pixel even on consecutive frames at that setting.
         const bool screenshot=p.effects[2]==32.f;
         bool same=!screenshot && filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
         // Keep the original, altitude-scaled history rejection distance.

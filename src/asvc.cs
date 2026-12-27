@@ -397,7 +397,7 @@ namespace asvc
                 string section=group=="PLANET" ? (rss ? "EARTH" : "KERBIN") : group;
                 string prefix=section+"/";
                 if (group=="QUALITY") {
-                    if (profile.preset=="ULTRA" || !active) continue;
+                    if (!active) continue;
                     prefix+=profile.preset+"/";
                 }
                 bool open=expanded.Contains(group);
