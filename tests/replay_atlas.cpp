@@ -882,9 +882,39 @@ int main(int argc, char** argv) {
             detail/=50*12*116*16;
             printf("Cape descent RGB flashes %d/%d/%d, peaks %.2f/%.2f/%.2f, bank contrast %.2f, detail %.2f / 255\n",
                    flashes[0],flashes[1],flashes[2],peak[0]/32.,peak[1]/32.,peak[2]/32.,contrast,detail);
-            free(src); free(snap); free(shader); free(noise);
             EXPECT(flashes[0]<250 && flashes[1]<250 && flashes[2]<250);
             EXPECT(peak[0]<40*32 && peak[1]<25*32 && peak[2]<20*32 && contrast<35 && detail>.5);
+
+            // Below the sky band's start the distant bank still needs air
+            // between it and the eye. Exercise live changes on the same device.
+            Params low=pose(670,-acosf(radius/(radius+670))*57.29578f,0);
+            low.sun[0]=.06975647f; low.sun[1]=.421588f; low.sun[2]=.904100f;
+            low.style[1]=32; low.options[0]=2;
+            low.effects[2]=8; low.effects[3]=.03f;
+            const float bounds[]={6900,-1,-2,-1.5f,-1.5f};
+            unsigned char* base=nullptr;
+            for (int i=0;i<5;i++) {
+                low.layer[1]=bounds[i];
+                low.style[2]=i==4 ? -12.61f : -10.61f;
+                snprintf(out,sizeof out,"%s/low_air_%d.rgba",outDir,i);
+                EXPECT(H.renderToFileAt(w,h,low,axes,ut,32,out,nullptr,nullptr,true));
+                const float* settings=renderer.previous.horizonSettings;
+                EXPECT(settings[1]==0 && settings[2]==(i==4 ? 0.f : 1.f));
+                EXPECT(settings[3]==(i ? -1-bounds[i] : .5f));
+                auto pixels=(unsigned char*)loadFile(out);
+                if (!i) { base=pixels; continue; }
+                int changed=0;
+                for (int v=140;v<185;v++) for (int u=1070;u<1410;u++) {
+                    int k=4*(v*w+u);
+                    if (abs(int(pixels[k])-base[k])>2) changed++;
+                }
+                printf("Low horizon mode %d, bank pixels changed over 2/255: %d\n",i,changed);
+                // Reapplying the default should recover the legacy rendering.
+                EXPECT(i==3 ? changed<100 : changed>100);
+                free(pixels);
+            }
+            free(base);
+            free(src); free(snap); free(shader); free(noise);
             return 0;
         }
         if (zoomGrain) {

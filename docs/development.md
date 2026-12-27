@@ -956,14 +956,27 @@ to 6 km and out during the orbital handoff. The solar disc stays with
 the scene. Use `--no-horizon-scattering` to test `horizonScattering = 0`.
 Check for double haze with Scatterer before judging the in-game result.
 
-During descent the camera can be close to the shell while the visible
-cloud is still hundreds of kilometres away. For shallow RSS flight views,
-estimate optical depth to the cloud using the density at the eye, midpoint
-and cloud. Use the resulting loss of contrast to blend toward the view
-table's sky colour. This approximation uses green Rayleigh extinction for
-all three channels. It leaves opacity and the ground shadow mask alone.
-The additional blend starts at 65 km range and follows the scattering
-control. During 2×2 updates, traced and reconstructed pixels on shallow
+On shallow flight rays the visible cloud can be hundreds of kilometres
+beyond the entrance to its shell. Use the estimated range of the visible
+cloud to blend toward the sky colour, starting at 65 km and reaching full
+weight at 165 km. This operates down to sea level with horizon scattering
+enabled. It leaves opacity and the ground shadow mask alone.
+
+A 32³ R16F texture holds transmission by camera height, cloud height
+and range. The two height axes concentrate samples near sea level.
+Integrate 96 steps once along each chord of a spherical Earth, using
+green Rayleigh extinction and aerosols with 8 km and 1.2 km scale
+heights respectively. The aerosol contribution tapers out as the eye
+rises from 14 to 16 km. Outside the 16 km height or 800 km range limits,
+three samples approximate the path with Simpson's rule.
+
+`EARTH/lowAltitudeOpticalDepth` scales optical depth below 4 km (default
+0.5), easing back to the full value by 9.5 km. Changing this setting
+reuses the CPU depth grid to rebuild the 64 KiB texture. The negative
+upper layer bound in replay frames encodes -1 minus the scale. Legacy
+positive heights select the default.
+
+During 2×2 updates, traced and reconstructed pixels on shallow
 rays share a wider weighting of the same nine depth-aware taps. The
 centre ray must hit a bank beyond 120 km with a trace footprint above
 90 m. Misses, nearby clouds and narrow views with smaller footprints
@@ -986,6 +999,12 @@ It also checks horizontal differences over 16 pixels to guard against
 erasing the bank entirely.
 Real motion contributes to this measure. Compare the same trajectory and
 inspect the images for disappearing features or trails.
+
+The same test then holds the camera at 670 m under low sun. Compare the
+five `low_air_*.rgba` frames in order. They use the legacy default, zero
+scale, full scale, explicit default and scattering off. The cloud bank
+should respond to edits even though the background sky band is off at
+this altitude. The two default captures should agree.
 
 Use `--horizon-fade 0.61` for the default maximum opacity **loss**.
 Zero preserves all cloud opacity. In replay flight the default fade ramps in over the first 20 km above
