@@ -311,7 +311,10 @@ static void cacheFilePath(const char* src, size_t srcLen, const char* entry, con
     outFile[fileCap - 1] = 0;
 }
 
-static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob, bool replay=false) {
+using CompileProgress = void (*)(int index, int total);
+
+static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob,
+                    bool replay=false, CompileProgress progress=nullptr, int index=0, int total=0) {
     const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
     const size_t srcLen = strlen(src);
     wchar_t cDir[MAX_PATH], cFile[MAX_PATH];
@@ -332,6 +335,7 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
             fclose(f);
         }
     }
+    if (progress) progress(index,total);
     Ref<ID3DBlob> log;
     const D3D_SHADER_MACRO macros[] = { {"ASVC_REPLAY","1"}, {nullptr,nullptr} };
     HRESULT hr=D3DCompile(src,srcLen,"asvc.hlsl",replay ? macros : nullptr,nullptr,entry,profile,
@@ -359,6 +363,54 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
 
 #include "earth.h"
 #include "bluenoise.h"
+
+// CPU-only. Use the same entry points for the loading screen, setup and hot reload.
+struct ShaderCode {
+    struct Blob : Ref<ID3DBlob> {
+        Blob& operator=(Blob&& other) { take(other); return *this; }
+    };
+    Blob sky, masks, atlas, hi, lo, vertex, bake, orbit, direct, march, local,
+         blend, transmission, accumulate, flare, light, resolve;
+
+    bool load(const char* src,bool rep,CompileProgress progress=nullptr) {
+        struct Pass { const char* entry; Blob& blob; bool enabled=true; const char* profile="ps_5_0"; };
+        Pass passes[] = {
+            {"SkyView",sky,rep}, {"RegionalMasks",masks,rep}, {"GlobalAtlas",atlas,rep},
+            {"BlendReplayHi",hi,rep}, {"BlendReplayLo",lo,rep},
+            {"Triangle",vertex,true,"vs_5_0"}, {"BakeWeather",bake},
+            {"Orbit",orbit}, {"DirectOrbit",direct},
+#ifndef ASVC_FAST_ORBIT
+            {rep ? "MarchReplay" : "March",march}, {"MarchLocal",local,rep},
+            {"BlendOrbit",blend}, {"Transmission",transmission},
+            {"Accumulate",accumulate}, {"Flare",flare},
+            {"LightSlice",light}, {"Resolve",resolve},
+#endif
+        };
+        // Only replay startup reports progress. All passes are enabled there.
+        int index=0;
+        for (auto& pass : passes) {
+            if (!pass.enabled) continue;
+            if (!compile(src,pass.entry,pass.profile,pass.blob,rep,progress,++index,
+                         sizeof passes / sizeof passes[0])) return false;
+        }
+        return true;
+    }
+};
+
+// Single-use handoff under Guard. Even a read-only install compiles just once per launch.
+static ShaderCode prepared;
+static char* preparedSource=nullptr;
+API int PrepareReplayShaders(const char* src,CompileProgress progress) {
+    Guard lock;
+    free(preparedSource);
+    preparedSource=nullptr;
+    ShaderCode code;
+    if (!src || !code.load(src,true,progress)) return 0;
+    preparedSource=_strdup(src);
+    if (!preparedSource) { strcpy(message,"Cannot retain shader source"); return 0; }
+    prepared=static_cast<ShaderCode&&>(code);
+    return 1;
+}
 
 struct Renderer {
     EarthProvider* earth=nullptr;
@@ -469,57 +521,44 @@ struct Renderer {
             if (!compile(src,"WeatherProbe","ps_5_0",code,false)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
+        ShaderCode code;
+        if (rep && preparedSource && !strcmp(preparedSource,src)) {
+            code=static_cast<ShaderCode&&>(prepared);
+            free(preparedSource);
+            preparedSource=nullptr;
+        } else if (!code.load(src,rep)) return false;
+
+        auto pixel=[&](Ref<ID3DBlob>& blob,Ref<ID3D11PixelShader>& shader) {
+            return device->CreatePixelShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&shader.p);
+        };
         Ref<ID3D11PixelShader> masks,sky;
         if (rep) {
-            Ref<ID3DBlob> maskCode,skyCode;
-            if (!compile(src,"SkyView","ps_5_0",skyCode,true) || !prepareSkyOptics()) return false;
-            CHECK(device->CreatePixelShader(skyCode->GetBufferPointer(),skyCode->GetBufferSize(),nullptr,&sky.p));
-            if (!compile(src,"RegionalMasks","ps_5_0",maskCode,true)) return false;
-            CHECK(device->CreatePixelShader(maskCode->GetBufferPointer(),maskCode->GetBufferSize(),nullptr,&masks.p));
-            Ref<ID3DBlob> code, bh, bl;
-            if (!compile(src,"GlobalAtlas","ps_5_0",code,true)
-                || !compile(src,"BlendReplayHi","ps_5_0",bh,true)
-                || !compile(src,"BlendReplayLo","ps_5_0",bl,true)) return false;
-            CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&gAtlas.p));
-            CHECK(device->CreatePixelShader(bh->GetBufferPointer(),bh->GetBufferSize(),nullptr,&bHi.p));
-            CHECK(device->CreatePixelShader(bl->GetBufferPointer(),bl->GetBufferSize(),nullptr,&bLo.p));
+            if (!prepareSkyOptics()) return false;
+            CHECK(pixel(code.sky,sky));
+            CHECK(pixel(code.masks,masks));
+            CHECK(pixel(code.atlas,gAtlas));
+            CHECK(pixel(code.hi,bHi));
+            CHECK(pixel(code.lo,bLo));
         }
-        Ref<ID3DBlob> v, m, local, bo, a, r, t, b, o, d, f, l;
-        if (!compile(src,"Triangle","vs_5_0",v,rep)
-            || !compile(src,"BakeWeather","ps_5_0",b,rep)
-            || !compile(src,"Orbit","ps_5_0",o,rep)
-            || !compile(src,"DirectOrbit","ps_5_0",d,rep)) return false;
-#ifndef ASVC_FAST_ORBIT
-        // Specialize the expensive flight pass at compile time. A loaded
-        // replay can still receive ordinary frames for a different body.
-        if (!compile(src,rep ? "MarchReplay" : "March","ps_5_0",m,rep)
-            || (rep && !compile(src,"MarchLocal","ps_5_0",local,true))
-            || !compile(src,"BlendOrbit","ps_5_0",bo,rep)
-            || !compile(src,"Transmission","ps_5_0",t,rep)
-            || !compile(src,"Accumulate","ps_5_0",a,rep)
-            || !compile(src,"Flare","ps_5_0",f,rep)
-            || !compile(src,"LightSlice","ps_5_0",l,rep)
-            || !compile(src,"Resolve","ps_5_0",r,rep)) return false;
-#ifdef ASVC_PROFILE
-        reportMarch(rep ? "MarchReplay" : "March",m.p);
-        if (rep) reportMarch("MarchLocal",local.p);
-#endif
-#endif
         Ref<ID3D11VertexShader> vs;
         Ref<ID3D11PixelShader> ps, localPS, bos, ts, rs, light, bs, os, ds, fs, ls;
-        CHECK(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs.p));
-        CHECK(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&bs.p));
-        CHECK(device->CreatePixelShader(o->GetBufferPointer(),o->GetBufferSize(),nullptr,&os.p));
-        CHECK(device->CreatePixelShader(d->GetBufferPointer(),d->GetBufferSize(),nullptr,&ds.p));
+        CHECK(device->CreateVertexShader(code.vertex->GetBufferPointer(),code.vertex->GetBufferSize(),nullptr,&vs.p));
+        CHECK(pixel(code.bake,bs));
+        CHECK(pixel(code.orbit,os));
+        CHECK(pixel(code.direct,ds));
 #ifndef ASVC_FAST_ORBIT
-        CHECK(device->CreatePixelShader(f->GetBufferPointer(),f->GetBufferSize(),nullptr,&fs.p));
-        CHECK(device->CreatePixelShader(t->GetBufferPointer(),t->GetBufferSize(),nullptr,&light.p));
-        CHECK(device->CreatePixelShader(m->GetBufferPointer(),m->GetBufferSize(),nullptr,&ps.p));
-        if (rep) CHECK(device->CreatePixelShader(local->GetBufferPointer(),local->GetBufferSize(),nullptr,&localPS.p));
-        CHECK(device->CreatePixelShader(bo->GetBufferPointer(),bo->GetBufferSize(),nullptr,&bos.p));
-        CHECK(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ts.p));
-        CHECK(device->CreatePixelShader(r->GetBufferPointer(),r->GetBufferSize(),nullptr,&rs.p));
-        CHECK(device->CreatePixelShader(l->GetBufferPointer(),l->GetBufferSize(),nullptr,&ls.p));
+#ifdef ASVC_PROFILE
+        reportMarch(rep ? "MarchReplay" : "March",code.march.p);
+        if (rep) reportMarch("MarchLocal",code.local.p);
+#endif
+        CHECK(pixel(code.flare,fs));
+        CHECK(pixel(code.transmission,light));
+        CHECK(pixel(code.march,ps));
+        if (rep) CHECK(pixel(code.local,localPS));
+        CHECK(pixel(code.blend,bos));
+        CHECK(pixel(code.accumulate,ts));
+        CHECK(pixel(code.resolve,rs));
+        CHECK(pixel(code.light,ls));
 #endif
         transmission.take(light); vertex.take(vs); march.take(ps); localMarch.take(localPS);
         blendOrbit.take(bos); accumulate.take(ts); resolve.take(rs);
