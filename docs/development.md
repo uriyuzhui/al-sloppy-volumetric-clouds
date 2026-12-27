@@ -890,6 +890,31 @@ these changes. Replay uses `sampling` by default. `baseline` and `air`
 restore the original sample counts for comparison. The extra lighting
 term from `air` remains a harness experiment.
 
+### Low-flight horizon gaps
+
+Use the annual Earth replay to check the transition from short rays to
+the shared horizon grid. Run from the repository root after compiling
+the replay harness.
+
+```powershell
+New-Item -ItemType Directory -Force .build/runs/gaps
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr 1 --horizon-gaps --out-dir .build/runs/gaps --shader-cache .build/shader_cache
+```
+
+The fixture looks down 3.5 degrees at 1,550 m near Cape Canaveral.
+It saves two 768 × 192 RGBA8 frames with history reset and the same
+eight sunlight probes. Inspect `gaps_32.rgba` alongside `gaps_160.rgba`.
+The check compares the mean green channel over 64 × 4 pixel windows
+below the horizon. The reference must contain a bright cloud and the
+32-step image must avoid a sustained deficit across a window. This
+catches coherent holes even when the frame average barely changes.
+
+The replay marcher concentrates early intervals before the horizon
+grid stretches them. This keeps the weather samples closer together
+through nearby clouds. The probe overlay counts density evaluations
+along each ray, including entry refinement. A high count alone does
+not establish where along the ray those probes were taken.
+
 ### Procedural sampling checks
 
 Run this separately from the unified suite, which normally prunes raw captures.
