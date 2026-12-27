@@ -24,14 +24,24 @@ ASVC
     // ---- Quality presets ----
     QUALITY
     {
-        // ULTRA (F1 photo quality), HIGH, BALANCED, FAST, CUSTOM or NONE (clouds off).
+        // ULTRA, HIGH, BALANCED, FAST, CUSTOM or NONE (clouds off).
         preset = BALANCED
 
         // CUSTOM starts at minimum quality. Tune it without changing other presets.
         // Divisors (1 full to 4 quarter). Lower is sharper and slower.
         // Steps (16-192). More steps smooth flight detail at higher cost.
-        // Sunlight probes (1-15). More samples preserve long shadows at a cost.
+        // Sunlight probes (1-15, ULTRA 1-32). At 32, history and cached lighting are disabled.
         // Light cutoff (0.001-0.1). Higher is faster but can shift cloud brightness.
+
+        // High-quality F1 screenshots always use the original ULTRA values.
+        ULTRA
+        {
+            flightDivisor = 1
+            mapDivisor = 1
+            steps = 160
+            sunlightProbes = 32
+            cameraTermination = 0.012
+        }
 
         HIGH
         {

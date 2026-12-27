@@ -51,7 +51,7 @@ Choose a preset in **SLOP** to preview it immediately. **Apply (Reload)** saves 
 | FAST | 3 | 2 | 24 | 3 | 0.04 |
 | CUSTOM | 4 | 4 | 16 | 1 | 0.1 |
 
-ULTRA uses F1 quality continuously and can be very slow. CUSTOM starts at minimum quality for experimenting. NONE turns off clouds, including for screenshots. ULTRA and NONE are fixed.
+ULTRA starts at F1 quality. You can edit all five values without changing high-quality F1 screenshots. ULTRA accepts 1–32 sunlight probes. At 32, ASVC bypasses frame history and cached lighting, which can be very slow. Other presets accept 1–15 probes. CUSTOM starts at minimum quality for experimenting. NONE turns off clouds, including for screenshots.
 
 Larger divisors reduce the number of rendered pixels on both axes. More flight steps can smooth edges. Fewer sunlight probes can miss long shadows near sunrise or sunset. Higher transmission cutoffs save work in dense clouds and can change brightness.
 
