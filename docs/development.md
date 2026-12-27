@@ -281,6 +281,29 @@ steady winds. Inspect `streets-calm` without `--street-deg` for the absence
 of forced rows. Check the individual frames for excessive regularity,
 unbroken ribbons, speckles and shadow drift.
 
+Open-cell stratocumulus builds up around clear interiors. Flight and
+close orbit use the same warped partition of the low layer. The distance
+to a face controls the cloudy rim, with extra growth at junctions.
+The horizontal crosswind is stored in east/north coordinates so two
+components remain for the open and street weights. The two patterns
+share the billow and erosion samples. The open weight takes a fraction
+of the column left by streets, with less influence in dense decks, deep
+convection and rain shields. The distant atlas keeps its own texture.
+
+```powershell
+python tests/isolated_clouds.py --case open --case open-mixed --case open-crosswind --output .build/runs/open
+.build/replay_atlas.exe .build/runs/open/open.asvr open --kerbin --cu-field --cu-climb --software --steps 32 --divisor 2 --res 960x540 --out-dir .build/runs/open/climb --shader-cache .build/shader_cache
+python tests/check_sampling.py --cu-climb --open-cells .build/runs/open/climb
+```
+
+For this daylight fixture the checker bridges about 1 km of broken rim
+and excludes clear water connected to the frame edges. It counts clear
+interiors larger than 4 km² and checks their total area, the cloud mask
+and overlap with the 40 km view. Inspect the images for repeated grids
+and thin arcs that disappear through the transition. Repeat with
+`open-mixed.asvr` in a separate output folder without `--open-cells`
+to inspect a mixture at the same input cover.
+
 To check wind motion across the same transition, run
 
 ```powershell
@@ -294,10 +317,16 @@ north on the source Earth grid. Kerbin retains the angular speed.
 At each of 40, 55 and 70 km the harness advances 96 six-second ticks,
 then holds time fixed for eight frames. The checker follows bright
 clouds and dark ocean shadows separately by image correlation.
-It allows one display pixel of displacement error for projection,
+The FFT locates the peak. Its score must reach 0.8 over the common
+footprint at the nearest integer shift, excluding strips that entered
+or left the frame. Allow one display pixel of displacement error for projection,
 wind quantization and shadow occlusion. Inspect `panel/cumulus-drift.png`
 for edges that smear or keep moving during the hold. The thresholds
 are specific to this sky, ocean, resolution and wind fixture.
+
+For open cells use `open-crosswind.asvr` and a separate frame directory.
+Keep the renderer's `--cu-drift` flag and use `--open-drift` on
+`check_advection.py` to write `panel/open-drift.png`.
 
 For streets, repeat the same motion with the street layer and check
 both the displacement and the orientation of the rows in all 18 frames.

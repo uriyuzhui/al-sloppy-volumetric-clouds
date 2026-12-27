@@ -1464,18 +1464,19 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics, out float4 
     // The residual low regime shares the column with the other layers.
     float shallow = (1-smoothstep(.12,.53,deepConv))*(1-shield)
                   *(1-smoothstep(.72,.95,layers.r));
-    // Resolve the crosswind in the same moving frame as the low volume.
-    // Keep the fractional street contribution through anchor interpolation.
+    // Interpolate the horizontal crosswind and both organized fractions.
+    // Reconstruct the tangent axis in the moving low frame at each roll.
     [branch] if (w3>.20 && shallow>0) {
         float2 wind = (state.ba-.5)*64;
         float speed = length(wind);
-        float3 east = normalize(float3(-gnAdv.z,0,gnAdv.x)+float3(0,0,1e-5));
-        rows.xyz = (east*wind.y-cross(east,gnAdv)*wind.x)/max(1,speed);
+        rows.xy = float2(wind.y,-wind.x)/max(1,speed);
         rows.w = shallow*smoothstep(.20,.57,w3)*smoothstep(2,7,speed);
     }
-    // Allocate the rest of this low column between isolated puffs and sheet.
+    // Open rims take a share of the remaining column. Reserve dense
+    // decks for the sheet and deep convection for the tower profile.
     float thermal = smoothstep(.38,.62,w2*shallow+.34*bank+.22*pockets);
-    optics.w = lerp(thermal,1,rows.w);
+    rows.z = (1-rows.w)*shallow*smoothstep(.21,.58,w1);
+    optics.w = lerp(thermal,1,rows.w+rows.z);
     return float4(coverR,stableR,baseR,upperR*midSupport);
 #else
     earthSample(gn,orbit.y,layers,state);
@@ -1501,7 +1502,7 @@ float4 earthWeather(float3 n, out float4 profile, out float4 optics, out float4 
 // normalized low thickness, sheet affinity, convection and cellular relief.
 // Row 2 carries low, middle and convective extinction multipliers
 // and the weight of discrete shallow clouds. Row 3 carries the
-// crosswind direction and the fraction organized into streets.
+// east/north crosswind components and the open-cell and street weights.
 typedef float4x4 FlightWeather;
 FlightWeather weather(float3 p) {
     float4 profile = 0;
@@ -1899,18 +1900,47 @@ float streetRoll(float3 site, float3 axis) {
     return dot(weights,2*ridge*ridge*(3-2*ridge)-1)*rsqrt(dot(weights,weights));
 }
 
-float streetDensity(float3 low, float3 offset, float4 rows, float z, float supply,
-                    float fine, float cone, out float relief) {
+// Open cells share cloudy edges between sinking cores. The nearest
+// centre belongs to one of two staggered cubic lattices. Its faces
+// meet six axial neighbours and eight diagonals. Warp this partition
+// in the advected low frame, keeping the rims fixed across height.
+float openRim(float3 normal, float3 offset) {
+    float3 site=normal*(eye.w/(12100*style.x));
+    float4 bank=noise3(rotB(site)*.103+.81);
+    float3 f=frac(rotA(site)+1.45*(bank.abr-.5)+1.78*offset+.37)-.5;
+    float3 d=abs(f);
+    float sum=dot(d,float3(1,1,1));
+    float plane=abs(sum-.75)*.57735;
+    float face=sum<.75 ? .5-max(d.x,max(d.y,d.z)) : min(d.x,min(d.y,d.z));
+    // Thicker updrafts at junctions, softer, rounded corners in the gaps.
+    float radius2=dot(d,d)-max(0,sum-.75);
+    return .246-2.92*min(plane,face)+1.03*(radius2-.19)+.38*(bank.g-.48);
+}
+
+// Use one set of folds for the shallow rolls and open-cell rims.
+// In a transition region the wind favours some arcs over others.
+float organizedDensity(float3 low, float3 offset, float4 rows, float z, float supply,
+                       float fine, float cone, out float relief) {
     relief=0;
-    if (z>=1.05) return 0;
-    float3 site=normalize(low)*(eye.w/(22000*style.x))+float3(.32,.48,.67);
-    // Reuse the advected weather displacement to bend nearby rows together.
-    float roll=streetRoll(site+.20*offset,rows.xyz*rsqrt(max(.001,dot(rows.xyz,rows.xyz))));
+    if (z>=1.05 || supply<.035) return 0;
+    float3 normal=normalize(low);
+    float support=0;
+    [branch] if (rows.w>0) {
+        float3 site=normal*(eye.w/(22000*style.x))+float3(.32,.48,.67);
+        // Reuse the advected weather displacement to bend nearby rows together.
+        float3 east=normalize(float3(-normal.z,0,normal.x)+float3(0,0,1e-5));
+        float3 axis=east*rows.x+cross(east,normal)*rows.y;
+        float roll=streetRoll(site+.20*offset,axis*rsqrt(max(.001,dot(axis,axis))));
+        support=.347*roll-.235;
+    }
+    [branch] if (rows.z>0)
+        support=lerp(support,openRim(normal,offset)-.35*(1-smoothstep(.04,.35,supply)),
+                     rows.z/(rows.z+rows.w));
     float3 uv=low/(29300*style.x)+offset;
     float4 n=noise3(uv);
     float4 m=noise3(uv*2.65+.065*n.abr);
-    float mass=.347*roll+.61*(n.a-.5)+.68*(n.r-.5)+.65*(m.g-.48)
-              +.69*(supply-.62)-.235-.86*(z-.24)*(z-.24);
+    float mass=support+.61*(n.a-.5)+.68*(n.r-.5)+.65*(m.g-.48)
+              +.69*(supply-.62)-.86*(z-.24)*(z-.24);
     if (mass<-.30) return 0;
     float4 l=noise3(uv*6.35+.075*m.bra);
     mass+=.36*(l.g-.47)+.18*(l.r-.49);
@@ -1925,10 +1955,10 @@ float streetDensity(float3 low, float3 offset, float4 rows, float z, float suppl
 float replayShallow(float3 low, float3 offset, float4 rows, float weight, float z, float supply,
                     float fine, float cone, out float relief) {
     // Only mixed anchors need both evaluations.
-    float mix=saturate(rows.w/max(1e-5,weight));
+    float mix=saturate((rows.w+rows.z)/max(1e-5,weight));
     float roll=0, rollLight=0;
     [branch] if (mix>0)
-        roll=streetDensity(low,offset,rows,z,supply,fine,cone,rollLight);
+        roll=organizedDensity(low,offset,rows,z,supply,fine,cone,rollLight);
     relief=rollLight;
     [branch] if (mix>=1) return roll;
     float cu=replayCumulus(low,offset,z,supply,fine,cone,relief);
@@ -2938,9 +2968,9 @@ float3 orbitalThermal(float3 n, float3 dir, float shell, float footprint, float 
                 * smoothstep(.08,.30,abs(incidence));
     [branch] if (blend<=0) return 0;
     // The maximum weather perturbation is .28. With less than .10
-    // residual cumulus only organized streets can activate this path.
+    // residual cumulus only streets or open cells can activate this path.
     float4 sem = replaySem.SampleLevel(wrapLinear,geoUV(geographic(n)),0);
-    [branch] if (sem.r+sem.g+sem.b>=.90 && sem.b<=.20) return 0;
+    [branch] if (sem.r+sem.g+sem.b>=.90 && sem.b<=.20 && sem.g<=.21) return 0;
     FlightWeather w = weather(n);
     blend *= w[2].w;
     [branch] if (blend<=0) return 0;
@@ -3637,9 +3667,10 @@ Result Volume(Raster r) {
 #if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS)
         // Short intervals have linear weather. Bound the whole low
         // profile with the maximum depth and cellular relief, or the
-        // tighter street top when both anchors are fully organized.
+        // tighter rim/roll top when both anchors are fully organized.
         float depthLimit = max(wa[1].x,wb[1].x);
-        float maxHeight = min(wa[3].w,wb[3].w)>=1 ? 1.05 : 1.55*(1+.42*max(wa[1].w,wb[1].w));
+        float organized = min(wa[3].w+wa[3].z,wb[3].w+wb[3].z);
+        float maxHeight = organized>=1 ? 1.05 : 1.55*(1+.42*max(wa[1].w,wb[1].w));
         aboveLow = tb-ta<=2500*style.x && hMin>=max(wa[0].z,wb[0].z)+maxHeight*depthLimit+.001;
 #endif
         // Mid-level envelope: level <= 1.09 + .29*.5 and thickness <= .195.
