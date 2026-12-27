@@ -3872,9 +3872,13 @@ Result Orbit(Raster r) {
 // Nearby opaque objects are composited at display resolution. Keep
 // tracing the background through them so their silhouettes never enter
 // the reprojected cloud or ground-shadow buffers.
+static const float foregroundDepth = 128;
+bool maskForeground() {
+    return look.w==0 && style.w==0 && orbit.x==0;
+}
 float flightDepth(int2 pixel) {
     float z = sceneZ(pixel);
-    return z<128 && look.w==0 && style.w==0 && orbit.x==0 ? 1e9 : z;
+    return z<foregroundDepth && maskForeground() ? 1e9 : z;
 }
 
 // Reserve the first few intervals for the camera neighbourhood. Taking
@@ -5056,7 +5060,7 @@ float4 Resolve(Raster r) : SV_Target {
     [branch] if (foregroundFX.y>0)
         return cloud.Load(int3(int2(r.uv*ceil(target.xy/options.x)),0));
     float z = sceneZ(int2(r.pos.xy));
-    [branch] if (z<128 && look.w==0 && style.w==0 && orbit.x==0) {
+    [branch] if (z<foregroundDepth && maskForeground()) {
         float height = length(eye.xyz)-eye.w;
 #ifdef ASVC_REPLAY
         if (height<-256 || height>ceiling()+256) return 0;
@@ -5162,6 +5166,10 @@ float4 Resolve(Raster r) : SV_Target {
     }
     shade /= max(shadeWeight,1e-6);
     if (weight<.0001 && z<layer.x*.7) { sum=0; shade=0; }
+    // The foreground mask also cuts through flat terrain. Fade only the
+    // resolved shadow from 128 to 512 m. Reciprocal depth spreads the
+    // transition evenly across a projected plane without changing history.
+    if (maskForeground()) shade *= 1-smoothstep(.25,1,foregroundDepth/z);
     return behindEffects(composite(sum,shade,z,r.uv),int2(r.pos.xy));
 }
 
