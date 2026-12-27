@@ -53,6 +53,22 @@ The replay projects Earth weather onto Kerbin. It does not simulate Kerbin’s c
 
 `overcastClosure` sets how strongly stable low decks fill gaps in replay flight. The default is `0.6` on both planets. Try `0` for more openings or `1` for a denser sheet. Use **Reload config** after editing. The setting leaves the orbital coverage maps unchanged.
 
+**Replay orbit detail** uses the Balanced preset when a profile omits these keys. The finest per-pixel orbital noise is now 30 km. This reduces speckle and shading work, though some small gaps in cloud banks close up. The weather atlas and flight detail are separate.
+
+Each row below represents two keys. For example, edit `orbitMip30Start` and `orbitMip30End` in the toolbar or the active profile and use **Reload config**. Values are metres per pixel at the sampled surface, so a change in field of view or render resolution also shifts the apparent transition altitude. Use 0–100000 with Start strictly below End. Lower both values to filter sooner or widen the interval for a more gradual change.
+
+| Key prefix | Start | End | What changes |
+| --- | ---: | ---: | --- |
+| orbitMip30 | 470 | 810 | Filter 30 km coverage to mip 1 |
+| orbitMip30Far | 1590 | 2270 | Filter 30 km coverage to mip 2 |
+| orbitMip84 | 1350 | 1950 | Filter 84 km coverage to mip 1 |
+| orbitLightMip30 | 320 | 620 | Filter 30 km lighting relief |
+| orbitLightMip84 | 790 | 1280 | Filter 84 km lighting relief |
+| orbitRelief | 470 | 1250 | Fade 30 km lighting relief out |
+| orbitShadow | 640 | 1410 | Blend refined shadow edges back to the weather atlas |
+| orbitLowShadow | 680 | 1480 | Fade out individual low-cloud shadow refinement |
+
+
 Replay storm candidates use a nominal 50 km grid on Kerbin and 100 km on Earth. Weather, cell development and position within the grid determine which towers appear and their individual sizes. These distances are approximate spacings, with no fixed minimum between visible towers.
 
 ## Further reading
