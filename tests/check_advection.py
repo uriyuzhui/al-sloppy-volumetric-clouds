@@ -74,8 +74,8 @@ def save_strip(imgs, out_path, view, region):
           [t for t, _ in imgs], [(region, [im for _, im in imgs])])
 
 
-def check_cumulus_drift(folder: Path, panels: Path) -> int:
-    """Check the cu-crosswind fixture on either side of the orbital blend."""
+def check_cumulus_drift(folder: Path, panels: Path, streets: bool = False) -> int:
+    """Check the crosswind fixtures on either side of the orbital blend."""
     # The synthetic column has -12 m/s east and +15 m/s north. The camera
     # looks down, north is up and the layer spans 100 m per display pixel.
     # Angular advection uses the source Earth radius even on Kerbin.
@@ -83,9 +83,21 @@ def check_cumulus_drift(folder: Path, panels: Path) -> int:
     ticks = (0, 24, 48, 72, 96, 104)
     rows = []
     failed = False
+    if streets:
+        from check_sampling import aligned_streets, street_axis
+
+        expected_axis = np.degrees(np.arctan2(-pixels_per_sec[1], pixels_per_sec[0]))
     print("km tick expectedXY cloudXY shadowXY (display pixels)")
     for km in (40, 55, 70):
         frames = [load_rgba(folder / f"drift-{km}-{t:02d}.rgba", 640, 360) for t in ticks]
+        if streets:
+            # A translating field can have the right speed but the wrong
+            # orientation. The fixed camera covers the same 36 km as --cu-climb.
+            for tick, img in zip(ticks, frames):
+                axis, strength = street_axis(img[..., 0] > 120)
+                if not aligned_streets(axis, strength, expected_axis):
+                    print(f"FAIL {km} km tick {tick} rows {axis:.1f}° concentration {strength:.2f}")
+                    failed = True
         rows.append((f"{km} km", [img[76:280, 165:401] for img in frames]))
         # Isolate the sunlit cloud and its visible shadow on the test ocean.
         # Reject blank channels explicitly because ncc_shift treats two
@@ -106,7 +118,8 @@ def check_cumulus_drift(folder: Path, panels: Path) -> int:
                           f"expected {expected.round(2)} correlation {score:.2f}")
                     failed = True
             print(km, tick, expected.round(2), *(v.round(2) for v in offsets))
-    panel(panels / "cumulus-drift.png", "Cumulus and ground shadows",
+    name, title = ("streets", "Cloud streets") if streets else ("cumulus", "Cumulus")
+    panel(panels / f"{name}-drift.png", f"{title} and ground shadows",
           "Kerbin   /   1:1 crops   /   Wind toward the upper left   /   Last column after eight frozen ticks",
           ["0 s", "144 s", "288 s", "432 s", "576 s", "Hold"], rows)
     return int(failed)
@@ -117,14 +130,17 @@ def main() -> int:
     ap.add_argument("--dir", type=Path, required=True)
     ap.add_argument("--log", type=Path, default=None)
     ap.add_argument("--panels", type=Path, default=None)
-    ap.add_argument("--cu-drift", action="store_true", help="check 640x360 Kerbin cu-crosswind frames")
+    drift = ap.add_mutually_exclusive_group()
+    drift.add_argument("--cu-drift", action="store_true", help="check 640x360 Kerbin cu-crosswind frames")
+    drift.add_argument("--streets-drift", action="store_true",
+                       help="check alignment and motion of 640x360 Kerbin streets-crosswind frames")
     args = ap.parse_args()
 
     out_dir = args.dir
     panels = args.panels or (out_dir.parent / "panel")
     panels.mkdir(parents=True, exist_ok=True)
-    if args.cu_drift:
-        return check_cumulus_drift(out_dir, panels)
+    if args.cu_drift or args.streets_drift:
+        return check_cumulus_drift(out_dir, panels, args.streets_drift)
 
     winds: dict[str, tuple[float, float, float, float]] = {}
     if args.log and args.log.is_file():

@@ -1,4 +1,4 @@
-"""Write uniform ASVR v2 scenes on CPU. Rendering requires explicit --render."""
+"""Write controlled ASVR v2 scenes on CPU. Rendering requires explicit --render."""
 import argparse
 from itertools import product
 from pathlib import Path
@@ -45,6 +45,7 @@ CASES = {
     "streets-n": column(.54, street=1, liquid=27, wind=(0, 9)),
     "streets-se": column(.54, street=1, liquid=27, wind=(9, -9)),
     "streets-calm": column(.54, street=1, liquid=27, wind=(0, 0)),
+    "streets-crosswind": column(.54, street=1, liquid=27, wind=(-12, 15)),
     "cumulus": column(.54, liquid=27),
     "cu-crosswind": column(.54, liquid=27, wind=(-12, 15)),
     "cu-thin": column(.54, liquid=6),
@@ -65,16 +66,28 @@ CASES = {
     "dry-control": column(.69, .78, base=420, top=2000, liquid=82, ice=16),
     "rain-shield": column(.69, .78, base=420, top=2000, rain=1, liquid=82, ice=16),
     "towers": column(1, connected=1, cape=.95, liquid=103, ice=60),
+    "tower-deck": column(.78, closed=1, base=600, top=1210, liquid=15),
 }
 
 
 def write_scene(name, values):
     # Two identical frames exercise normal replay blending, with no tracked
     # cyclone records or optical flow. Winds still provide shear and direction.
-    maps = {k: [np.full((90, 180), c, np.float32) for c in channels]
+    width, height = (1440, 720) if name == "tower-deck" else (180, 90)
+    maps = {k: [np.full((height, width), c, np.float32) for c in channels]
             for k, channels in values.items()}
+    if name == "tower-deck":
+        # At UT 0 the nearest Kerbin storm tile is centred ~25 km NE.
+        # Only its source is convective. The flanks extend over stable
+        # weather, where skipping on local stability would clip the tower.
+        lon = (np.arange(width) + .5) * 360/width - 180
+        lat = 90 - (np.arange(height) + .5) * 180/height
+        core = (lon[None, :] - 1.81)**2 + (lat[:, None] - 1.52)**2 < .225**2
+        for key, channels in maps.items():
+            for channel, value in zip(channels, CASES["towers"][key]):
+                channel[core] = value
     path = OUT / (name + ".asvr")
-    sizes = {k: (180, 90) for k in maps}
+    sizes = {k: (width, height) for k in maps}
     asvr_pack.write_asvr_v2(path, sizes, [maps, maps], [[], []], 21600, True, "zlib")
     return path
 
@@ -91,7 +104,8 @@ def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, 
             folder /= f"{label}-{value:g}" if isinstance(value, float) else f"{label}-{value}"
             controls.extend([option, str(value)])
     folder.mkdir(exist_ok=True, parents=True)
-    mode = "--single-cu" if single else "--towers-only" if name == "towers" else "--isolated"
+    modes = {"towers": "--towers-only", "tower-deck": "--tower-deck"}
+    mode = "--single-cu" if single else modes.get(name, "--isolated")
     size = (1536, 960) if single else (1280, 720)
     cmd = [exe, path, name, mode,
            "--shader-cache", ROOT / ".build/shader_cache", "--out-dir", folder,
@@ -118,6 +132,8 @@ def render(exe, path, body, closure, edge_strength=None, seed=None, lobes=None, 
         poses = ["front", "quarter", "profile", "back", "reverse", "top", "down", "up"]
     if name == "towers":
         poses.extend(f"cell{i:02d}" for i in range(12))
+    if name == "tower-deck":
+        poses = ["flank", "wide", "high"]
     for pose in poses:
         raw = (folder / (pose + ".rgba")).read_bytes()
         Image.frombytes("RGBA", size, raw).convert("RGB").save(folder / (pose + ".png"))
@@ -142,6 +158,8 @@ if __name__ == "__main__":
                         help="single-cu rim strength from 0 (soft) to 1 (sharp), repeat to compare")
     args = parser.parse_args()
     args.render = args.render or args.software
+    if args.render and args.body == "rss" and args.case and "tower-deck" in args.case:
+        parser.error("tower-deck uses Kerbin storm tile coordinates")
     if args.cu_seed or args.edge_strength or args.cu_lobes or args.cu_density:
         if not args.render or not args.case or not all(x.startswith("single-cu") for x in args.case):
             parser.error("cumulus controls require --render and single-cu cases")
@@ -158,6 +176,8 @@ if __name__ == "__main__":
         print(path.name, flush=True)
         if args.render:
             for body in (["kerbin", "rss"] if args.body == "both" else [args.body]):
+                if name == "tower-deck" and body != "kerbin":
+                    continue
                 for strength in ([0, .6, 1] if name == "closed" else [None]):
                     for controls in product(args.edge_strength or [None], args.cu_seed or [None],
                                             args.cu_lobes or [None], args.cu_density or [None]):

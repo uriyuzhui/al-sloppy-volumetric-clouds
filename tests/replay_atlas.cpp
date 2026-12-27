@@ -327,7 +327,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
-    bool stormView = false;
+    bool stormView = false, towerDeck = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -351,6 +351,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
+        else if (!strcmp(argv[ai], "--tower-deck")) { morphology = isolated = towerDeck = true; }
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
         else if (!strcmp(argv[ai], "--cu-field")) { morphology = isolated = cuField = true; }
         else if (!strcmp(argv[ai], "--cu-replay")) { morphology = cuReplay = true; }
@@ -428,6 +429,7 @@ int main(int argc, char** argv) {
 
     Harness H;
     EXPECT(edgeStrength<0 || singleCu);
+    EXPECT(!towerDeck || (kerbin && !singleCu && !towersOnly && !stormView && !cuField));
     EXPECT(!cuField || (!singleCu && !towersOnly));
     EXPECT(singleCu || (!cuSeed && !cuLobes && !cuDensity));
     EXPECT(!cuReplay || (kerbin && !isolated && !stormView));
@@ -666,6 +668,18 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (isolated) {
+            if (towerDeck) {
+                // Cross the front and back edges of a narrow convective
+                // source. Keep the stable layer visible underneath it.
+                View boundary[]={{"flank",2400,3,50,16},{"wide",7800,-12,48,16},
+                                 {"high",16000,-35,52,16}};
+                for (auto v:boundary) {
+                    H.frameId += 10;
+                    snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
+                    EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,v.settle,out,&ms,nullptr,true));
+                }
+                return 0;
+            }
             View isolatedViews[]={{"base",300,12,50,16},{"side",1900,1,150,16},
                 {"bank",4500,-15,50,16},{"summit",kerbin?6800.f:9000.f,-4,kerbin?80.f:150.f,16},
                 {"overhead",15000,-62,210,16},{"ice",3200,55,75,16}};

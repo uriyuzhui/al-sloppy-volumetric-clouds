@@ -87,6 +87,12 @@ def street_axis(mask):
     return np.angle(moment, deg=True)/2, abs(moment)
 
 
+def aligned_streets(axis, strength, expected_deg):
+    """Common tolerance for the fixed-footprint climb and drift cameras."""
+    error = abs((axis - expected_deg + 90) % 180 - 90)
+    return error <= 12 and strength >= .45
+
+
 def cumulus_climb(folder, street_deg=None):
     """Track apparent cloud area and overlap across the fixed-footprint climb."""
     from PIL import Image
@@ -108,8 +114,7 @@ def cumulus_climb(folder, street_deg=None):
         if street_deg is not None:
             axis, strength = street_axis(mask)
             stats = f'{axis:.2f} {strength:.2f}'
-            error = abs((axis - street_deg + 90) % 180 - 90)
-            if error > 12 or strength < .45:
+            if not aligned_streets(axis, strength, street_deg):
                 failed.append(altitude)
         print(altitude, '%.2f %.2f' % (100 * mask.mean(), overlap), stats)
     if failed:
