@@ -1,0 +1,19 @@
+# Installation
+
+ASVC runs on **64-bit Windows with Direct3D 11** and has been tested on **KSP 1.12.5**. Stock Kerbin needs no other mods. On RSS, ModuleManager selects Earth automatically.
+
+1. Close KSP. If you’re upgrading, back up your ASVC settings.
+2. Download the **ASVC release ZIP** from [Releases](https://github.com/uriyuzhui/al-sloppy-volumetric-clouds/releases). GitHub’s source archives omit the weather data.
+3. Extract the ZIP and merge its `GameData` folder into your KSP folder. Check for `GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll`. If you see `GameData/GameData`, move the contents of the inner folder up one level.
+
+## Weather replay
+
+If the package includes weather, you’re ready to launch.
+
+For releases with a separate weather download, place the ASVR v2 file at `GameData/AlSloppyVolumetricClouds/PluginData/earth.bin`. In that same folder, set `earthWeather = 1` in `home.cfg` for Kerbin or `rss.cfg` for Earth.
+
+## Check your installation
+
+Start a flight on Kerbin or Earth. Press **Alt+C** to toggle clouds. Open **SLOP** on the toolbar and look for `era5-replay` in the renderer status. Enable **Show regional cloud cover** to see the weather map, then switch it off to return to the clouds.
+
+[Contents](0_introduction.md) · [Implementation →](2_implementation.md)

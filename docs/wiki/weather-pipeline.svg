@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="488" viewBox="0 0 1200 488" role="img" aria-labelledby="title desc">
+  <title id="title">From ERA5 to the cloud image</title>
+  <desc id="desc">The annual loop packs 1440 by 721 ERA5 cloud cover into 360 by 180 maps. The GPU generates two orbital atlases up to 8192 by 4096. Orbit draws three layers. Flight filters the same opacity masks over 12 kilometres to place local cloud banks.</desc>
+  <defs>
+    <style>
+      text { font-family: "Segoe UI", Arial, sans-serif; font-size: 19px; fill: #37546c }
+      .head { font-size: 23px; font-weight: 700; fill: #112f49 }
+      .tag { font-size: 16px; font-weight: 700; letter-spacing: 2px; fill: #376686 }
+      .dim { font-size: 22px; font-weight: 600; fill: #12334f }
+      .flow { fill: none; stroke: #355976; stroke-width: 2.5; marker-end: url(#tip) }
+    </style>
+    <marker id="tip" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0 7 4 0 8 2 4Z" fill="#355976"/>
+    </marker>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <path d="M18 0H0V18" fill="none" stroke="#133c59" stroke-opacity=".33" stroke-width="1.3"/>
+    </pattern>
+    <g id="field">
+      <rect width="180" height="90" rx="2" fill="currentColor" stroke="#245877" stroke-width="1.6"/>
+      <path fill="white" opacity=".92" d="M2 31C15 9 51 7 65 18S89 36 110 23 154 2 178 15C144 12 134 19 118 33S80 45 61 30 22 16 2 31 M3 72Q15 42 44 56T92 65C114 54 125 37 149 42Q168 44 177 62C149 43 137 49 122 62S76 84 48 68 17 66 3 72"/>
+      <path fill="none" stroke="white" stroke-width="3" opacity=".75" d="M8 38Q30 17 59 36T109 39M4 79Q20 65 37 75M112 76Q142 51 174 70"/>
+      <rect width="180" height="90" fill="url(#grid)"/>
+    </g>
+    <g id="hemisphere">
+      <circle r="42" fill="#ebf6fc" stroke="#295a77" stroke-width="1.2"/>
+      <path d="M-40 11Q0-9 40 11M-40-11Q0-31 40-11M-40 10Q0 35 40 10M0-42C-31-16-31 16 0 42C31 16 31-16 0-42M0-42V42" stroke="#b2d4df" stroke-width="1" fill="none"/>
+      <path d="M-39-12C-16-39 2 6 36-20C2 21-15-28-39-12M-39 10C-20-2 4 29 22 7C10 35-14 10-39 10M7-32C14-36 25-25 13-22C19-25 12-32 7-29C-3-19 30-25 27-11C18-19-13-19 7-32" fill="#18828a"/>
+      <path d="M-34-18Q-25-27-4-13T33-25M-37 17Q-29 11-11 19T15 24M-3 35Q2 28 18 28" stroke="#4ca0a7" stroke-width="2.5" fill="none"/>
+    </g>
+    <linearGradient id="ocean" x2="0" y2="1">
+      <stop stop-color="#4999c7"/><stop offset="1" stop-color="#1a4e74"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#4795c7"/><stop offset="1" stop-color="#e3f6fc"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="154" height="90" rx="6"/></clipPath>
+  </defs>
+
+  <rect width="1200" height="488" rx="12" fill="#f7fafc"/>
+  <path d="M24 53H462M493 53H1176" stroke="#b5cbd8" stroke-width="2"/>
+  <text class="tag" x="25" y="36">OFFLINE</text>
+  <text class="tag" x="493" y="36">IN GAME</text>
+  <text x="1176" y="36" text-anchor="end">Annual weather replay</text>
+
+  <g text-anchor="middle">
+    <text class="head" x="133" y="97">ERA5 snapshots</text>
+    <text class="head" x="371" y="97">Annual loop</text>
+    <text class="head" x="616" y="97">Orbital atlas</text>
+    <g transform="translate(24 181) skewY(-9)">
+      <use xlink:href="#field" x="37" y="-32" color="#deeaf5"/>
+      <use xlink:href="#field" x="19" y="-16" color="#afcfeb"/>
+      <use xlink:href="#field" color="#609ec8"/>
+    </g>
+    <text class="dim" x="133" y="313">1440 × 721</text>
+    <text x="133" y="344">Cloud cover</text>
+    <text x="133" y="372">Every 6 hours</text>
+
+    <g transform="translate(289 201) skewY(-9) scale(.66)">
+      <use xlink:href="#field" x="66" y="-60" color="#cee2f5"/>
+      <use xlink:href="#field" x="44" y="-40" color="#afcfeb"/>
+      <use xlink:href="#field" x="22" y="-20" color="#92c5e5"/>
+      <use xlink:href="#field" color="#609ec8"/>
+    </g>
+    <path class="flow" d="M326 159C313 128 415 105 418 136" style="stroke-width:2"/>
+    <text class="dim" x="371" y="313">360 × 180</text>
+    <text x="371" y="344">Cover and type</text>
+    <text x="371" y="372">1460 frames</text>
+
+    <g transform="translate(493 176) skewY(-9)">
+      <rect x="39" y="-33" width="208" height="104" rx="3" fill="#f2ce84" stroke="#866438" stroke-width="1.7"/>
+      <rect x="26" y="-22" width="208" height="104" rx="3" fill="#92bfdf" stroke="#245877" stroke-width="1.7"/>
+      <rect x="13" y="-11" width="208" height="104" rx="3" fill="#89d2bf" stroke="#236e70" stroke-width="1.7"/>
+      <rect width="208" height="104" rx="3" fill="#b4e2e0" stroke="#236e70" stroke-width="1.7"/>
+      <use xlink:href="#hemisphere" transform="translate(53 52)"/>
+      <use xlink:href="#hemisphere" transform="translate(155 52) rotate(142)"/>
+    </g>
+    <text class="dim" x="616" y="313">Up to 8192 × 4096</text>
+    <text x="616" y="344">Low, mid and high masks</text>
+    <text x="616" y="372">+ cloud-top relief</text>
+  </g>
+  <path class="flow" d="M242 206H281"/>
+  <path class="flow" d="M440 206H485"/>
+  <path class="flow" d="M745 206H798V144H862"/>
+  <path d="M798 206V254" stroke="#355976" stroke-width="2.5"/>
+  <circle cx="798" cy="206" r="4.5" fill="#355976"/>
+  <rect x="740" y="248" width="116" height="62" rx="8" fill="#dcf2ef" stroke="#308583" stroke-width="1.5"/>
+  <g text-anchor="middle" font-weight="600">
+    <text x="798" y="273">12 km</text>
+    <text x="798" y="296">mask filter</text>
+  </g>
+  <path class="flow" d="M798 310V336H862"/>
+
+  <g transform="translate(872 99)" clip-path="url(#frame)">
+    <rect width="154" height="90" fill="#102c49"/>
+    <circle cx="23" cy="22" r="1.6" fill="white"/><circle cx="118" cy="10" r="1.3" fill="white"/>
+    <circle cx="110" cy="184" r="160" fill="url(#ocean)" stroke="#82d3ee" stroke-width="5"/>
+    <path d="M7 81Q54 22 151 42Q84 39 56 59T7 81 M70 90C76 74 93 60 119 61Q138 62 149 77Q121 57 97 76L88 90" fill="#f5fcff"/>
+    <path d="M31 84Q78 45 153 51M108 80Q120 72 132 80" stroke="#cdf0f9" fill="none" stroke-width="4"/>
+  </g>
+  <text class="head" x="1042" y="122">Orbit</text>
+  <text x="1042" y="153">Three shells</text>
+  <text x="1042" y="185">Layer shadows</text>
+
+  <g transform="translate(872 291)" clip-path="url(#frame)">
+    <rect width="154" height="90" fill="url(#sky)"/>
+    <path d="M0 53Q26 45 61 57T154 52V90H0" fill="#6da2ba"/>
+    <path d="M0 41Q14 27 27 43Q39 43 42 51H0M110 51Q119 38 130 41Q140 30 154 36V52Z" fill="#e6f6fc"/>
+    <path d="M14 75Q12 55 35 55C33 42 41 31 55 32C71 4 106 17 107 41Q122 44 120 56Q144 57 141 75Z" fill="white"/>
+    <path d="M14 75Q25 55 47 65Q67 43 87 57Q106 50 119 63Q136 58 141 75Q75 85 14 75" fill="#c8deef"/>
+    <path d="M0 82L68 49" stroke="#b65f13" stroke-width="2"/>
+    <path d="M30 67L68 49" stroke="#b65f13" stroke-width="6" stroke-dasharray="2 8"/>
+  </g>
+  <text class="head" x="1042" y="314">Flight</text>
+  <text x="1042" y="345">3D volume</text>
+  <text x="1042" y="377">Local billows</text>
+  <path d="M24 410H1176" stroke="#b5cbd8" stroke-width="1.5"/>
+  <text x="600" y="455" text-anchor="middle">The GPU blends two atlases 15 minutes apart. Their opacity masks guide where local clouds form.</text>
+</svg>
