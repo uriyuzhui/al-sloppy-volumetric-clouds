@@ -100,7 +100,10 @@ def check_cumulus_drift(folder: Path, panels: Path, kind: str) -> int:
         from check_sampling import aligned_streets, street_axis
 
         expected_axis = np.degrees(np.arctan2(-pixels_per_sec[1], pixels_per_sec[0]))
-    print("km tick expectedXY cloudXY shadowXY (display pixels)")
+    # The closed sheet hides the ocean. Track the moving relief alone.
+    shadow_visible = kind != "closed"
+    columns = "cloudXY shadowXY" if shadow_visible else "cloudXY"
+    print("km tick expectedXY", columns, "(display pixels)")
     for km in (40, 55, 70):
         frames = [load_rgba(folder / f"drift-{km}-{t:02d}.rgba", 640, 360) for t in ticks]
         if kind == "streets":
@@ -116,11 +119,14 @@ def check_cumulus_drift(folder: Path, panels: Path, kind: str) -> int:
         # Reject blank channels explicitly because ncc_shift treats two
         # constant images as a perfect match at zero displacement.
         cloud = [np.maximum(img[..., 0].astype(float) - 85, 0) for img in frames]
-        shade = [np.maximum(59 - img[..., 2].astype(float), 0) for img in frames]
+        channels = [("cloud", cloud)]
+        if shadow_visible:
+            channels.append(("shadow", [np.maximum(59 - img[..., 2].astype(float), 0)
+                                        for img in frames]))
         for i, tick in enumerate(ticks[1:], 1):
             expected = pixels_per_sec * (6 * min(96, tick))
             offsets = []
-            for name, masks in (("cloud", cloud), ("shadow", shade)):
+            for name, masks in channels:
                 dx, dy, _, _ = ncc_shift(masks[0], masks[i], 16, 16)
                 score = overlap_ncc(masks[0], masks[i], dx, dy)
                 offset = np.array([dx, dy])
@@ -131,8 +137,11 @@ def check_cumulus_drift(folder: Path, panels: Path, kind: str) -> int:
                           f"expected {expected.round(2)} correlation {score:.2f}")
                     failed = True
             print(km, tick, expected.round(2), *(v.round(2) for v in offsets))
-    title = {"streets": "Cloud streets", "open": "Open cells", "cumulus": "Cumulus"}[kind]
-    panel(panels / f"{kind}-drift.png", f"{title} and ground shadows",
+    title = {"streets": "Cloud streets", "open": "Open cells", "cumulus": "Cumulus",
+             "closed": "Closed deck relief"}[kind]
+    if shadow_visible:
+        title += " and ground shadows"
+    panel(panels / f"{kind}-drift.png", title,
           "Kerbin   /   1:1 crops   /   Wind toward the upper left   /   Last column after eight frozen ticks",
           ["0 s", "144 s", "288 s", "432 s", "576 s", "Hold"], rows)
     return int(failed)
@@ -148,6 +157,8 @@ def main() -> int:
                        help="check 640x360 Kerbin cu-crosswind frames")
     drift.add_argument("--open-drift", dest="drift", action="store_const", const="open",
                        help="check 640x360 Kerbin open-crosswind frames")
+    drift.add_argument("--closed-drift", dest="drift", action="store_const", const="closed",
+                       help="check relief motion in 640x360 Kerbin closed-crosswind frames")
     drift.add_argument("--streets-drift", dest="drift", action="store_const", const="streets",
                        help="check alignment and motion of 640x360 Kerbin streets-crosswind frames")
     args = ap.parse_args()

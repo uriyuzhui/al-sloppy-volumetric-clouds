@@ -39,6 +39,8 @@ def thermal(top=2450, liquid=32, wind=(0, 0), upper=(0, 0)):
 CASES = {
     "clear": column(),
     "closed": column(.94, closed=1, base=450, top=1350, liquid=55),
+    "closed-crosswind": column(.94, closed=1, base=450, top=1350, liquid=55, wind=(-12, 15)),
+    "closed-margin": column(.63, closed=.82, open_cell=.12, base=450, top=1350, liquid=55),
     "open": column(.54, open_cell=1, liquid=27),
     "open-crosswind": column(.54, open_cell=1, liquid=27, wind=(-12, 15)),
     "open-mixed": column(.54, closed=.08, open_cell=.48, street=.22, liquid=27),

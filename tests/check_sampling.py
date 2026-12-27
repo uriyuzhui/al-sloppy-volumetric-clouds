@@ -108,15 +108,17 @@ def clear_centres(mask):
     return area[area > 4]
 
 
-def cumulus_climb(folder, street_deg=None, open_cells=False):
+def cumulus_climb(folder, street_deg=None, open_cells=False, closed_deck=None):
     """Track apparent cloud area and overlap across the fixed-footprint climb."""
     from PIL import Image
     print(folder, 'altitude_m bright_pct overlap_with_40km_pct',
           'row_deg concentration' if street_deg is not None else
-          'centres clear_km2' if open_cells else '')
+          'centres clear_km2' if open_cells else
+          'connected_pct p90_minus_p10 correlation' if closed_deck else '')
     failed = []
     baseline = np.memmap(folder / 'climb-40000.rgba', dtype='u1', mode='r')
-    baseline = baseline.reshape(540, 960, 4)[:, :, 0] > 120
+    reference = baseline.reshape(540, 960, 4)[:, :, 0]
+    baseline = reference > 120
     for altitude in (30000, 40000, 47500, 55000, 62500, 70000, 90000):
         path = folder / f'climb-{altitude}.rgba'
         data = np.fromfile(path, dtype='u1').reshape(540, 960, 4)
@@ -140,7 +142,24 @@ def cumulus_climb(folder, street_deg=None, open_cells=False):
             if not (.10 < mask.mean() < .60 and overlap >= 60 and
                     len(areas) >= 2 and areas.sum() >= 35):
                 failed.append(altitude)
+        if closed_deck:
+            # Almost identical binary masks can still hide a complete
+            # change of pattern. Track the shading in the same footprint.
+            components, _ = label(mask)
+            largest = np.bincount(components.ravel())[1:].max(initial=0) / mask.size
+            red = data[:, :, 0]
+            spread = np.ptp(np.percentile(red, [10, 90]))
+            corr = (np.corrcoef(reference.ravel(), red.ravel())[0, 1]
+                    if spread and np.ptp(reference) else 0)
+            stats = f'{100 * largest:.2f} {spread:.1f} {corr:.3f}'
+            # A thinner margin must retain appreciable openings.
+            bounds = (.96, 1) if closed_deck == 'closed' else (.80, .97)
+            if not (bounds[0] <= largest and mask.mean() <= bounds[1] and
+                    spread >= 20 and corr >= .50):
+                failed.append(altitude)
         print(altitude, '%.2f %.2f' % (100 * mask.mean(), overlap), stats)
+    if failed and closed_deck:
+        raise SystemExit(f'Unexpected {closed_deck} extent or shading at {failed} m')
     if failed and open_cells:
         raise SystemExit(f'Missing open cells or poor flight/orbit overlap at {failed} m')
     if failed:
@@ -163,7 +182,11 @@ def main():
                        help='check isolated --cu-climb rows against this angle north of east')
     shape.add_argument('--open-cells', action='store_true',
                        help='check clear centres in the isolated open --cu-climb fixture')
+    shape.add_argument('--closed-deck', choices=('closed', 'closed-margin'),
+                       help='check connected area and relief for this --cu-climb fixture')
     args = ap.parse_args()
+    if args.closed_deck and not args.cu_climb:
+        ap.error('--closed-deck requires --cu-climb')
     if args.open_cells and not args.cu_climb:
         ap.error('--open-cells requires --cu-climb')
     if args.street_deg is not None and (not args.cu_climb or not np.isfinite(args.street_deg)):
@@ -171,7 +194,7 @@ def main():
     if args.cu_climb:
         if args.reference:
             cumulus_climb(args.reference)
-        cumulus_climb(args.captures, args.street_deg, args.open_cells)
+        cumulus_climb(args.captures, args.street_deg, args.open_cells, args.closed_deck)
         return
     if args.cu_replay or args.cu_field:
         if args.reference:
