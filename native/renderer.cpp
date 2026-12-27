@@ -442,6 +442,13 @@ struct Renderer {
     Ref<ID3D11PixelShader> buildMasks;
     // Allocate the third slot on demand for time warp lookahead.
     Target atlas[3], preview;
+    // Low-flight coverage must not change with the global warp LOD.
+    struct FlightWindow {
+        Target map;
+        int64_t tick=INT64_MIN;
+        float origin[4]={};
+    } windows[2];
+    bool warpMasks=false;
     int readyStrips[3]={};
     int64_t epoch[3]={INT64_MIN,INT64_MIN,INT64_MIN};
     int64_t readyBucket=INT64_MIN;
@@ -466,6 +473,8 @@ struct Renderer {
     D3D11_TEXTURE2D_DESC last = {};
     void resetHistory() {
         age=0;
+        warpMasks=false;
+        windows[0].tick=windows[1].tick=INT64_MIN;
         epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
         readyBucket=INT64_MIN;
         previewEpoch=INT64_MIN;
@@ -578,6 +587,8 @@ struct Renderer {
             provider->schedule={};
             provider->detailReady=false;
         }
+        warpMasks=false;
+        windows[0].tick=windows[1].tick=INT64_MIN;
         epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
         readyBucket=INT64_MIN;
         previewEpoch=INT64_MIN;
@@ -727,13 +738,53 @@ struct Renderer {
         return true;
     }
 
+    // Reproduce the full-resolution pair for the 12 km low/mid filters.
+    // Both disks are needed at the equator. The 0.041-radian patch, wind
+    // displacement and bilinear mip taps fit inside each 256-texel window.
+    bool bindFlightWindows(Params& mask, double time, const float axes[3][4], GeographyBuffer live) {
+        float gn[3]={};
+        float r=sqrtf(mask.camera[0]*mask.camera[0]+mask.camera[1]*mask.camera[1]+mask.camera[2]*mask.camera[2]);
+        for (int i=0;i<3;i++)
+            for (int j=0;j<3;j++) gn[i]+=axes[i][j]*mask.camera[j]/r;
+        // oldCamera is unused by the bake and mask passes. Snap the
+        // origins to whole mip blocks so moving the patch preserves detail.
+        for (int i=0;i<2;i++) {
+            float scale=.46f*4096/sqrtf(fmaxf(.5f,1+(i ? -gn[1] : gn[1])));
+            mask.oldCamera[2*i]=2048+4096*i+32*roundf(gn[0]*scale/32)-128;
+            mask.oldCamera[2*i+1]=2048+32*roundf(gn[2]*scale/32)-128;
+        }
+        int64_t tick=(int64_t)floor(time/900.);
+        ID3D11ShaderResourceView* pair[2];
+        for (int i=0;i<2;i++) {
+            FlightWindow& w=windows[(tick+i)&1];
+            if (w.tick!=tick+i || memcmp(w.origin,mask.oldCamera,sizeof w.origin)) {
+                double ut=(tick+i)*900.;
+                float t=float(fmod(ut,86400.));
+                if (t<0) t+=86400;
+                float adv[4]={t,t,900,0};
+                if (!earth->bindReplayEpoch(ctx.p,ut,axes,adv) ||
+                    !bakeStrip(mask,w.map,256,0,1,2.f)) return false;
+                w.tick=tick+i;
+                memcpy(w.origin,mask.oldCamera,sizeof w.origin);
+            }
+            pair[i]=w.map.read.p;
+        }
+        live.replayAdvect[2]=900;
+        mask.orbit[1]=live.replayAdvect[3];
+        mask.orbit[2]=-1;
+        mask.orbit[3]=4096.f/1536.f;
+        earth->bindLiveReplay(ctx.p,live);
+        ctx->PSSetShaderResources(8,2,pair);
+        return true;
+    }
+
     // Bake and cache either a single 16384x8192 atlas (static ASVR v1) or a
     // flow-warped pair up to 8192x4096 each (dynamic ASVR v2).
     // Never writes into a slot currently bound for display, and pins BlendReplay
     // to each epoch's exact UT so strips 0..N-1 never skew across time.
     int replayAtlasSize = 8192;
     bool prepareReplayAtlas(Params& p, double time, const float axes[3][4], GeographyBuffer& liveGb,
-                            int warpDivisor) {
+                            int warpDivisor, ID3D11ShaderResourceView* maps[2]) {
         if (earth->replayV2) {
             const double epochSec = 900.0;
             // Orbit selects texture size by KSP rate. Actual weather seconds
@@ -889,7 +940,8 @@ struct Renderer {
 
             double liveMod = fmod(time, 86400.0);
             if (liveMod < 0.0) liveMod += 86400.0;
-            ID3D11ShaderResourceView* maps[2];
+            if (warpSize) warpMasks=true;
+            else if (curReady && nxtReady && nxtMix==1.f) warpMasks=false;
             if (curReady && nxtReady) {
                 if (nxtMixTick != tick1) {
                     nxtMixTick = tick1;
@@ -964,7 +1016,6 @@ struct Renderer {
             }
             if (readyStrips[0] >= replayStrips) readyBucket = targetEpoch;
         }
-        ID3D11ShaderResourceView* maps[2];
         if (readyStrips[0] < replayStrips) {
             if (previewEpoch != targetEpoch) {
                 if (!bakeStrip(bp,preview,1024,0,1,0.f)) return false;
@@ -1461,6 +1512,7 @@ struct Renderer {
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
         bool reuse=stillFrames==12;
         float priorMix=nxtMix;
+        ID3D11ShaderResourceView* replayMaps[2]={};
         ASVC_STAMP(7); // Live weather ready, before replay atlas updates.
 #ifdef ASVC_PROFILE
         if (profilePass==ProfilePass::FlightOnly || profilePass==ProfilePass::Muted) {
@@ -1470,7 +1522,7 @@ struct Renderer {
         // Ensure the replay atlas is baked/bound for both orbit and distantDeck() in flight (skip on paused reuse).
         if (request && earth->replayMode) {
             if (!reuse) {
-                prepareReplayAtlas(p, request->time, request->axes, liveGb,orbital ? warpDivisor : 0);
+                prepareReplayAtlas(p, request->time, request->axes, liveGb,orbital ? warpDivisor : 0,replayMaps);
                 // Reset pause convergence if the background atlas bake just swapped buffers or finished.
                 if (still && (p.orbit[1]!=previous.orbit[1] || p.orbit[3]!=previous.orbit[3])) stillFrames=0;
             } else {
@@ -1648,14 +1700,21 @@ struct Renderer {
 #endif
         if (cacheMasks && (regionTex.read.p || regionTex.create(device.p,512,512,DXGI_FORMAT_R16G16_UNORM))) {
             p.replayShells[3]=.041f;
+            Params mask=p;
+            bool windowed=warpMasks && bindFlightWindows(mask,request->time,request->axes,liveGb);
+            if (warpMasks && !windowed) earth->bindLiveReplay(ctx.p,liveGb);
             D3D11_VIEWPORT patch={0,0,512,512,0,1};
             ctx->RSSetViewports(1,&patch);
-            ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+            ctx->UpdateSubresource(constants.p,0,nullptr,windowed ? &mask : &p,0,0);
             ctx->OMSetRenderTargets(1,&regionTex.write.p,nullptr);
             ctx->PSSetShader(buildMasks.p,nullptr,0);
             ctx->Draw(3,0);
             ctx->OMSetRenderTargets(0,nullptr,nullptr);
             ctx->PSSetShaderResources(26,1,&regionTex.read.p);
+            if (windowed) {
+                earth->bindLiveReplay(ctx.p,liveGb);
+                ctx->PSSetShaderResources(8,2,replayMaps);
+            }
         }
         ASVC_STAMP(0);
         ASVC_STAMP(5);

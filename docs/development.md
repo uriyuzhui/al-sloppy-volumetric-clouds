@@ -610,6 +610,7 @@ without changing the profile or the existing diagnostic numbers.
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr layers --semantics --shader-cache .build/shader_cache
 python tests/check_semantics.py .build/runs/layers/replay
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr warp --warp --shader-cache .build/shader_cache
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr flight-warp --flight-warp --shader-cache .build/shader_cache
 ```
 
 The warp harness preloads both maps and simulates fixed frame intervals at
@@ -622,6 +623,22 @@ using KSP's current rate. Replay carries it in the negated lower integration
 bound (`frame[20]`). The native renderer restores the bound before rendering.
 Flight and untagged clients retain the 8 and 80 weather seconds per draw
 thresholds for 2048x1024 and 1024x512 maps.
+
+Below 30 km the cached low and middle flight masks need consistent
+12 km filtering across map changes. When warp reduces the global map,
+two small windows per epoch retain the full 8192×4096 sampling grid.
+Each window covers 256×256 texels of one Lambert disk. The two epochs
+advance with weather time, even while the global map is rebuilding.
+Once both normal maps are available at their full blend weight, the
+mask pass uses them again. The orbital and distant cloud passes keep
+using the global maps throughout.
+
+`--flight-warp` exercises 1,000× at 30 FPS over the Cape at 9.34 km,
+then 1× at 50 FPS. Inspect the foreground through frames 46–50 and
+165–200, and compare against frame 470. A separate fixed-time check
+compares the low and middle masks through recovery at the Cape, the
+equator and a southern latitude. The reported height and blend columns
+describe the global atlas, which can still change during recovery.
 
 Weather epochs remain 900 seconds apart. Fast orbit draws budget strips by
 the area of the two Lambert disks and the actual weather time step. A third
