@@ -323,6 +323,10 @@ namespace asvc
         void Start()
         {
             DontDestroyOnLoad(gameObject);
+            GameEvents.onHideUI.Add(HideUI);
+            GameEvents.onShowUI.Add(ShowUI);
+            GameEvents.OnMapExited.Add(ReleaseMapLock);
+            GameEvents.onGameSceneLoadRequested.Add(SceneChanging);
             try
             {
                 Startup startup=ShaderLoader.TakeStartup();
@@ -380,6 +384,7 @@ namespace asvc
 
         void OnDisable()
         {
+            ReleaseMapLock();
             screenshot = false;
             SetPausedRendering(false);
         }
@@ -401,6 +406,7 @@ namespace asvc
         void Update()
         {
             EnsureToolbar();
+            if (show) UpdateMapLock();
             if (startupError!=null) return;
             UpdateScreenshot();
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
@@ -458,7 +464,7 @@ namespace asvc
 
         ApplicationLauncherButton button;
         Texture2D icon;
-        bool show, semanticMap;
+        bool show, uiHidden, semanticMap;
         int rayView;
         Rect panel = new Rect(120,95,480,490);
         Vector2 scroll;
@@ -548,14 +554,53 @@ namespace asvc
                     statsFrames=Time.renderedFrameCount;
                     stats="Renderer   Sampling...";
                     show=true;
-                },delegate { show=false; },null,null,null,null,
+                },ClosePanel,null,null,null,null,
                 ApplicationLauncher.AppScenes.FLIGHT | ApplicationLauncher.AppScenes.MAPVIEW |
                 ApplicationLauncher.AppScenes.SPACECENTER | ApplicationLauncher.AppScenes.TRACKSTATION,icon);
         }
 
+        // F2 only suppresses presentation. Keep the launcher toggle, edits
+        // and diagnostic selections intact, and let F1 run normally.
+        void HideUI() { uiHidden=true; ReleaseMapLock(); }
+        void ShowUI() { uiHidden=false; }
+        float Diagnostics { get { return uiHidden ? 0 : profile.diagnostics; } }
+
+        const string MapLock = "ASVC.Settings.Map";
+        bool PanelVisible { get { return show && !uiHidden && button!=null; } }
+
+        void ReleaseMapLock() { InputLockManager.RemoveControlLock(MapLock); }
+
+        void UpdateMapLock()
+        {
+            // KSP map nodes check MAP_UI on pointer down and up, before
+            // IMGUI handles the click. Leave map toggling and flight controls alone.
+            bool over=false;
+            if (PanelVisible && Application.isFocused &&
+                (HighLogic.LoadedScene==GameScenes.TRACKSTATION ||
+                 (HighLogic.LoadedScene==GameScenes.FLIGHT && MapView.MapIsEnabled))) {
+                Vector3 mouse=Input.mousePosition;
+                over=panel.Contains(new Vector2(mouse.x,Screen.height-mouse.y));
+            }
+            if (over==(InputLockManager.GetControlLock(MapLock)!=ControlTypes.None)) return;
+            if (over) InputLockManager.SetControlLock(ControlTypes.MAP_UI,MapLock);
+            else ReleaseMapLock();
+        }
+
+        void ClosePanel()
+        {
+            show=false;
+            ReleaseMapLock();
+        }
+
+        void SceneChanging(GameScenes scene)
+        {
+            ClosePanel();
+            if (button!=null) button.SetFalse(false);
+        }
+
         void OnGUI()
         {
-            if (!show || button==null) return;
+            if (!PanelVisible) return;
             panel.height=Mathf.Min(665,Screen.height-20);
             panel.x=Mathf.Clamp(panel.x,0,Mathf.Max(0,Screen.width-panel.width));
             panel.y=Mathf.Clamp(panel.y,0,Mathf.Max(0,Screen.height-panel.height));
@@ -601,7 +646,7 @@ namespace asvc
                 SelectPreset(original[SettingsFile.Selection]);
             }
             if (GUILayout.Button("Apply (Reload)")) ReloadPanel();
-            if (GUILayout.Button("Close")) { show=false; button.SetFalse(false); }
+            if (GUILayout.Button("Close")) { ClosePanel(); button.SetFalse(false); }
             GUILayout.EndHorizontal();
             GUILayout.Box(stats, GUILayout.Width(450), GUILayout.Height(100));
             GUI.DragWindow(new Rect(0,0,panel.width,24));
@@ -959,7 +1004,7 @@ namespace asvc
 
         void CaptureExhaust(Camera cam)
         {
-            if (profile.diagnostics!=0) return;
+            if (Diagnostics!=0) return;
             if (cam.allowMSAA && QualitySettings.antiAliasing>1 &&
                 cam.actualRenderingPath!=RenderingPath.DeferredShading)
             {
@@ -1071,12 +1116,17 @@ namespace asvc
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
             SetWeather(scaled,hold);
+            if (!uiHidden) {
+                if (semanticMap) frame[27]=6;
+                else if (rayView!=0 && !scaled && scene==GameScenes.FLIGHT)
+                    frame[27]=7+rayView;
+            }
             CameraEvent drawStage = Stages[profile.stage];
             // Stock exhaust writes no depth. With MSAA the single-sample
             // replay textures cannot share camera depth, so let Unity draw
             // transparencies once against the original depth after clouds.
-            if (stockFlight && !moddedSky && profile.stage==0 && profile.diagnostics==0 &&
-                !semanticMap && rayView==0 && cam.actualRenderingPath==RenderingPath.Forward &&
+            if (stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
+                cam.actualRenderingPath==RenderingPath.Forward &&
                 cam.allowMSAA && QualitySettings.antiAliasing>1)
                 drawStage = CameraEvent.BeforeForwardAlpha;
             if (first || sequence == 0 || scaled != lastScaled || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
@@ -1105,11 +1155,6 @@ namespace asvc
                     + " longitude " + Math.Atan2(z,x)*180/Math.PI
                     + " weather offset " + profile.weatherLongitude + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
             }
-            // Session-only diagnostic. SetWeather restores the configured
-            // view each frame, including after switching to another body.
-            if (semanticMap) frame[27]=6;
-            else if (rayView!=0 && !scaled && scene==GameScenes.FLIGHT)
-                frame[27]=7+rayView;
             SubmitWeather(time,body.GetInstanceID(),TimeWarp.fetch == null ? 0f : TimeWarp.CurrentRate);
             bool overlays=scaled && profile.stage==0;
             Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
@@ -1123,7 +1168,7 @@ namespace asvc
             // the closure and horizon slots before the frame is submitted.
             frame[23]=profile.extinction;
             frame[24]=profile.scale;
-            frame[27]=profile.diagnostics;
+            frame[27]=Diagnostics;
             frame[29]=QualitySettings.activeColorSpace==ColorSpace.Linear ? 1 : 0;
             frame[30]=profile.haze;
             frame[32]=profile.shafts;
@@ -1356,7 +1401,7 @@ namespace asvc
             if (attached != null) Detach(attached);
             buffer.Clear();
             bool afterAlpha = flight && drawStage!=CameraEvent.AfterSkybox && drawStage!=CameraEvent.BeforeForwardAlpha;
-            if (afterAlpha && profile.diagnostics==0) PrepareFlare(cam);
+            if (afterAlpha && Diagnostics==0) PrepareFlare(cam);
             else ReleaseFlare();
             if (afterAlpha) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
@@ -1383,6 +1428,11 @@ namespace asvc
 
         void OnDestroy()
         {
+            GameEvents.onHideUI.Remove(HideUI);
+            GameEvents.onShowUI.Remove(ShowUI);
+            GameEvents.OnMapExited.Remove(ReleaseMapLock);
+            GameEvents.onGameSceneLoadRequested.Remove(SceneChanging);
+            ReleaseMapLock();
             if (button!=null && ApplicationLauncher.Instance!=null)
                 ApplicationLauncher.Instance.RemoveModApplication(button);
             if (icon!=null) Destroy(icon);
