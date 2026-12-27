@@ -1533,8 +1533,17 @@ struct Renderer {
             halfWidth=true;
         }
 #endif
-        // 2.5 selects the 2x1 layout in updatePitch and updateOffset.
+        // 2.5 selects alternating columns. Tag moderate axial travel
+        // above the procedural deck without changing the 2x2 ray budget.
         p.orbit[2]=halfWidth ? 2.5f : stride>1 ? float(stride) : 0.f;
+        if (!request && !(earth && earth->replayMode) && p.orbit[2]==2 && age && slow &&
+            fixedLens && p.orbit[0]==0 && altitude>p.layer[1] &&
+            travel2>100.f*100.f && travel2<1000.f*1000.f &&
+            distanceSquared(p.forward,previous.forward)<.0004f) {
+            float delta[3];
+            for (int i=0;i<3;++i) delta[i]=p.camera[i]-previous.camera[i];
+            if (fabsf(directionDot(delta,p.forward))>.95f) p.orbit[2]=2.25f;
+        }
         // Pause still renders the game and its UI. Reuse a converged
         // cloud image only for an unchanged local view and weather.
         // Re-read scene depth and resolve every frame for foreground FX.

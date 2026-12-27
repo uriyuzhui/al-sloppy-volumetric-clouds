@@ -770,15 +770,19 @@ settled reference. Keep a separate same-weather run for performance attribution.
 The final rollover line measures only the atlas stage during a 900 second
 epoch change at normal speed. It checks that the incomplete map stays hidden.
 
-With valid flight history, camera travel of 60 m/frame or more caps fresh
-samples at one per 2x2 block. Crossing 100 m/frame no longer switches to
-full refresh. Above the ice veil a conservative estimate of cloud range
-and the narrower lens can still allow a cheaper 3x3 grid, with different
-limits for entering and leaving it. Moderate pure zoom keeps its 2x1
-layout. Screenshots and ordinary camera cuts use full refresh. The existing
-distant spin path can reconstruct from current neighbours across a cut.
-This changes refresh frequency only. The same volume and lighting functions
-evaluate every fresh sample.
+With valid flight history, travel of at least 60 m/frame normally caps
+fresh samples at one per 2x2 block. Above the ice veil a conservative
+estimate of cloud range and the narrower lens can still allow a cheaper
+3x3 grid. Moderate pure lens zoom uses alternating columns (2x1).
+Screenshots and ordinary cuts use full refresh. Distant spins can
+reconstruct from current neighbours across a cut.
+
+In procedural flight above the main deck, fixed-lens dollies between
+100 m and 1 km per frame keep the 2x2 trace grid. The reduced-resolution
+resolve uses the nearest four taps with a fixed footprint. For distant
+backgrounds, history loses weight as travel grows relative to cloud range
+or reprojected silhouettes disagree. Annual replay and ordinary lateral
+pans keep their existing filters.
 
 To label matched 1440p comparisons, retain two full --cape-motion runs and
 pass the directories containing the raw frames to the comparison script.
