@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
-    bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, software = false;
+    bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
     float cuLobes=0, cuDensity=0;
     float edgeStrength = -1;
@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
         else if (!strcmp(argv[ai], "--cu-field")) { morphology = isolated = cuField = true; }
         else if (!strcmp(argv[ai], "--cu-replay")) { morphology = cuReplay = true; }
+        else if (!strcmp(argv[ai], "--cu-drift")) { cuDrift = true; }
         else if (!strcmp(argv[ai], "--cu-climb")) { cuClimb = true; }
         else if (!strcmp(argv[ai], "--software")) { software = true; }
         else if (!strcmp(argv[ai], "--cu-seed")) {
@@ -430,6 +431,7 @@ int main(int argc, char** argv) {
     EXPECT(!cuField || (!singleCu && !towersOnly));
     EXPECT(singleCu || (!cuSeed && !cuLobes && !cuDensity));
     EXPECT(!cuReplay || (kerbin && !isolated && !stormView));
+    EXPECT(!cuDrift || (cuField && kerbin && !cuClimb && !measureHolds && !stormView));
     EXPECT(!cuClimb || (kerbin && (cuField || cuReplay) && !stormView));
     EXPECT(!software || (morphology && !measureHolds && !runBench));
     H.sky=isolated || cuReplay;
@@ -569,17 +571,22 @@ int main(int argc, char** argv) {
             // Match a 36 km vertical footprint at the low cloud plane.
             // Cross both ends of Kerbin's 40–70 km shell blend at fixed UT.
             const float climbKm[]={30,40,47.5f,55,62.5f,70,90};
+            // Replay identical wind intervals in volume, blend and orbit.
+            const float driftKm[]={40,55,70};
+            const float* heights=cuDrift ? driftKm : cuClimb ? climbKm : nullptr;
             auto views=cuReplay ? replayViews : fieldViews;
-            size_t count=cuClimb ? sizeof climbKm/sizeof *climbKm :
+            size_t count=cuDrift ? sizeof driftKm/sizeof *driftKm :
+                         cuClimb ? sizeof climbKm/sizeof *climbKm :
                          (cuReplay ? sizeof replayViews : sizeof fieldViews)/sizeof(FieldView);
             for (size_t i=0;i<count;i++) {
-                FieldView v=views[cuClimb ? 0 : i];
+                FieldView v=views[heights ? 0 : i];
                 char label[32];
-                if (cuClimb) {
-                    v.height=1000*climbKm[i];
+                if (heights) {
+                    v.height=1000*heights[i];
                     v.pitch=-90;
                     v.yaw=0;
-                    snprintf(label,sizeof label,"climb-%05d",int(v.height));
+                    snprintf(label,sizeof label,cuDrift ? "drift-%02d" : "climb-%05d",
+                             cuDrift ? int(heights[i]) : int(v.height));
                     v.name=label;
                 }
                 // A geographic teleport can leave the camera pose identical.
@@ -590,12 +597,28 @@ int main(int argc, char** argv) {
                 axes[7]=kerbin?5550:11500;
                 axes[11]=kerbin?9150:22000;
                 Params cam=pose(v.height,v.pitch,v.yaw);
-                if (cuClimb) {
+                if (heights) {
                     float zoom=18000.f/((v.height-1350.f)*y);
                     for (int k=0;k<3;k++) {
                         cam.right[k]*=zoom;
                         cam.up[k]*=zoom;
                     }
+                }
+                if (cuDrift) {
+                    // Six-second ticks keep temporal history active. Use
+                    // a uniform two-frame field and rewind before each
+                    // altitude so all three paths integrate the same wind.
+                    for (int tick=0;tick<=104;tick++) {
+                        double time=6.*(tick<96 ? tick : 96);
+                        cam.style[2]=float(time*(6.283185307/21600.));
+                        if (tick%24==0 || tick==104)
+                            snprintf(out,sizeof out,"%s/%s-%02d.rgba",outDir,v.name,tick);
+                        else
+                            snprintf(out,sizeof out,"%s/_drift_step.rgba",outDir);
+                        EXPECT(H.renderToFileAt(fbW,fbH,cam,axes,time,
+                                                tick ? 0 : 24,out,&ms,nullptr,true));
+                    }
+                    continue;
                 }
                 snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
                 EXPECT(H.renderToFileAt(fbW,fbH,cam,axes,ut,

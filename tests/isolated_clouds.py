@@ -42,6 +42,7 @@ CASES = {
     "open": column(.54, open_cell=1, liquid=27),
     "streets": column(.54, street=1, liquid=27),
     "cumulus": column(.54, liquid=27),
+    "cu-crosswind": column(.54, liquid=27, wind=(-12, 15)),
     "cu-thin": column(.54, liquid=6),
     "cu-wet": column(.54, liquid=48),
     "cu-sparse": column(.27, liquid=16),
