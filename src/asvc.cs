@@ -249,6 +249,9 @@ namespace asvc
         int sequence, lastFrame;
         bool active = true;
         bool paused, ownsInterval;
+        bool highQualityScreenshots;
+        int screenshotRender = -1;
+        bool screenshot;
         bool lastScaled;
         Camera stockCamera;
         bool stockInverted;
@@ -396,7 +399,25 @@ namespace asvc
             }
         }
 
-        void OnDisable() { SetPausedRendering(false); }
+        void OnDisable()
+        {
+            screenshot = false;
+            SetPausedRendering(false);
+        }
+
+        void UpdateScreenshot()
+        {
+            // Stock ScreenShot and Historian both poll this binding in Update.
+            // Leave the actual capture and GUI alone. A paused game may skip
+            // renders, so expire the override after one render, not one update.
+            int rendered = Time.renderedFrameCount;
+            screenshot = active && highQualityScreenshots &&
+                (GameSettings.TAKE_SCREENSHOT.GetKeyDown(false) ||
+                 (screenshot && screenshotRender == rendered));
+            screenshotRender = rendered;
+            SetPausedRendering(active && !screenshot && profile.reducePausedRendering &&
+                HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
+        }
 
         void Update()
         {
@@ -405,8 +426,7 @@ namespace asvc
                 active = !active;
                 Debug.Log(Prefix + "Active " + active);
             }
-            SetPausedRendering(active && profile.reducePausedRendering &&
-                HighLogic.LoadedScene == GameScenes.FLIGHT && FlightDriver.Pause);
+            UpdateScreenshot();
             if (emission != null && Time.realtimeSinceStartup-lastExhaust>2) ReleaseExhaust();
             if (backdrop != null && Time.realtimeSinceStartup-lastParticles>2) ReleaseBackdrop();
             EnsureToolbar();
@@ -572,6 +592,7 @@ namespace asvc
         {
             GUILayout.Label("Alt+C   Toggle clouds");
             active=GUILayout.Toggle(active,"Clouds enabled");
+            highQualityScreenshots=GUILayout.Toggle(highQualityScreenshots,"High-quality F1 screenshot");
             bool replay = earthReady && earthReplay && profile.earthWeather;
             if (replay) {
                 semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
@@ -588,7 +609,7 @@ namespace asvc
                 GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
                 GUILayout.Label("Orange = broken    White = overcast");
             } else if (!replay || rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            float reserved = replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300;
+            float reserved = 24 + (replay ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300);
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
                 if (!replay && (keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
@@ -1117,6 +1138,15 @@ namespace asvc
             frame[33] = profile.shine;
             frame[34] = profile.sunlightProbes;
             frame[35] = profile.cameraTermination;
+            if (screenshot)
+            {
+                // Override only the outgoing frame. The profile and any edits
+                // in the toolbar stay untouched. Positive divisor skips pause reuse.
+                frame[25] = 160;
+                frame[28] = 1;
+                frame[34] = 32; // Reserved for direct lighting on this frame.
+                frame[35] = Mathf.Min(profile.cameraTermination, .012f);
+            }
         }
 
         CommandBuffer flarePass;

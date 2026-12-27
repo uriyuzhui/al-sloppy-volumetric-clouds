@@ -2680,7 +2680,8 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
         float jitter = lerp(.3,.09,towerWeight)*smoothstep(1500,5500,geomDist/style.x);
         int probes = effects.z > 0 ? int(effects.z) : 8;
 #if defined(ASVC_REPLAY) && defined(ASVC_DISTANT_SUN)
-        if (geomDist>36000*style.x) probes=min(probes,ASVC_DISTANT_SUN);
+        // The screenshot budget exceeds the configurable flight range.
+        if (probes<=15 && geomDist>36000*style.x) probes=min(probes,ASVC_DISTANT_SUN);
 #endif
         float2 direct = optical(p,w,cell,orbit.x,sunPhase,jitter,probes);
         float2 blendT = lerp(exp(-direct * float2(.65, 1)), cached.rg, fade);

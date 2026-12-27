@@ -30,6 +30,12 @@ Merge `GameData` into your KSP folder. Check that `GameData/AlSloppyVolumetricCl
 
 The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS installs, the bundled ModuleManager patch selects the Earth profile.
 
+## High-quality screenshots
+
+Open **SLOP**, enable **High-quality F1 screenshot**, then close the panel. Press **F1** or your remapped KSP screenshot key. KSP saves the picture as usual, including Historian’s overlay when enabled. The toggle starts off each session and never writes to your profiles.
+
+Expect a brief pause for that frame. ASVC renders clouds at full resolution. Flight uses 160 camera steps, up to 32 direct sunlight probes and at most 1.2% remaining transmission before stopping. Map and orbital views use their existing full-resolution shell renderer. Your usual settings resume on the next render, even when paused.
+
 ## Flight quality controls
 
 Edit the active profile or open **SLOP** and press **Reload config** after changing the values. Both settings apply in flight on Kerbin and Earth, including procedural weather.

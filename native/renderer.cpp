@@ -1197,7 +1197,10 @@ struct Renderer {
             }
         }
         bool hadHistory = age > 0;
-        bool same=filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
+        // The managed screenshot preset reserves 32 probes (profiles allow
+        // 1..15). Trace every pixel even on consecutive screenshot frames.
+        const bool screenshot=p.effects[2]==32.f;
+        bool same=!screenshot && filter && age && id==lastId+1 && sameScene(p) && flightDeltaMag<=120.f;
         // Keep the original, altitude-scaled history rejection distance.
         float cut=1000.f + .10f*fmaxf(0.f, altitude - p.layer[1]);
         bool historyReset = !same || distanceSquared(p.camera,previous.camera)>=cut*cut ||
@@ -1525,7 +1528,9 @@ struct Renderer {
         p.lightUp[3]=0;
         // TODO(P7): Measure how long coarse shading persists in history
         // after direct lighting resumes. Avoid a full-grid stall on stop.
-        bool useLight=next.bound && (!regional || rapid);
+        // Keep the shared 15-probe volume ready for ordinary flight, but
+        // use the full direct sunlight budget throughout the screenshot.
+        bool useLight=!screenshot && next.bound && (!regional || rapid);
         p.lightInfo[0]=0; p.lightInfo[1]=1.f/lightD; p.lightInfo[2]=(float)lightD;
         p.lightInfo[3]=useLight ? 1.f : 0.f;
         ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
@@ -1639,7 +1644,7 @@ struct Renderer {
                  semantic ? "semantics" : orbital ? "orbit" : p.orbit[0]>0 ? "transition" : "volume",
                  request ? (earth->replayMode ? "era5-replay" : previewEarth ? "earth-preview" : "earth") : "procedural",stride,
                  zoomColumns ? "x1" : "", restore ? (paired[id&31] ? " particles" : " plume") : "",
-                 flareFrame==id ? " flare" : "", next.bound ? " light" : "");
+                 flareFrame==id ? " flare" : "", screenshot ? " screenshot" : next.bound ? " light" : "");
         return true;
     }
 };
