@@ -1805,7 +1805,7 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     radius*=smoothstep(.22,.44,supply+.15*rnd.z)*smoothstep(0,.082,keep);
     float extent=radius*radius-1.26*plane*plane;
     if (extent<.005) return 0;
-    float height=(.40+1.04*vigor)*smoothstep(.002,.071,extent);
+    float height=(.48+.86*smoothstep(.05,.78,vigor))*smoothstep(.001,.049,extent);
     if (z>height*1.13) return 0;
     float3 along=cross(normal,rnd);
     along*=rsqrt(max(1e-9,dot(along,along)));
@@ -1813,24 +1813,34 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     float t=z/height;
     float3 a=float3(xy,t);
     a.y+=(.32+1.25*rnd.z)*a.x*a.x*(1-t);
-    // Broad folds shape both lobes. Only erode the outer edge at
+    // Broad folds shape all lobes. Only erode the outer edge at
     // high frequency to avoid scattering detached tufts around it.
     float3 uv=(low/(16900*style.x)+offset)*1.28;
     float4 n=noise3(uv);
     float4 m=noise3(uv*2.63+.067*n.bra);
-    a+=float3(.26,.28,.14)*(n.abr-.5)+.068*(m.gbr-.5);
-    float x=.81*rnd.x;
-    a.xy*=1+.23*smoothstep(.32,.94,t);
-    a.xy-=float2(x,.3*rnd.z)*.42*t;
-    // Two overlapping broad updrafts. The second can flatten into
-    // the base or rise almost level with the first.
-    float head=length((a-float3(x,.28*rnd.z,.42))*float3(1.31,1.48,1.72));
-    float arm=length((a-float3(x>0?-.36:.36,.11,.13+.32*width))*
-                     float3(1.45,1.58,lerp(4.11,1.83,width)));
-    float mass=1-min(head,arm);
+    a+=float3(.40,.41,.19)*(n.abr-.5)+.11*(m.gbr-.5);
+    float x=.71*rnd.x;
+    float growth=smoothstep(.19,.84,vigor);
+    float branch=frac(pick.b*21.7);
+    float reach=smoothstep(.14,.76,width);
+    float side=x>0 ? -1 : 1;
+    // Taper the crown above the shared base. The shoulder varies
+    // in height independently of its horizontal displacement.
+    a.xy*=1+float2(.26,.32)*smoothstep(.22,.96,t);
+    a.xy-=float2(x,.31*rnd.z)*.15*t;
+    float3 head=(a-float3(x,.28*rnd.z,.36))*float3(1.31+.30*growth,1.41,1.94);
+    float3 arm=(a-float3(side*(.22+.29*branch),.59*rnd.y,.13+.24*reach))*
+               float3(1.31+.30*branch,1.58,lerp(4.03,1.97,reach));
+    // Grow two smaller lobes on the head. Let the tip emerge
+    // further as the thermal strengthens.
+    float2 axis=float2(.45*side,1.08*rnd.z);
+    float3 tip=(head-float3(axis,.49+.32*growth))*float3(1.52,1.58,1.60);
+    float3 bud=(head-float3(-axis,.25+.40*branch))*float3(1.83,1.78,1.88);
+    float mass=1-sqrt(min(min(dot(head,head),dot(arm,arm)),
+                          min(dot(tip,tip),dot(bud,bud))));
     if (mass<-.35) return 0;
     float4 l=noise3(uv*5.1+.067*m.abr);
-    mass+=.42*(m.g-.47)+.25*(m.r-.49)+.24*(l.g-.47)+.11*(l.r-.49);
+    mass+=.53*(m.g-.47)+.33*(m.r-.49)+.39*(l.g-.47)+.17*(l.r-.49);
     [branch] if (fine>0 && abs(mass)<.25) {
         float4 skin=noise3(uv*14.5+.10*l.bra);
         mass+=fine*(.19*(skin.g-.49)+.1*(skin.r-.50)-.015);

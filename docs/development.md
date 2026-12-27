@@ -171,10 +171,20 @@ and camera see the same clouds. The flight view deliberately leaves
 more openings than the regional cover fraction alone would suggest.
 This adjustment leaves the replay data and orbital atlas unchanged.
 
-Each centre supports two broad lobes with continuously varying rise,
-spread and offset. Indirect daylight softens shaded sides, with less
-fill at the base, in cast shadows and on bright surfaces. This is an
-approximation using the existing optical depth and sky probes.
+Each centre has a main updraft and an offset shoulder. Two smaller
+lobes grow from the main updraft along opposite sides of an oblique
+axis. A weak updraft hides more of the tip inside the parent. Taper
+increases with height so the crown can branch above a wider base.
+All four lobes share the same folds, erosion samples and extinction.
+They form one density field for camera, lighting and shadow rays.
+
+The camera march integrates scattered light along the line of sight.
+At each lit sample, `optical` or the light volume supplies the optical
+depth toward the sun. The phase term weights sunlight scattered toward
+the eye. Broader terms approximate repeated scattering. Sunward depth
+also dims the ambient term, while separate overhead probes estimate
+sky exposure. Indirect daylight softens shaded cumulus sides, with less
+fill at the base, in cast shadows and on bright surfaces.
 
 Replay weather modulation uses a physical length scale on Kerbin.
 Using the Earth angular frequency on the smaller body produces 60 m
