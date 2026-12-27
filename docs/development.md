@@ -758,7 +758,26 @@ the same weather stream, time and cameras using the following commands.
 
 ### Adaptive flight refresh trial
 
-Use `--refresh-sweep --physical-sky` with the ERA5 replay harness at
+Use `--refresh-review all --physical-sky` for a flight-speed comparison
+at 2560×1440, divisor 2 and 32 steps, advancing replay time by 1/60 s
+per tick. Repeat in separate output directories with `--adaptive-refresh`,
+`--force-columns` or `--dense-review`. Only the adaptive option exercises
+the candidate scheduler. The two diagnostic controls deliberately replace
+lower-cost layouts with alternating columns or a full trace. The full
+trace still uses temporal filtering.
+
+The test covers lateral travel from 0 to 100 metres per frame, forward
+motion, turns, repeated crossings of the 100 m threshold, stopping, a
+5 degree lens and different altitudes. The camera displacement stays
+fixed when `--review-30hz` halves the clock rate. Compare equal speeds
+using twice the displacement at 30 Hz. These are simulated time steps,
+independent of measured GPU time. `--refresh-review short` selects the
+first five tracks (5, 1, 20, 60 and 100 m per frame) for weather fixtures.
+Both runs save ticks 16–18 for these tracks alongside the usual live
+tick 19 and settled captures. The full run also saves those frames for
+the boundary track. Compare the same tick and camera pose across runs.
+
+For a separate high-speed stress test, use `--refresh-sweep --physical-sky` with the ERA5 replay harness at
 2560×1440, divisor 2 and 32 steps. Repeat with `--adaptive-refresh`
 in a separate directory. The first track holds 101 metres per frame.
 The remaining tracks cover slow drift, a speed ramp with a stop, a

@@ -31,6 +31,7 @@ template<class T> struct Ref {
 #ifdef ASVC_PROFILE
 #include <d3d11shader.h>
 static Ref<ID3D11Query> stamps[8];
+static bool profileColumns=false;
 static void reportMarch(const char* name, ID3DBlob* code) {
     Ref<ID3D11ShaderReflection> reflection;
     D3D11_SHADER_DESC desc={};
@@ -1362,6 +1363,13 @@ struct Renderer {
                 halfWidth=true;
             }
         }
+#ifdef ASVC_PROFILE
+        // Cost control only. What if we also replaced the cheaper grids?
+        if (profileColumns && same && age>=3 && fixedLens && slow) {
+            stride=2;
+            halfWidth=true;
+        }
+#endif
         // 2.5 selects the 2x1 layout in updatePitch and updateOffset.
         p.orbit[2]=halfWidth ? 2.5f : stride>1 ? float(stride) : 0.f;
         // Pause still renders the game and its UI. Reuse a converged
