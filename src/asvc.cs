@@ -125,9 +125,9 @@ namespace asvc
             menuClouds = !data.HasValue("menuClouds") || Read(data,"menuClouds",0,1)==1;
             restoreExhaust = !data.HasValue("restoreExhaust") || Read(data,"restoreExhaust",0,1)==1;
             earthWeather = data.HasValue("earthWeather") && Read(data,"earthWeather",0,1) == 1;
-            replayLow = data.HasValue("replayLow") ? Read(data,"replayLow",100,49998) : 3000;
-            replayMid = data.HasValue("replayMid") ? Read(data,"replayMid",101,49999) : 11500;
-            replayHigh = data.HasValue("replayHigh") ? Read(data,"replayHigh",102,50000) : 22000;
+            replayLow = data.HasValue("replayLow") ? Read(data,"replayLow",100,49998) : (earth ? 2500 : 3000);
+            replayMid = data.HasValue("replayMid") ? Read(data,"replayMid",101,49999) : (earth ? 6500 : 11500);
+            replayHigh = data.HasValue("replayHigh") ? Read(data,"replayHigh",102,50000) : (earth ? 12500 : 22000);
             if (!(replayLow < replayMid && replayMid < replayHigh))
                 throw new FormatException("Expected replayLow < replayMid < replayHigh");
             weatherLongitude = data.HasValue("weatherLongitude") ? Read(data,"weatherLongitude",-180,180) : 0;

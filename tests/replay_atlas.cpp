@@ -18,6 +18,49 @@ static char* loadFile(const char* path, long* outSize=nullptr) {
     return data;
 }
 
+// Only the compact viewport contains current rays. Reading the reconstructed
+// frame would count repeated samples and conflate probes with screen area.
+static bool saveProbeRows(ID3D11Device* device, ID3D11DeviceContext* ctx,
+                          const char* dir, const char* track) {
+    const Target& target=renderer.meta;
+    if (!target.write.p || renderer.previous.foreground[1]!=2) return false;
+    float pitch=renderer.previous.orbit[2];
+    UINT sx=pitch>1 ? (UINT)pitch : 1, sy=pitch==2.5f ? 1 : sx;
+    UINT w=(target.width+sx-1)/sx, h=(target.height+sy-1)/sy;
+    Ref<ID3D11Resource> src;
+    target.write->GetResource(&src.p);
+    D3D11_TEXTURE2D_DESC td={};
+    td.Width=w; td.Height=h; td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+    td.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    td.Usage=D3D11_USAGE_STAGING;
+    td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    Ref<ID3D11Texture2D> staging;
+    CHECK(device->CreateTexture2D(&td,nullptr,&staging.p));
+    D3D11_BOX box={0,0,0,w,h,1};
+    ctx->CopySubresourceRegion(staging.p,0,0,0,0,src.p,0,&box);
+    char name[512];
+    int n=snprintf(name,sizeof name,"%s/%s_probes.csv",dir,track);
+    if (n<0 || (size_t)n>=sizeof name) return false;
+    D3D11_MAPPED_SUBRESOURCE pix={};
+    CHECK(ctx->Map(staging.p,0,D3D11_MAP_READ,0,&pix));
+    FILE* out=fopen(name,"wb");
+    bool ok=out && fprintf(out,"row,rows,rays,total,empty,integrated,replaced,refinement,hot_rays\n")>0;
+    for (UINT y=0;y<h && ok;++y) {
+        const float* v=(const float*)((const uint8_t*)pix.pData+y*pix.RowPitch);
+        UINT empty=0,refine=0,hits=0,total=0,hot=0;
+        for (UINT x=0;x<w;++x,v+=4) {
+            if (!(v[0]>=0 && v[1]>=0 && v[2]>=0 && v[0]+v[2]<=v[3] &&
+                  v[1]<=v[3] && v[3]<=65535)) { ok=false; break; }
+            empty+=(UINT)v[0]; refine+=(UINT)v[1]; hits+=(UINT)v[2];
+            total+=(UINT)v[3]; hot+=v[3]>=97;
+        }
+        ok=ok && fprintf(out,"%u,%u,%u,%u,%u,%u,%u,%u,%u\n",y,h,w,total,empty,hits,
+                         total-empty-hits,refine,hot)>0;
+    }
+    ctx->Unmap(staging.p,0);
+    return out && fclose(out)==0 && ok;
+}
+
 static void geoBasis(float lonDeg, float latDeg, float outAxes[12], float eyeDir[3]) {
     // Place the camera along +X (6371km + h, 0, 0) in moving camera coordinates,
     // and rotate the geographic axes so (lonDeg, latDeg) lies directly under +X!
@@ -65,7 +108,7 @@ struct Harness {
 
     // Fill a realistic cosine-lit ocean sphere + pitch-black space background for orbital tests
     // (lets clouds, translucency, limb haze, and ground shadows composite cleanly over ocean & black space).
-    void makePlanetBg(int w, int h, const Params& p, ID3D11Texture2D** outTex) {
+    void makePlanetBg(int w, int h, const Params& p, ID3D11Texture2D** outTex, bool flightSky=false) {
         uint8_t* buf = (uint8_t*)malloc((size_t)w * h * 4);
         double ex = p.camera[0], ey = p.camera[1], ez = p.camera[2], R = p.camera[3];
         double lx = p.forward[0], ly = p.forward[1], lz = p.forward[2];
@@ -129,6 +172,19 @@ struct Harness {
                 if (sky && !(disc > 0 && -b - sqrt(disc) > 0)) {
                     double nearHorizon=exp(-3.8*fmax(0.,b/(R+1500)));
                     cr=.14+.51*nearHorizon; cg=.36+.43*nearHorizon; cb=.68+.24*nearHorizon;
+                }
+                // The orbital halo ends abruptly on upward rays inside the
+                // atmosphere. Give the low flight fixtures a continuous test
+                // backdrop. This is rendered before ASVC and never lights it.
+                if (flightSky && !(disc>0 && -b>0)) {
+                    double h=fmax(0.,(b+sqrt(c))/sqrt(c+R*R));
+                    double mu=fmin(1.,sx*dx+sy*dy+sz*dz);
+                    double belt=exp(-6*h), day=fmin(1.,fmax(0.,(sx+.08)/.23));
+                    double glow=exp(-22*(1-mu))*(1-day*.6);
+                    double discLight=exp(-45000*(1-mu));
+                    cr=(.09+.13*day)+(.22+.32*day)*belt+.62*glow+discLight;
+                    cg=(.13+.21*day)+(.24+.27*day)*belt+.35*glow+discLight;
+                    cb=(.23+.34*day)+(.23+.16*day)*belt+.12*glow+discLight;
                 }
                 size_t idx = ((size_t)y * w + x) * 4;
                 buf[idx+0] = (uint8_t)fmax(0.0, fmin(255.0, cr * 255.0));
@@ -337,6 +393,8 @@ int main(int argc, char** argv) {
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool clearControl = false;
     int rayView = 0;
+    bool probeStats=false, horizonAir=false, horizonSampling=false;
+    bool limbViews=false, noCast=false, compareDecks=false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
     bool runTemporal = false;
@@ -352,6 +410,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--rss-decks")) { morphology = compareDecks = true; }
         else if (!strcmp(argv[ai], "--isolated")) { morphology = isolated = true; }
         else if (!strcmp(argv[ai], "--tower-deck")) { morphology = isolated = towerDeck = true; }
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
@@ -404,9 +463,19 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--semantics")) { semantics = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--limb")) { limbViews = clearControl = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--no-cast")) noCast=true;
+        else if (!strcmp(argv[ai], "--horizon")) {
+            EXPECT(ai+1<argc);
+            const char* mode=argv[++ai];
+            horizonAir=!strcmp(mode,"air") || !strcmp(mode,"both");
+            horizonSampling=!strcmp(mode,"sampling") || !strcmp(mode,"both");
+            EXPECT(horizonAir || horizonSampling || !strcmp(mode,"baseline"));
+        }
         else if (!strcmp(argv[ai], "--ray-view") && ai+1<argc) {
             const char* mode=argv[++ai];
-            EXPECT(!strcmp(mode,"grid") || !strcmp(mode,"density"));
+            probeStats=!strcmp(mode,"stats");
+            EXPECT(!strcmp(mode,"grid") || !strcmp(mode,"density") || probeStats);
             rayView=!strcmp(mode,"grid") ? 8 : 9;
             clearControl = capeMotion = runBench = true;
             runAtlas = false;
@@ -448,6 +517,11 @@ int main(int argc, char** argv) {
     bool fullSuite = !leoOnly && !atlasOnly;
 
     Harness H;
+    EXPECT((!horizonAir && !horizonSampling) || (runBench && capeMotion && !semantics && !warpBench));
+    EXPECT(!noCast || limbViews);
+    EXPECT(!compareDecks || (!kerbin && !isolated && !stormView && !runBench));
+    EXPECT(!limbViews || (!capeRange && !capeDetail && !semantics && !warpBench && profilePass==ProfilePass::Normal));
+    EXPECT(!probeStats || (clearControl && profilePass==ProfilePass::Normal && !capeRange && !capeDetail));
     EXPECT(edgeStrength<0 || singleCu);
     EXPECT(!towerDeck || (kerbin && !singleCu && !towersOnly && !stormView && !cuField));
     EXPECT(!cuField || (!singleCu && !towersOnly));
@@ -483,9 +557,12 @@ int main(int argc, char** argv) {
                  "#define ASVC_SINGLE_CUMULUS 1\n#define ASVC_CU_EDGE %.9g\n",
                  edgeStrength<0 ? 0.f : edgeStrength);
     }
-    size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 64 + (fixture ? strlen(fixture) : 0);
+    size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 192 + (fixture ? strlen(fixture) : 0);
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s",
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s",
+             horizonAir ? "#define ASVC_HORIZON_AIR 1\n" : "",
+             horizonSampling ? "#define ASVC_HORIZON_SAMPLING 1\n" : "",
+             probeStats ? "#define ASVC_PROBE_STATS 1\n" : "",
              singleCu ? singleDefines :
              towersOnly ? "#define ASVC_TOWER_FIXTURE 1\n" : "", shader, fixture ? fixture : "");
     free(fixture);
@@ -540,9 +617,9 @@ int main(int argc, char** argv) {
         EXPECT(isV2);
         float axes[12], eyeDir[3];
         geoBasis(kerbin ? 99.44238f : -80.657f, kerbin ? -.09724f : 28.549f, axes,eyeDir);
-        axes[3]=kerbin ? 2700 : 3000;
-        axes[7]=kerbin ? 5550 : 11500;
-        axes[11]=kerbin ? 9150 : 22000;
+        axes[3]=kerbin ? 2700 : 2500;
+        axes[7]=kerbin ? 5550 : 6500;
+        axes[11]=kerbin ? 9150 : 12500;
         double ut=kerbin ? 0 : 6*86400+14*3600+37*60+10;
         if (stormView) {
             // Hainan, annual frame 887 (source index 200 before rotation).
@@ -575,6 +652,31 @@ int main(int argc, char** argv) {
         snprintf(out,sizeof out,"%s/warm.rgba",outDir);
         EXPECT(H.renderToFileAt(64,64,pose(250000,-90,0),axes,ut,66,out,&ms));
         struct View { const char* name; float height,pitch,yaw; int settle; };
+        if (compareDecks) {
+            // Fixed time and sun. Hold the tangent in frame across the
+            // 160–209.5 km RSS handoff, then inspect a narrow orbital view.
+            const View views[]={{"flight",75870,-31.4f,0,32},{"start",160000,-31,0,32},
+                {"blend",185000,-31,0,32},{"end",210000,-31,0,2},
+                {"orbit",320000,-31,0,2},{"zoom",320000,-18,0,2}};
+            for (const auto& v:views) {
+                if (!strcmp(v.name,"zoom")) { y=.075f; x=y*fbW/fbH; }
+                Params p=pose(v.height,v.pitch,v.yaw);
+                for (int old=0;old<2;old++) {
+                    // Zero padding exercises the same fallback as old clients.
+                    axes[3]=old ? 3000 : 0;
+                    axes[7]=old ? 11500 : 0;
+                    axes[11]=old ? 22000 : 0;
+                    H.frameId+=10;
+                    snprintf(out,sizeof out,"%s/%s_%s.rgba",outDir,v.name,old?"tall":"rss");
+                    EXPECT(H.renderToFileAt(fbW,fbH,p,axes,ut,v.settle,out,&ms,nullptr,true));
+                    if (!old && v.height<=185000) {
+                        const float* h=renderer.previous.replayShells;
+                        EXPECT(h[0]==2500 && h[1]==6500 && h[2]==12500);
+                    }
+                }
+            }
+            return 0;
+        }
         if (cuField || cuReplay) {
             // A single window can fall entirely inside an opening. Keep the
             // same synthetic weather and vary only the geographic frame.
@@ -615,9 +717,9 @@ int main(int argc, char** argv) {
                 // Signal a cut so no history or light volume crosses sites.
                 H.frameId += 10;
                 geoBasis(v.lon,v.lat,axes,eyeDir);
-                axes[3]=kerbin?2700:3000;
-                axes[7]=kerbin?5550:11500;
-                axes[11]=kerbin?9150:22000;
+                axes[3]=kerbin?2700:2500;
+                axes[7]=kerbin?5550:6500;
+                axes[11]=kerbin?9150:12500;
                 Params cam=pose(v.height,v.pitch,v.yaw);
                 if (heights) {
                     float zoom=18000.f/((v.height-1350.f)*y);
@@ -1121,6 +1223,7 @@ int main(int argc, char** argv) {
         EXPECT(SUCCEEDED(H.device->CreateTexture2D(&td,nullptr,&depth.p)));
         EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(depth.p,nullptr,&dsv.p)));
         const float bg[]={.06f,.16f,.30f,1.f};
+        Ref<ID3D11Texture2D> planet;
 
         double parts[6]={};
         // QPC shares a clock with Windows performance counter samplers.
@@ -1131,7 +1234,8 @@ int main(int argc, char** argv) {
             if (capeMotion && outMs) QueryPerformanceCounter(&beginFrame);
             H.ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
             if (outMs) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
-            H.ctx->ClearRenderTargetView(rtv.p,bg);
+            if (planet.p) H.ctx->CopyResource(screen.p,planet.p);
+            else H.ctx->ClearRenderTargetView(rtv.p,bg);
             H.ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++H.frameId;
             if (axes) SubmitEarth(H.frameId,(float*)&p,benchUT,73129,17,axes);
@@ -1286,7 +1390,7 @@ int main(int argc, char** argv) {
             float axes[12], eyeDir[3];
             geoBasis(-80.657f,28.549f,axes,eyeDir);
             struct Track { const char* name; float metres, yaw, pitch, height; };
-            const Track tracks[]={
+            const Track standard[]={
                 {"still",0,0,-34,82710}, {"move59",59,0,-34,82710}, {"move61",61,0,-34,82710},
                 {"move99",99,0,-34,82710}, {"move101",101,0,-34,82710}, {"move150",150,0,-34,82710},
                 {"move300",300,0,-34,82710}, {"move450",450,0,-34,82710}, {"move600",600,0,-34,82710},
@@ -1298,12 +1402,26 @@ int main(int argc, char** argv) {
                 {"grazing450",450,0,-12,82710}, {"grazing800",800,0,-12,82710},
                 {"below",0,0,14,300}
             };
+            // Recreate the altitude and framing of the RSS flight report.
+            // The test ocean matches the final pose. Only the clouds pan.
+            const Track limb[]={
+                {"coast",0,0,-31.4f,75870}, {"panCoast",0,1.5f,-31.4f,75870},
+                {"limbZoom",0,.08f,-10.5f,75870},
+                {"dusk",0,.45f,-31.4f,75870}, {"higher",0,0,-35,148000},
+                // Sunward and oblique views below the high-altitude fixture.
+                {"sun16",0,.5f,-10,16000}, {"sun24",0,.5f,-10,24000},
+                {"sun36",0,.5f,-10,36000}, {"side24",0,.5f,-10,24000},
+                {"sunLow",0,0,-7,12000}, {"sunSet",0,0,-7,12000}, {"sunLate",0,0,-7,12000}
+            };
+            const Track* tracks=limbViews ? limb : standard;
+            const int nTracks=limbViews ? sizeof limb/sizeof *limb : sizeof standard/sizeof *standard;
             const float halfY=.57735027f, halfX=halfY*RW/RH;
             const bool capture = capeRange || capeDetail;
             if (capeMotion && !capture) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
-            for (const auto& sc:tracks) {
+            for (int ti=0;ti<nTracks;++ti) {
+                const Track& sc=tracks[ti];
                 const bool below = !strcmp(sc.name,"below");
-                if (clearControl) {
+                if (clearControl && !limbViews) {
                     if (!below && strcmp(sc.name,"still") && strcmp(sc.name,"turn") && strcmp(sc.name,"low")) continue;
                 } else if (below) continue;
                 if (capture && strcmp(sc.name,"spin")) continue;
@@ -1322,12 +1440,33 @@ int main(int argc, char** argv) {
                         for (int j=tick+1;j<20;j++) z-=delta[j];
                     }
                     float arm=pivot ? pivotArm : 0.f;
+                    if (limbViews) {
+                        const bool strato=sc.height<40000;
+                        const bool sunward=!strncmp(sc.name,"sun",3);
+                        const float f=strato ? .72f : !strcmp(sc.name,"limbZoom") ? .0756f : 1.f;
+                        const float e=!strcmp(sc.name,"dusk") ? -.045f :
+                            !strcmp(sc.name,"sunLow") ? .09f :
+                            !strcmp(sc.name,"sunSet") ? .004f :
+                            !strcmp(sc.name,"sunLate") ? -.064f : .16f;
+                        const float sySun=sunward ? sqrtf(1-e*e-.14f*.14f) : .67f;
+                        const float szSun=sunward ? -.14f : sqrtf(1-e*e-.67f*.67f);
+                        return Params{{6371000+sc.height,0,0,6371000},
+                            {0,-sy*halfX*f,cy*halfX*f,.1f},{cp*halfY*f,-sp*cy*halfY*f,-sp*sy*halfY*f,3000000},
+                            {sp,cp*cy,cp*sy,0},{e,sySun,szSun,noCast ? 0.f : .5f},{1350,6900,.36f,.0017f},
+                            {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
+                            {fbDiv,0,0,12500},{.45f,.65f}};
+                    }
                     return Params{{6371000+sc.height-arm*sp,-arm*cp*cy,z-arm*cp*sy,6371000},
                         {0,-sy*halfX,cy*halfX,.1f},{cp*halfY,-sp*cy*halfY,-sp*sy*halfY,3000000},
                         {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
                         {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
+                if (limbViews) {
+                    planet.clear();
+                    H.makePlanetBg(RW,RH,pose(19),&planet.p,sc.height<40000);
+                    EXPECT(planet.p);
+                }
                 H.frameId+=10;
                 if (capture) {
                     // Freeze UT and FOV. Either extend the arm and return,
@@ -1410,6 +1549,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 uint8_t *live=nullptr,*settled=nullptr;
+                if (probeStats) EXPECT(saveProbeRows(H.device.p,H.ctx.p,dir,sc.name));
                 EXPECT(readFrame(&live));
                 if (pivot && official) {
                     if (isV2) {

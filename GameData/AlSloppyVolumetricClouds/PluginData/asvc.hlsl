@@ -2774,6 +2774,13 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     // reach the distant banks while keeping nearby shadows blue.
     float air = 1-exp(-distance*(1+warm*.25)/64000);
     float3 horizon = lerp(float3(.29,.44,.68),float3(.295,.17,.08),warm*.93);
+#if defined(ASVC_REPLAY) && defined(ASVC_HORIZON_AIR)
+    // Offscreen trial. Use the integrated air column, never eye range alone.
+    // Leave nearby shadows, the night side and the scene haze pass alone.
+    float veil = day*smoothstep(20000,80000,distance);
+    air = lerp(air, (1-exp(-distance*(1+warm*.25)/48000))*(.94/.84), veil);
+    horizon = lerp(horizon,float3(.41,.52,.66),.45*veil*(1-warm));
+#endif
     // Keep a cooler, darker air column in front of shaded banks.
     horizon *= 1-.33*max(shade,core*cast)*smoothstep(8000,36000,distance);
     return lerp(c, horizon*day + .004, air*.84);
@@ -3663,6 +3670,9 @@ FlightWeather intervalWeather(FlightWeather a, FlightWeather b, FlightWeather cu
 Result Volume(Raster r) {
     Result o;
     uint cameraProbes = 0;
+#ifdef ASVC_PROBE_STATS
+    uint emptyProbes=0, refinedProbes=0, integratedProbes=0;
+#endif
     if (style.w==5) {
         // Longitude vs height at camera latitude in the weather frame.
         float lat = normalize(eye.xyz).y;
@@ -3692,6 +3702,15 @@ Result Volume(Raster r) {
     float alongRay = -dot(p, d);
     float rMid = length(p + d * alongRay);
     float farBlend = 0;
+#ifdef ASVC_REPLAY
+    // A long view through vacuum need not be hazy. Use incidence at the
+    // near cloud shell to isolate grazing paths, independent of camera FOV.
+    // Cap the distance at closest approach for cirrus-only shell misses.
+    float limbRange = min(start,max(0,alongRay));
+    float limb = hasWeather() ? smoothstep(ceiling(),ceiling()+20000,height)
+               * smoothstep(95000,330000,limbRange)
+               * (1-smoothstep(.075,.37,saturate((alongRay-limbRange)/(eye.w+ceiling())))) : 0;
+#endif
     [branch] if (end > start) {
         // Keep volumetric LOD and far-deck handoff strictly independent of camera
         // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
@@ -3932,6 +3951,20 @@ Result Volume(Raster r) {
             samples = max(samples,min(6,(int)ceil(cuCrossing*probes)));
         }
 #endif
+#if defined(ASVC_REPLAY) && defined(ASVC_HORIZON_SAMPLING)
+        // Offscreen trial. Thin only heavily subdivided grazing intervals.
+        // The near grid, weather bracket, cloud entry refinement and opacity
+        // integration still cover the complete ray. Protect zoom and references.
+        [branch] if (samples>4 && grid>0 && style.y<64 && t>20000) {
+            float column = airColumn(height, layer.x+hA*(layer.y-layer.x), t, alongRay, rMid);
+            float loss = grid*smoothstep(20000,90000,column)
+                       * smoothstep(32,100,t*pixelAngle)*(1-smoothstep(32,64,style.y));
+            // Stochastic rounding spreads count transitions across pixels.
+            // Keep the per-pixel threshold fixed across temporal updates.
+            int saved = (int)floor(.40*samples*loss + min(bn.x,.999));
+            samples = max(4,samples-saved);
+        }
+#endif
 #if defined(ASVC_REPLAY) && defined(ASVC_DISTANT_STEP)
         float coarse = smoothstep(18,65,t*pixelAngle/style.x)*(1-smoothstep(32,64,style.y));
         if (coarse>0) {
@@ -3986,6 +4019,10 @@ Result Volume(Raster r) {
                 float fineK = needFine ? viewDetail(pos,sub,pixelAngle) : 0;
                 float local = density(x,flightHeight(x,pos,slope,height),wk,fineK,cell);
                 ++cameraProbes;
+#ifdef ASVC_PROBE_STATS
+                emptyProbes += local<=0 ? 1u : 0u;
+                refinedProbes += first ? 0u : 1u;
+#endif
                 if (first) {
                     if (local<=0) {
                         prevT = sampleT;
@@ -4009,6 +4046,9 @@ Result Volume(Raster r) {
                     prevT = sampleT;
                 }
                 if (local>0) {
+#ifdef ASVC_PROBE_STATS
+                    ++integratedProbes;
+#endif
                     float remain = 1-opacity;
                     float weight = remain*(1-exp(-local*sub*layer.w));
                     float lw = first ? weight*remain : weight*remain*remain;
@@ -4076,14 +4116,32 @@ Result Volume(Raster r) {
         o.light = height > iceHeight() ? ice+low*(1-ice.a) : low+ice*(1-low.a);
         }
     }
+    float castContrast = 1;
+#ifdef ASVC_REPLAY
+    // Soften the cloud's own shadows and let the atmospheric background
+    // show through. Scale premultiplied colour and opacity together.
+    if (limb>0 && o.light.a>0) {
+        float e = dot(normalize(p+d*limbRange),sun.xyz);
+        float3 sky = display(replayHazeCol(e,dot(d,sun.xyz))*smoothstep(-.10,.13,e)+.003);
+        o.light.rgb = lerp(o.light.rgb,sky*o.light.a,.48*limb);
+        o.light *= 1-.61*limb;
+    }
+    // Surface shadows lose contrast sooner than the bank above them.
+    castContrast = 1-smoothstep(.03,.96,limb);
+#endif
     // Single lexical shadowAt() call site keeps FXC bytecode and VGPR count low.
     // Skip under opaque clouds where (1 - sum.a) hides the ground shadow anyway.
-    [branch] if (surface < 1e8 && sun.w>0 && (style.w==3 || o.light.a<.99)) {
+    [branch] if (castContrast>0 && surface < 1e8 && sun.w>0 && (style.w==3 || o.light.a<.99)) {
         float3 gPos = p+d*surface;
-        o.guide.y = shadowAt(gPos) * exp(-airColumn(height, length(gPos)-eye.w, surface, alongRay, rMid)/46000) * (1-.72*farBlend);
+        o.guide.y = castContrast * shadowAt(gPos) * exp(-airColumn(height, length(gPos)-eye.w, surface, alongRay, rMid)/46000) * (1-.72*farBlend);
     }
     // Reuse variance only for the diagnostic, which bypasses reprojection.
     if (foregroundFX.y==2) o.guide.w = cameraProbes;
+#ifdef ASVC_PROBE_STATS
+    // The count overlay bypasses history. Only the harness reads this target.
+    if (foregroundFX.y==2)
+        o.guide = float4(emptyProbes,refinedProbes,integratedProbes,cameraProbes);
+#endif
     return o;
 }
 

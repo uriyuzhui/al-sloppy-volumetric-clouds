@@ -746,6 +746,74 @@ the same weather stream, time and cameras using the following commands.
 .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr probes --ray-view density --shader-cache .build/shader_cache
 ```
 
+### Horizon experiment
+
+Use `--ray-view stats` for a probe-count image and a per-track
+`<track>_probes.csv` from live tick 19. Rows cover the compact trace viewport,
+top to bottom. Each row contains the number of fresh rays and the sum of
+their density probes. Empty probes, positive samples integrated into opacity,
+and positive probes replaced by a finer pass partition the total. Refinement
+is a separate overlapping count of all probes inside those finer passes.
+Hot rays used at least 97 probes. The counters exclude weather, sunlight
+and shadow queries. Readback and instrumented runs are for diagnosis only.
+
+Compare the four harness-only variants with matching replay time, sun,
+camera and sampling settings. Run each into a separate output directory.
+
+```powershell
+foreach ($mode in 'baseline','air','sampling','both') {
+    $dir = ".build/runs/horizon/$mode"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr $mode --horizon $mode --clear-control --res 2560x1440 --steps 32 --divisor 2 --out-dir $dir --shader-cache .build/shader_cache
+}
+```
+
+For counters, replace `--clear-control` with `--ray-view stats` and change
+the output path. For the full motion run use `--cape-motion`. The control
+flag selects the shorter track list. The input stream determines weather.
+Compare moving and settled crops at the sea tangent, especially during
+turns, and check the twilight, zoom, thin cloud and clear-sky controls.
+
+For the RSS limb check replace `--clear-control` with `--limb`. Run a
+second time with `--limb --no-cast` in a separate directory. This zeros
+the surface shadow strength while keeping cloud lighting enabled. Compare
+the same track and tick across runs to measure the visible cast shadow
+after the grazing-angle fade and compositing.
+
+The limb tracks use the Cape replay at 75.87 km, with a 31.4° downward
+pitch, a pan, 5° vertical zoom, twilight and a higher 148 km control.
+The same run includes sunward views at 16, 24 and 36 km, a side view at
+24 km and three views at 12 km with the sun at +5.2°, +0.2° and −3.7°.
+The synthetic background matches the final camera pose and stays fixed
+during motion. The sky gradient, glare and sun disk below 40 km are
+fixture inputs. Check the actual atmosphere and flare with Scatterer.
+
+In replay flight the default fade ramps in over the first 20 km above
+the cloud ceiling. It depends on both cloud entry distance (95–330 km)
+and incidence at the cloud shell. This leaves nearby banks and steep
+downward views intact. The surface shadow fades before the cloud itself.
+The fade leaves the scene haze setting and the ray grid unchanged.
+
+Use `--rss-decks` with the annual stream to compare the original tall
+orbital decks with the current RSS defaults at the same replay time.
+The control overrides the profile with 3,000 / 11,500 / 22,000 m.
+The RSS defaults of 2,500 / 6,500 / 12,500 m keep the orbital layers
+close to the flight decks while preserving relief and shadows. They
+affect orbit and the transition that starts at 160 km on RSS. At
+75.87 km the two flight control images should match.
+
+Flight lighting uses an air column split at closest approach to
+the planet. The replay experiment `air` increases aerial perspective on
+daylit clouds over 20–80 km of equivalent dense air. It leaves cloud
+extinction and the separate scene `haze` setting unchanged. `sampling`
+reduces subdivisions only on long grazing intervals with at least five
+samples, an air column over 20 km and a pixel footprint above 32 m.
+It keeps at least four samples on those intervals and leaves entry
+refinement enabled. The reduction fades out by 64 steps. `both` combines
+these changes. Neither experiment is enabled in the game.
+
+### Procedural sampling checks
+
 Run this separately from the unified suite, which normally prunes raw captures.
 
 ```powershell

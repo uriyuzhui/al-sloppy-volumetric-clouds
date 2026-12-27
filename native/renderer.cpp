@@ -1113,9 +1113,10 @@ struct Renderer {
         if (request && earth->replayMode) {
             const auto& a=request->axes;
             bool custom=a[0][3]>0 && a[0][3]<a[1][3] && a[1][3]<a[2][3] && a[2][3]<=50000;
-            p.replayShells[0]=custom ? a[0][3] : 3000.f;
-            p.replayShells[1]=custom ? a[1][3] : 11500.f;
-            p.replayShells[2]=custom ? a[2][3] : 22000.f;
+            const bool small=p.camera[3]<1000000.f;
+            p.replayShells[0]=custom ? a[0][3] : (small ? 3000.f : 2500.f);
+            p.replayShells[1]=custom ? a[1][3] : (small ? 11500.f : 6500.f);
+            p.replayShells[2]=custom ? a[2][3] : (small ? 22000.f : 12500.f);
         }
         bool previewEarth=request && step.first==asvc_weather::Schedule::preview;
         bool earthReset = usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse;
