@@ -235,9 +235,21 @@ This spatial approximation can change marginal cloud edges. It adds
 no temporal smoothing. The atlas timer includes this local draw.
 The orbital shell, high layer and global atlas refresh schedule are unchanged.
 
+## Stock flight exhaust with MSAA
+
+Map view, tracking station and local flight normally use `AfterForwardAlpha`.
+For stock Kerbin flight with forward MSAA and no Scatterer or EVE, stage 0
+uses `BeforeForwardAlpha` so Unity draws the exhaust over the clouds with
+the original camera depth. The single-sample foreground capture cannot
+share multisampled depth. Stage 4 retains the late draw for comparison.
+To check, fly Acapello on Balanced with 8x MSAA. Compare the same burn
+against dark water and a bright cloud deck, then rotate behind the rocket
+to check that the hull still hides the far plumes. Check the horizon and
+ocean on return from map view. Bright additive exhaust can still wash
+out against white clouds.
+
 ## Scaled-space aurora, solar glare and Principia trails
 
-Map view, tracking station and local flight use `AfterForwardAlpha` by default.
 RSSVE can overwrite earlier map draws, including the regional cover overlay.
 At `stage = 0`, the scaled camera draws ASVC clouds, RSSVE's Earth aurora,
 then Scatterer's Sun flare. EVE normally draws the aurora at queue 2999,

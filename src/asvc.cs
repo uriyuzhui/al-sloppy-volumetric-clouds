@@ -292,6 +292,7 @@ namespace asvc
         bool lastScaled;
         Camera stockCamera;
         bool stockInverted;
+        bool moddedSky;
         float nextPoll;
         MainMenuEnvLogic menu;
         MeshFilter globe;
@@ -329,6 +330,14 @@ namespace asvc
                 configPath=startup.configPath;
                 rss=startup.rss;
                 if (rss) auroraAltitude=EarthAuroraAltitude();
+                else
+                {
+                    // These mods can draw sky or water during the transparent pass.
+                    foreach (var mod in AssemblyLoader.loadedAssemblies)
+                        if (string.Equals(mod.name,"Scatterer",StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(mod.name,"EVEManager",StringComparison.OrdinalIgnoreCase))
+                            moddedSky=true;
+                }
                 defaults=startup.defaults;
                 InstallProfile(startup.data,startup.profile);
                 startupDefines=profile.replayDefines;
@@ -1051,7 +1060,14 @@ namespace asvc
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
             SetWeather(scaled,hold);
             CameraEvent drawStage = Stages[profile.stage];
-            if (first || sequence == 0 || scaled != lastScaled) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
+            // Stock exhaust writes no depth. With MSAA the single-sample
+            // replay textures cannot share camera depth, so let Unity draw
+            // transparencies once against the original depth after clouds.
+            if (stockFlight && !moddedSky && profile.stage==0 && profile.diagnostics==0 &&
+                !semanticMap && rayView==0 && cam.actualRenderingPath==RenderingPath.Forward &&
+                cam.allowMSAA && QualitySettings.antiAliasing>1)
+                drawStage = CameraEvent.BeforeForwardAlpha;
+            if (first || sequence == 0 || scaled != lastScaled || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));
             bool newView = first || sequence == 0 || scaled != lastScaled;
@@ -1327,10 +1343,10 @@ namespace asvc
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
-            if (flight && profile.diagnostics==0 && drawStage!=CameraEvent.AfterSkybox)
-                PrepareFlare(cam);
+            bool afterAlpha = flight && drawStage!=CameraEvent.AfterSkybox && drawStage!=CameraEvent.BeforeForwardAlpha;
+            if (afterAlpha && profile.diagnostics==0) PrepareFlare(cam);
             else ReleaseFlare();
-            if (flight && drawStage!=CameraEvent.AfterSkybox) CaptureExhaust(cam);
+            if (afterAlpha) CaptureExhaust(cam);
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
             if (mapFlare && mapHook!=null && mapHook.isActiveAndEnabled)
