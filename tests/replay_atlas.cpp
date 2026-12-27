@@ -91,6 +91,7 @@ struct Harness {
     Ref<ID3D11Query> disjoint, tBegin, tEnd;
     Ref<ID3D11Buffer> thermalParams;
     int frameId=0;
+    int trailMode=0; // 1 pans over clear depth, 2 pans with moving foreground objects.
     bool sky=false;
 
     bool init(bool software) {
@@ -240,8 +241,36 @@ struct Harness {
             if (planetBg.p) ctx->CopyResource(screen.p, planetBg.p);
             else ctx->ClearRenderTargetView(rtv.p,bg);
             ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
+            Params view=p;
+            if (trailMode) {
+                float angle=.0012f*k;
+                float* basis[]={view.forward,view.up,view.right};
+                for (float* v : basis) {
+                    float y=v[1], z=v[2];
+                    v[1]=y*cosf(angle)-z*sinf(angle);
+                    v[2]=z*cosf(angle)+y*sinf(angle);
+                }
+                if (trailMode==2 && k<0) {
+                    // Reversed D24. The pole and tank clip the cloud rays at
+                    // 300 and 650 m. Uncover the entire image on frame zero.
+                    auto* mask=(unsigned*)calloc(w*h,sizeof(unsigned));
+                    if (!mask) return false;
+                    for (int j=h/4;j<h;j++) {
+                        int pin=w/3+k*2+(h-j)/8;
+                        for (int i=pin;i<pin+5;i++) mask[j*w+i]=unsigned(16777215*.1/300);
+                        int tank=2*w/3+k*2;
+                        for (int i=tank-15;i<tank+15;i++)
+                            if (j<h/4+24 || abs(i-tank)>10) mask[j*w+i]=unsigned(16777215*.1/650);
+                    }
+                    Ref<ID3D11Texture2D> fixture;
+                    D3D11_SUBRESOURCE_DATA data={mask,UINT(w*4),0};
+                    CHECK(device->CreateTexture2D(&desc,&data,&fixture.p));
+                    free(mask);
+                    ctx->CopyResource(depth.p,fixture.p);
+                }
+            }
             ++frameId;
-            SubmitEarth(frameId,(float*)&p,simTime,73129,17,axes);
+            SubmitEarth(frameId,(float*)&view,simTime,73129,17,axes);
             // The deferred context resets after each command list.
             if (thermalParams.p) renderer.ctx->PSSetConstantBuffers(3,1,&thermalParams.p);
             drawEvent(frameId);
@@ -391,7 +420,7 @@ int main(int argc, char** argv) {
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
-    bool zoomContinuity = false;
+    bool zoomContinuity = false, foregroundTrails = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -421,6 +450,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
+        else if (!strcmp(argv[ai], "--foreground-trails")) { morphology = foregroundTrails = true; }
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
         else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
@@ -697,6 +727,50 @@ int main(int argc, char** argv) {
             }
             return p;
         };
+        if (foregroundTrails) {
+            // A slow pan at the Balanced preset keeps the 4x4 refresh active.
+            // Hold the weather fixed and compare identical camera paths.
+            constexpr int w=2560, h=1440;
+            experiment=1;
+            ut=681655;
+            y=.57735027f; x=y*w/h;
+            Params p=pose(20,24,180);
+            p.options[0]=2; p.style[1]=32;
+            p.effects[2]=8; p.effects[3]=.03f;
+            p.sun[0]=.27f; p.sun[1]=-.57f; p.sun[2]=-.7768f;
+            unsigned char* frames[2];
+            for (int pass=0;pass<3;pass++) {
+                H.trailMode=pass==2 ? 2 : 1;
+                // Warm the atlas once, then restart only the history phase.
+                renderer.age=0;
+                snprintf(out,sizeof out,"%s/trail_%d.rgba",outDir,pass);
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,pass ? 32 : 80,out));
+                if (pass) {
+                    EXPECT(renderer.previous.orbit[2]==4);
+                    frames[pass-1]=(unsigned char*)loadFile(out);
+                }
+            }
+            // Measure persistent vertical contours across the cloud bank.
+            // Exclude the horizon where revealing terrain also changes shadows.
+            int worst=0;
+            for (int y0=h/4;y0<3*h/4;y0+=80) for (int i=0;i<w;i++) {
+                int sum=0;
+                for (int j=y0;j<y0+80;j++) {
+                    int delta=0;
+                    for (int c=0;c<3;c++) {
+                        int k=4*(w*j+i)+c;
+                        int e=abs(int(frames[0][k])-frames[1][k]);
+                        if (e>delta) delta=e;
+                    }
+                    sum+=delta;
+                }
+                if (sum>worst) worst=sum;
+            }
+            free(frames[0]); free(frames[1]);
+            printf("Worst 80-pixel foreground trail %.2f / 255\n",worst/80.);
+            EXPECT(worst<8*80);
+            return 0;
+        }
         if (lowMap) {
             // Lower the scaled camera past each deck. Clear depth forces the
             // analytic planet intersection used when map terrain is absent.

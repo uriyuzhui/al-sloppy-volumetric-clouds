@@ -989,6 +989,22 @@ the horizon. Upward rays must stay clear at every height, as must the
 whole frame at and below sea level. The test disables haze to isolate
 the cloud overlay.
 
+### Foreground trails against overcast
+
+Pan past a synthetic pole and water tower at 300 and 650 m. The test
+removes both before the last frame and compares it with the same pan
+over unobstructed sky. Run at 2560 x 1440 with Balanced sampling.
+
+```powershell
+python tests/isolated_clouds.py --case closed --output .build/runs/trails
+.build/replay_atlas.exe .build/runs/trails/closed.asvr 1 --foreground-trails --out-dir .build/runs/trails --shader-cache .build/shader_cache
+```
+
+Compare `trail_1.rgba` and `trail_2.rgba` at native scale. The largest
+mean absolute error in an 80-pixel vertical strip through the middle
+half of the image must stay below 8/255, taking the largest RGB channel
+difference per pixel. This isolates coherent streaks from sampling noise.
+
 ### Low-flight zoom continuity
 
 KSP flight zoom can move the camera while the FOV stays fixed. Use the
