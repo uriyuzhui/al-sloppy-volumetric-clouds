@@ -779,6 +779,9 @@ second time with `--limb --no-cast` in a separate directory. This zeros
 the surface shadow strength while keeping cloud lighting enabled. Compare
 the same track and tick across runs to measure the visible cast shadow
 after the grazing-angle fade and compositing.
+The same `--no-cast` switch works with `--clear-control` on both the
+annual stream and the isolated weather fixtures. Use it to estimate the
+cost ceiling for surface-shadow caching. It also changes the image.
 
 The limb tracks use the Cape replay at 75.87 km, with a 31.4° downward
 pitch, a pan, 5° vertical zoom, twilight and a higher 148 km control.
@@ -787,6 +790,33 @@ The same run includes sunward views at 16, 24 and 36 km, a side view at
 The synthetic background matches the final camera pose and stays fixed
 during motion. The sky gradient, glare and sun disk below 40 km are
 fixture inputs. Check the actual atmosphere and flare with Scatterer.
+
+Use `--limb --physical-sky` for a second background at the same poses.
+For a fixed 12 km camera, frozen replay time and a fixed sun azimuth, add
+`--solar-sweep`. This samples solar elevations of 75°, 30°, 12°, 5.2°,
+0.2°, −1.8°, −3.7° and −6° relative to the local horizontal. The sea
+horizon is about 3.51° below horizontal at this height. Use separate
+output folders since the two track lists share some names.
+
+```powershell
+foreach ($test in 'limb','sweep') {
+    $dir = ".build/runs/sky/$test"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $extra = if ($test -eq 'sweep') { '--solar-sweep' }
+    .build/replay_atlas.exe .build/replay/earth_1962_1963.asvr $test --limb --physical-sky $extra --res 2560x1440 --divisor 2 --steps 32 --out-dir $dir --shader-cache .build/shader_cache
+}
+```
+
+The CPU fixture integrates extinction and in-scattered radiance to the
+first surface intersection or the far side of an 80 km atmosphere. It
+uses [Bruneton's Earth parameters](https://ebruneton.github.io/precomputed_atmospheric_scattering/atmosphere/demo/demo.cc.html)
+with the RSS radius, Rayleigh and Henyey–Greenstein aerosol phase functions,
+300 DU ozone, a neutral Lambertian surface, a finite solar disc, and an
+isotropic second scattering estimate. Three wavelengths approximate RGB.
+Exposure is fixed. The atmosphere changes the background only, before
+ASVC draws. It cannot validate Scatterer integration, cloud illumination,
+refraction, lens glare or camera adaptation. Background generation runs
+outside GPU timings. The default benchmark still uses the original sky.
 
 In replay flight the default fade ramps in over the first 20 km above
 the cloud ceiling. It depends on both cloud entry distance (95–330 km)

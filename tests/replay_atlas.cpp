@@ -2,6 +2,7 @@
 // Exercises the production native/renderer.cpp + native/earth.h + asvc.hlsl pipeline.
 #define ASVC_PROFILE
 #include "../native/renderer.cpp"
+#include "flight_atmosphere.h"
 
 #define EXPECT(test) do { if (!(test)) { fprintf(stderr,"Replay atlas check failed at %d: %s\n",__LINE__,#test); return 1; } } while(0)
 
@@ -108,7 +109,7 @@ struct Harness {
 
     // Fill a realistic cosine-lit ocean sphere + pitch-black space background for orbital tests
     // (lets clouds, translucency, limb haze, and ground shadows composite cleanly over ocean & black space).
-    void makePlanetBg(int w, int h, const Params& p, ID3D11Texture2D** outTex, bool flightSky=false) {
+    void makePlanetBg(int w, int h, const Params& p, ID3D11Texture2D** outTex, bool flightSky=false, bool physicalSky=false) {
         uint8_t* buf = (uint8_t*)malloc((size_t)w * h * 4);
         double ex = p.camera[0], ey = p.camera[1], ez = p.camera[2], R = p.camera[3];
         double lx = p.forward[0], ly = p.forward[1], lz = p.forward[2];
@@ -117,6 +118,10 @@ struct Harness {
         double sx = p.sun[0],     sy = p.sun[1],     sz = p.sun[2];
         double sLen = sqrt(sx*sx + sy*sy + sz*sz);
         if (sLen > 1e-6) { sx /= sLen; sy /= sLen; sz /= sLen; }
+        static FlightAtmosphere atmosphere={};
+        double radius=sqrt(ex*ex+ey*ey+ez*ez);
+        if (physicalSky)
+            atmosphere.build(R*.001,(radius-R)*.001,(ex*sx+ey*sy+ez*sz)/radius);
         for (int y = 0; y < h; y++) {
             double v = (y + 0.5) / h;
             double fy = 1.0 - 2.0 * v;
@@ -132,7 +137,10 @@ struct Harness {
                 double c = ex*ex + ey*ey + ez*ez - R*R;
                 double disc = b*b - c;
                 double cr = 0.002, cg = 0.004, cb = 0.010; // Pitch-black space
-                if (disc > 0 && -b - sqrt(disc) > 0) {
+                if (physicalSky) {
+                    auto color=atmosphere.sample(b/radius,sx*dx+sy*dy+sz*dz);
+                    cr=color.v[0]; cg=color.v[1]; cb=color.v[2];
+                } else if (disc > 0 && -b - sqrt(disc) > 0) {
                     double t = -b - sqrt(disc);
                     double nx = (ex + dx*t) / R, ny = (ey + dy*t) / R, nz = (ez + dz*t) / R;
                     double sunDot = nx*sx + ny*sy + nz*sz;
@@ -155,7 +163,7 @@ struct Harness {
                     cg = pow(fmax(0.0, fmin(1.0, lg)), 1.0 / 2.2);
                     cb = pow(fmax(0.0, fmin(1.0, lb)), 1.0 / 2.2);
                 } else if (-b > 0) {
-                    // Thin atmospheric Rayleigh halo just above the limb (matches KSP Scatterer + ISS!)
+                    // Synthetic halo for the orbital control. No Scatterer in this harness.
                     double tx = ex + dx*(-b), ty = ey + dy*(-b), tz = ez + dz*(-b);
                     double rMin = sqrt(tx*tx + ty*ty + tz*tz);
                     double alt = rMin - R;
@@ -169,14 +177,14 @@ struct Harness {
                         cb = pow(fmax(0.0, fmin(1.0, 0.92 * halo)), 1.0 / 2.2);
                     }
                 }
-                if (sky && !(disc > 0 && -b - sqrt(disc) > 0)) {
+                if (!physicalSky && sky && !(disc > 0 && -b - sqrt(disc) > 0)) {
                     double nearHorizon=exp(-3.8*fmax(0.,b/(R+1500)));
                     cr=.14+.51*nearHorizon; cg=.36+.43*nearHorizon; cb=.68+.24*nearHorizon;
                 }
                 // The orbital halo ends abruptly on upward rays inside the
                 // atmosphere. Give the low flight fixtures a continuous test
                 // backdrop. This is rendered before ASVC and never lights it.
-                if (flightSky && !(disc>0 && -b>0)) {
+                if (!physicalSky && flightSky && !(disc>0 && -b>0)) {
                     double h=fmax(0.,(b+sqrt(c))/sqrt(c+R*R));
                     double mu=fmin(1.,sx*dx+sy*dy+sz*dz);
                     double belt=exp(-6*h), day=fmin(1.,fmax(0.,(sx+.08)/.23));
@@ -394,7 +402,7 @@ int main(int argc, char** argv) {
     bool clearControl = false;
     int rayView = 0;
     bool probeStats=false, horizonAir=false, horizonSampling=false;
-    bool limbViews=false, noCast=false, compareDecks=false;
+    bool limbViews=false, noCast=false, compareDecks=false, physicalSky=false, solarSweep=false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
     bool runTemporal = false;
@@ -464,6 +472,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--cape-motion")) { capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--clear-control")) { clearControl = capeMotion = runBench = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--limb")) { limbViews = clearControl = capeMotion = runBench = true; runAtlas = false; }
+        else if (!strcmp(argv[ai], "--solar-sweep")) { solarSweep=true; }
+        else if (!strcmp(argv[ai], "--physical-sky")) { physicalSky=true; }
         else if (!strcmp(argv[ai], "--no-cast")) noCast=true;
         else if (!strcmp(argv[ai], "--horizon")) {
             EXPECT(ai+1<argc);
@@ -518,7 +528,8 @@ int main(int argc, char** argv) {
 
     Harness H;
     EXPECT((!horizonAir && !horizonSampling) || (runBench && capeMotion && !semantics && !warpBench));
-    EXPECT(!noCast || limbViews);
+    EXPECT(!noCast || (clearControl && !capeRange && !capeDetail && profilePass==ProfilePass::Normal));
+    EXPECT(!(physicalSky || solarSweep) || limbViews);
     EXPECT(!compareDecks || (!kerbin && !isolated && !stormView && !runBench));
     EXPECT(!limbViews || (!capeRange && !capeDetail && !semantics && !warpBench && profilePass==ProfilePass::Normal));
     EXPECT(!probeStats || (clearControl && profilePass==ProfilePass::Normal && !capeRange && !capeDetail));
@@ -654,7 +665,7 @@ int main(int argc, char** argv) {
         struct View { const char* name; float height,pitch,yaw; int settle; };
         if (compareDecks) {
             // Fixed time and sun. Hold the tangent in frame across the
-            // 160–209.5 km RSS handoff, then inspect a narrow orbital view.
+            // 160â€“209.5 km RSS handoff, then inspect a narrow orbital view.
             const View views[]={{"flight",75870,-31.4f,0,32},{"start",160000,-31,0,32},
                 {"blend",185000,-31,0,32},{"end",210000,-31,0,2},
                 {"orbit",320000,-31,0,2},{"zoom",320000,-18,0,2}};
@@ -693,7 +704,7 @@ int main(int argc, char** argv) {
                 {"mixed",9.5f,-28.5f,150,14,150},
                 {"mixed-flight",9.5f,-28.5f,2300,-8,150}};
             // Match a 36 km vertical footprint at the low cloud plane.
-            // Cross both ends of Kerbin's 40–70 km shell blend at fixed UT.
+            // Cross both ends of Kerbin's 40â€“70 km shell blend at fixed UT.
             const float climbKm[]={30,40,47.5f,55,62.5f,70,90};
             // Replay identical wind intervals in volume, blend and orbit.
             const float driftKm[]={40,55,70};
@@ -1413,8 +1424,16 @@ int main(int argc, char** argv) {
                 {"sun36",0,.5f,-10,36000}, {"side24",0,.5f,-10,24000},
                 {"sunLow",0,0,-7,12000}, {"sunSet",0,0,-7,12000}, {"sunLate",0,0,-7,12000}
             };
-            const Track* tracks=limbViews ? limb : standard;
-            const int nTracks=limbViews ? sizeof limb/sizeof *limb : sizeof standard/sizeof *standard;
+            const Track sweepSun[]={
+                {"sun75",0,0,-7,12000}, {"sun30",0,0,-7,12000},
+                {"sun12",0,0,-7,12000}, {"sunLow",0,0,-7,12000},
+                {"sunSet",0,0,-7,12000}, {"sunDip",0,0,-7,12000},
+                {"sunLate",0,0,-7,12000}, {"sunNight",0,0,-7,12000}
+            };
+            const float sweepElev[]={75,30,12,5.2f,.2f,-1.8f,-3.7f,-6};
+            static_assert(sizeof sweepElev/sizeof *sweepElev==sizeof sweepSun/sizeof *sweepSun,"solar sweep");
+            const Track* tracks=solarSweep ? sweepSun : limbViews ? limb : standard;
+            const int nTracks=solarSweep ? sizeof sweepSun/sizeof *sweepSun : limbViews ? sizeof limb/sizeof *limb : sizeof standard/sizeof *standard;
             const float halfY=.57735027f, halfX=halfY*RW/RH;
             const bool capture = capeRange || capeDetail;
             if (capeMotion && !capture) printf("track tick stride total_ms setup_ms atlas_ms light_ms march_ms history_ms resolve_ms\n");
@@ -1444,12 +1463,12 @@ int main(int argc, char** argv) {
                         const bool strato=sc.height<40000;
                         const bool sunward=!strncmp(sc.name,"sun",3);
                         const float f=strato ? .72f : !strcmp(sc.name,"limbZoom") ? .0756f : 1.f;
-                        const float e=!strcmp(sc.name,"dusk") ? -.045f :
+                        const float e=solarSweep ? sinf(sweepElev[ti]*.017453293f) : !strcmp(sc.name,"dusk") ? -.045f :
                             !strcmp(sc.name,"sunLow") ? .09f :
                             !strcmp(sc.name,"sunSet") ? .004f :
                             !strcmp(sc.name,"sunLate") ? -.064f : .16f;
-                        const float sySun=sunward ? sqrtf(1-e*e-.14f*.14f) : .67f;
-                        const float szSun=sunward ? -.14f : sqrtf(1-e*e-.67f*.67f);
+                        const float sySun=solarSweep ? sqrtf(1-e*e)*sqrtf(1-.14f*.14f) : sunward ? sqrtf(1-e*e-.14f*.14f) : .67f;
+                        const float szSun=solarSweep ? -.14f*sqrtf(1-e*e) : sunward ? -.14f : sqrtf(1-e*e-.67f*.67f);
                         return Params{{6371000+sc.height,0,0,6371000},
                             {0,-sy*halfX*f,cy*halfX*f,.1f},{cp*halfY*f,-sp*cy*halfY*f,-sp*sy*halfY*f,3000000},
                             {sp,cp*cy,cp*sy,0},{e,sySun,szSun,noCast ? 0.f : .5f},{1350,6900,.36f,.0017f},
@@ -1458,13 +1477,13 @@ int main(int argc, char** argv) {
                     }
                     return Params{{6371000+sc.height-arm*sp,-arm*cp*cy,z-arm*cp*sy,6371000},
                         {0,-sy*halfX,cy*halfX,.1f},{cp*halfY,-sp*cy*halfY,-sp*sy*halfY,3000000},
-                        {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,.5f},{1350,6900,.36f,.0017f},
+                        {sp,cp*cy,cp*sy,0},{.58f,.48f,.66f,noCast ? 0.f : .5f},{1350,6900,.36f,.0017f},
                         {1.65f,fbSteps,float(fmod(benchUT,21600.)*(6.283185307/21600.)),float(rayView)},
                         {fbDiv,0,0,12500},{.45f,.5f}};
                 };
                 if (limbViews) {
                     planet.clear();
-                    H.makePlanetBg(RW,RH,pose(19),&planet.p,sc.height<40000);
+                    H.makePlanetBg(RW,RH,pose(19),&planet.p,sc.height<40000,physicalSky);
                     EXPECT(planet.p);
                 }
                 H.frameId+=10;
@@ -1506,7 +1525,7 @@ int main(int argc, char** argv) {
                 for (int i=-warmup;i<20;i++) {
                     // Hold the first instant while priming the longer bake.
                     // Starting earlier would alter integrated wind.
-                    if (capeMotion && (i==-warmup || i>-24)) benchUT+=.025;
+                    if (capeMotion && !solarSweep && (i==-warmup || i>-24)) benchUT+=.025;
                     double ms=0;
                     renderFrame(pose(i<0 ? 0 : i),axes,&ms);
                     EXPECT(ms>=0 && renderer.lastId==H.frameId);
