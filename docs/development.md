@@ -164,7 +164,7 @@ This spatial approximation can change marginal cloud edges. It adds
 no temporal smoothing. The atlas timer includes this local draw.
 The orbital shell, high layer and global atlas refresh schedule are unchanged.
 
-## Scaled-space aurora and solar glare
+## Scaled-space aurora, solar glare and Principia trails
 
 Map view, tracking station and local flight use `AfterForwardAlpha` by default.
 RSSVE can overwrite earlier map draws, including the regional cover overlay.
@@ -174,7 +174,21 @@ before ASVC. Above the altitude in the patched `EarthAurorasBase` config
 (40 km by default), ASVC suppresses that scaled mesh during culling and
 records its draw with the current EVE material in the late command buffer.
 The renderer is restored after the camera finishes. The flare and aurora
-are selected independently. Stage 4 leaves both original draws in place.
+are selected independently. Stage 4 preserves the original order for the
+aurora, flare and trajectory lines.
+
+With Scatterer's Sun hook active, stage 0 temporarily moves Principia's
+default additive line material from queue 3000 to Scatterer's sky queue
+2998. Unity then sorts the trail meshes with the sky by distance. This
+lets the atmosphere fade distant lines at the limb while nearby lines
+stay visible. Sorting is per mesh, so check long paths that cross both
+sides of the planet. ASVC restores the shader default after the camera
+renders. An unknown Principia material or custom queue is left alone.
+
+In RSS map view, compare stages 4 and 0 at the same dark-side angle
+at 1× and 1,000×. Look for a gradual fade on distant lines and a
+continuous foreground line across the limb. Repeat at the terminator.
+Check KSP.log for `Principia trails sorted with Scatterer sky`.
 
 For an RSS night-side check, center the polar glow over a cloud bank and
 compare stages 4 and 0 with the camera fixed. Look for a continuous aurora

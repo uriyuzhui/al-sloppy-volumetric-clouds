@@ -1018,6 +1018,10 @@ namespace asvc
         MeshRenderer auroraRenderer, queuedAurora, queuedFlare;
         MeshFilter auroraFilter;
         MaterialPropertyBlock auroraProperties;
+        MonoBehaviour trajectoryHook;
+        System.Reflection.FieldInfo trajectoryMaterialField;
+        Material queuedTrails;
+        bool trailsLogged;
 
         // RSSVE supplies a luminous EVE 2D layer. Use the patched altitude so
         // observers below it still see clouds in front of the aurora.
@@ -1054,6 +1058,45 @@ namespace asvc
                 var obj=field==null ? null : field.GetValue(flare) as GameObject;
                 mapRenderer=obj==null ? null : obj.GetComponent<MeshRenderer>();
                 mapFilter=obj==null ? null : obj.GetComponent<MeshFilter>();
+                FindMapTrails(cam);
+            }
+        }
+
+        // Principia submits transient line meshes during pre-cull. There is
+        // no scene Renderer to defer. Only touch its own additive material.
+        void FindMapTrails(Camera cam)
+        {
+            trajectoryHook=null;
+            trajectoryMaterialField=null;
+            foreach (MonoBehaviour hook in cam.GetComponents<MonoBehaviour>())
+            {
+                if (hook==null || hook.GetType().FullName!="principia.ksp_plugin_adapter.RenderingActions") continue;
+                Type lines=hook.GetType().Assembly.GetType("principia.ksp_plugin_adapter.GLLines");
+                if (lines==null) continue;
+                var field=lines.GetField("line_material_",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                if (field==null || field.FieldType!=typeof(Material)) continue;
+                trajectoryHook=hook;
+                trajectoryMaterialField=field;
+                break;
+            }
+        }
+
+        void QueueMapTrails(Camera cam)
+        {
+            if (trajectoryHook==null || !trajectoryHook.isActiveAndEnabled) return;
+            Material lines=trajectoryMaterialField.GetValue(null) as Material;
+            if (lines==null || lines.shader==null || lines.shader.name!="KSP/Particles/Additive" ||
+                lines.renderQueue!=3000 || lines.shader.renderQueue!=3000) return;
+            // Share Scatterer's sky queue so transparent sorting puts distant
+            // trails behind the sky and nearby meshes in front of it.
+            suppressedCamera=cam;
+            queuedTrails=lines;
+            lines.renderQueue=2998;
+            if (!trailsLogged)
+            {
+                Debug.Log(Prefix+"Principia trails sorted with Scatterer sky");
+                trailsLogged=true;
             }
         }
 
@@ -1119,6 +1162,8 @@ namespace asvc
         void RestoreMapOverlays(Camera cam)
         {
             if (ReferenceEquals(suppressedCamera,null) || suppressedCamera!=cam) return;
+            if (queuedTrails!=null && queuedTrails.renderQueue==2998) queuedTrails.renderQueue=-1;
+            queuedTrails=null;
             if (queuedAurora!=null) queuedAurora.enabled=true;
             if (queuedFlare!=null) queuedFlare.enabled=true;
             queuedAurora=queuedFlare=null;
@@ -1171,7 +1216,10 @@ namespace asvc
             buffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             buffer.IssuePluginEvent(render, sequence);
             if (mapFlare && mapHook!=null && mapHook.isActiveAndEnabled)
+            {
+                QueueMapTrails(cam);
                 queuedFlare=SuppressMapMesh(cam,mapRenderer,mapFilter);
+            }
             stage = drawStage;
             cam.AddCommandBuffer(stage, buffer);
             attached = cam;
