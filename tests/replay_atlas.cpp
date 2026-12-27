@@ -2,7 +2,6 @@
 // Exercises the production native/renderer.cpp + native/earth.h + asvc.hlsl pipeline.
 #define ASVC_PROFILE
 #include "../native/renderer.cpp"
-#include "flight_atmosphere.h"
 
 #define EXPECT(test) do { if (!(test)) { fprintf(stderr,"Replay atlas check failed at %d: %s\n",__LINE__,#test); return 1; } } while(0)
 
@@ -118,7 +117,7 @@ struct Harness {
         double sx = p.sun[0],     sy = p.sun[1],     sz = p.sun[2];
         double sLen = sqrt(sx*sx + sy*sy + sz*sz);
         if (sLen > 1e-6) { sx /= sLen; sy /= sLen; sz /= sLen; }
-        static FlightAtmosphere atmosphere={};
+        static FlightAtmosphere<160,320,512,96,48,96> atmosphere={};
         double radius=sqrt(ex*ex+ey*ey+ez*ez);
         if (physicalSky)
             atmosphere.build(R*.001,(radius-R)*.001,(ex*sx+ey*sy+ez*sz)/radius);
@@ -401,7 +400,9 @@ int main(int argc, char** argv) {
     bool runBench = false, capeMotion = false, capeRange = false, warpBench = false, semantics = false;
     bool clearControl = false;
     int rayView = 0;
-    bool probeStats=false, horizonAir=false, horizonSampling=false;
+    bool probeStats=false, horizonAir=false, horizonOverride=false, horizonSampling=false;
+    bool noScattering=false;
+    float fadeOverride=-1;
     bool limbViews=false, limbOrbit=false, noCast=false, compareDecks=false, physicalSky=false, solarSweep=false;
     bool capeDetail = false, fullGrid = false;
     bool runAtlas = true;
@@ -476,7 +477,14 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--physical-sky")) { physicalSky=true; }
         else if (!strcmp(argv[ai], "--limb-orbit")) { limbOrbit=true; }
         else if (!strcmp(argv[ai], "--no-cast")) noCast=true;
+        else if (!strcmp(argv[ai],"--no-horizon-scattering")) noScattering=true;
+        else if (!strcmp(argv[ai],"--horizon-fade") && ai+1<argc) {
+            char* end=nullptr;
+            fadeOverride=strtof(argv[++ai],&end);
+            EXPECT(end!=argv[ai] && !*end && fadeOverride>=0 && fadeOverride<=1);
+        }
         else if (!strcmp(argv[ai], "--horizon")) {
+            horizonOverride=true;
             EXPECT(ai+1<argc);
             const char* mode=argv[++ai];
             horizonAir=!strcmp(mode,"air") || !strcmp(mode,"both");
@@ -528,7 +536,7 @@ int main(int argc, char** argv) {
     bool fullSuite = !leoOnly && !atlasOnly;
 
     Harness H;
-    EXPECT((!horizonAir && !horizonSampling) || (runBench && capeMotion && !semantics && !warpBench));
+    EXPECT((!horizonOverride && !noScattering && fadeOverride<0) || (runBench && capeMotion && !semantics && !warpBench));
     EXPECT(!noCast || (clearControl && !capeRange && !capeDetail && profilePass==ProfilePass::Normal));
     EXPECT(!(solarSweep || limbOrbit) || limbViews);
     EXPECT(!physicalSky || (clearControl && !capeRange && !capeDetail && !semantics && !warpBench));
@@ -574,7 +582,7 @@ int main(int argc, char** argv) {
     char* src = (char*)malloc(srcLen);
     snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s",
              horizonAir ? "#define ASVC_HORIZON_AIR 1\n" : "",
-             horizonSampling ? "#define ASVC_HORIZON_SAMPLING 1\n" : "",
+             horizonOverride && !horizonSampling ? "#define ASVC_FULL_HORIZON_SAMPLING 1\n" : "",
              probeStats ? "#define ASVC_PROBE_STATS 1\n" : "",
              singleCu ? singleDefines :
              towersOnly ? "#define ASVC_TOWER_FIXTURE 1\n" : "", shader, fixture ? fixture : "");
@@ -1243,7 +1251,7 @@ int main(int argc, char** argv) {
         // Keep wall timings separate from the D3D11 timestamp intervals.
         LARGE_INTEGER frequency={}, beginFrame={}, submitted={}, completed={};
         if (capeMotion) EXPECT(QueryPerformanceFrequency(&frequency));
-        auto renderFrame = [&](const Params& p, const float axes[12], double* outMs) {
+        auto renderFrame = [&](Params p, const float axes[12], double* outMs) {
             if (capeMotion && outMs) QueryPerformanceCounter(&beginFrame);
             H.ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
             if (outMs) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
@@ -1251,6 +1259,8 @@ int main(int argc, char** argv) {
             else H.ctx->ClearRenderTargetView(rtv.p,bg);
             H.ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0.f,0);
             ++H.frameId;
+            if (axes && (noScattering || fadeOverride>=0))
+                p.style[2]=-(noScattering ? 12.f : 10.f)-(fadeOverride>=0 ? fadeOverride : .61f);
             if (axes) SubmitEarth(H.frameId,(float*)&p,benchUT,73129,17,axes);
             else SubmitFrame(H.frameId,(float*)&p);
             drawEvent(H.frameId);
@@ -1591,6 +1601,12 @@ int main(int argc, char** argv) {
                 for (int i=0;i<32;i++) renderFrame(pose(19),axes,nullptr);
                 EXPECT(renderer.lastId==H.frameId);
                 EXPECT(readFrame(&settled));
+                if (isV2 && limbViews) {
+                    const float* h=renderer.previous.horizonSettings;
+                    EXPECT(fabsf(h[0]-(fadeOverride>=0 ? fadeOverride : .61f))<.00001f);
+                    EXPECT(h[2]==(noScattering ? 0.f : 1.f));
+                    if (noScattering) EXPECT(h[1]==0);
+                }
                 double mae,p99;
                 compareBuf(live,settled,mae,p99);
                 printf("lag %s %.4f %.0f\n",sc.name,mae,p99);

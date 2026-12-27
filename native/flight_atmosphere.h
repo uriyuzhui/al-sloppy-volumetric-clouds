@@ -1,14 +1,14 @@
 #pragma once
 #include <math.h>
 
-// Offscreen Earth reference only. Direct and diffuse scattering in a spherical shell.
+// Shared Earth optics for the renderer and offscreen reference. Direct and diffuse scattering in a spherical shell.
 // Distances in km. Optical parameters and ozone profile follow Bruneton's
 // Earth example (https://ebruneton.github.io/precomputed_atmospheric_scattering/
 // atmosphere/demo/demo.cc.html). Equal incident irradiance per wavelength
 // gives a white-balanced, fixed-exposure comparison across solar elevations.
+template<int H,int S,int V,int A,int D,int E>
 struct FlightAtmosphere {
     static constexpr double pi=3.141592653589793, sunRadius=.004675;
-    static constexpr int H=160, S=320, V=512, A=96, D=48, E=96;
     struct Spectrum { double v[3]; };
     Spectrum solar[H+1][S+1], sky[V+1][A+1], beam[V+1];
     Spectrum diffuse[D+1][E+1];
@@ -35,7 +35,7 @@ struct FlightAtmosphere {
         R=radius;
         top=R+80;
         const double wavelength[]={.680,.550,.440}; // micrometres
-        const double crossSection[]={1.209e-25,3.5e-25,1.582e-26}; // m²
+        const double crossSection[]={1.209e-25,3.5e-25,1.582e-26}; // mÂ²
         for (int k=0;k<3;k++) {
             rayleigh[k]=.00124062/sq(sq(wavelength[k]));
             ozone[k]=crossSection[k]*300*2.687e20/15;

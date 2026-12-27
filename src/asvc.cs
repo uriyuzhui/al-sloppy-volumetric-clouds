@@ -77,7 +77,8 @@ namespace asvc
     {
         public readonly float bottom, top, wind, cover, extinction, shadows, scale, divisor, steps, flip, diagnostics;
         public readonly int stage, sunlightProbes;
-        public readonly float cameraTermination;
+        public readonly float cameraTermination, horizonFade;
+        public readonly bool horizonScattering;
         public const int DefaultSunlightProbes = 8;
         public const float DefaultCameraTermination = .03f;
         public readonly float haze, mapDivisor, stormTop, shafts, shine;
@@ -109,13 +110,15 @@ namespace asvc
                 Read(data,"cameraTermination",.001f,.1f) : DefaultCameraTermination;
             flip = Mathf.Round(Read(data,"flipY",-1,1));
             haze = Read(data,"haze",0,1);
+            horizonFade = data.HasValue("horizonFade") ? Read(data,"horizonFade",0,1) : .61f;
+            horizonScattering = !data.HasValue("horizonScattering") || Read(data,"horizonScattering",0,1)==1;
             shafts = data.HasValue("sunShafts") ? Read(data,"sunShafts",0,1) : .8f;
             shine = data.HasValue("planetShine") ? Read(data,"planetShine",0,1) : .65f;
             mapDivisor = Mathf.Round(Read(data,"mapDivisor",1,4));
             diagnostics = Read(data,"diagnostics",0,5);
             stage = (int)Read(data,"stage",0,4);
             foreach (string key in new[]{"divisor","mapDivisor","steps","sunlightProbes","flipY","diagnostics","stage",
-                "earthWeather","menuClouds","restoreExhaust","reducePausedRendering"}) {
+                "earthWeather","horizonScattering","menuClouds","restoreExhaust","reducePausedRendering"}) {
                 if (!data.HasValue(key)) continue;
                 float value=Read(data,key,-1,192);
                 if (value!=Mathf.Round(value) || (key=="earthWeather" && (value<0 || value>1)) ||
@@ -474,7 +477,7 @@ namespace asvc
             "divisor","mapDivisor","steps","sunlightProbes","cameraTermination",
             "extinction","sunShafts","planetShine","shadows","haze","scale","flipY",
             "diagnostics","stage","reducePausedRendering","menuClouds","restoreExhaust",
-            "earthWeather","overcastClosure","sparseCumulus","distantSunProbes",
+            "earthWeather","overcastClosure","horizonFade","horizonScattering","sparseCumulus","distantSunProbes",
             "weakLayerCut","distantSampling","coarseWeather"
         };
         static bool QualityOption(string key)
@@ -496,7 +499,7 @@ namespace asvc
                     QualityOption(k) ? "0" :
                     k=="sunlightProbes" ? Profile.DefaultSunlightProbes.ToString(CultureInfo.InvariantCulture) :
                     k=="cameraTermination" ? Profile.DefaultCameraTermination.ToString(CultureInfo.InvariantCulture) :
-                    k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
+                    k=="horizonFade" ? "0.61" : k=="overcastClosure" ? "0.6" : k=="earthWeather" ? "0" :
                     k=="sunShafts" ? "0.8" : k=="planetShine" ? "0.65" : "1");
             }
             original=fields;
@@ -592,6 +595,8 @@ namespace asvc
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             for (int i=0;i<keys.Length;i++) {
                 if (!replay && (keys[i]=="overcastClosure" || QualityOption(keys[i]))) continue;
+                if (keys[i]=="horizonFade" && !replay) continue;
+                if (keys[i]=="horizonScattering" && (!replay || Path.GetFileName(configPath)!="rss.cfg")) continue;
                 if (keys[i]=="sparseCumulus") GUILayout.Label("Experimental replay options (restart KSP)");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(keys[i]+(values[i]!=original[i] ? " *" : ""),GUILayout.Width(185));
@@ -646,6 +651,9 @@ namespace asvc
                 // Negative values distinguish replay closure from old clients'
                 // nonnegative procedural coverage without changing the frame ABI.
                 frame[22]=-1f-profile.overcastClosure;
+                // Replay derives phase from UT. Use the otherwise unused
+                // phase slot to signal a fade (including zero) to the renderer.
+                frame[26]=-(profile.horizonScattering ? 10f : 12f)-profile.horizonFade;
                 time*=profile.replaySpeed;
             }
             Native.SubmitEarth(sequence,frame,time,profile.seed,bodyId,axes);

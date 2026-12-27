@@ -3,6 +3,7 @@ cbuffer Frame : register(b0) {
     float4 eye, dx, dy, look, sun, layer, style, options, effects, target;
     float4 oldEye, oldDx, oldDy, oldLook, temporal, orbit, foregroundFX;
     float4 lightEast, lightNorth, lightUp, lightInfo; // tangent-radial lighting volume
+    float4 horizonSettings; // x maximum flight opacity loss, y physical sky weight
     float4 replayShells; // configured low, middle, high shell altitudes (m)
 };
 Texture3D<float4> field : register(t0);
@@ -2836,6 +2837,73 @@ float4 cirrus(float3 p,float3 d,float surface,float above) {
     return float4(display(c*smoothstep(-.15,.07,e)+.003)*a,a);
 }
 
+#ifdef ASVC_REPLAY
+// Same optical profiles and solar/indirect tables as the CPU reference.
+// Distances in this pass are km. Rows concentrate near the geometric limb,
+// columns near the solar disc. Texel centres avoid wrap at both extremes.
+Texture2D<float4> skyOptics : register(t27);
+Texture2D<float4> flightSky : register(t28);
+static const float2 skySteps = float2(64,192);
+
+float horizonCos(float radius, float r) {
+    return -sqrt(saturate((r-radius)*(r+radius)/(r*r)));
+}
+
+float4 SkyView(Raster pixel) : SV_Target {
+    float2 uv = (pixel.pos.xy-.5)/skySteps;
+    float R = eye.w*.001, origin = length(eye.xyz)*.001;
+    float horizon = horizonCos(R,origin);
+    float f = 2*uv.y-1;
+    float mu = horizon+f*f*((f<0 ? -1 : 1)-horizon);
+    float cosine = 1-2*uv.x*uv.x;
+    float sunUp = dot(normalize(eye.xyz),sun.xyz);
+    float closest = -origin*mu;
+    float miss2 = origin*origin*(1-mu*mu);
+    float chord = sqrt(max(0,(R+80)*(R+80)-miss2));
+    float begin = max(0,closest-chord);
+    float end = f<0 ? closest-sqrt(max(0,R*R-miss2)) : closest+chord;
+    float ds = max(0,end-begin)/48;
+    float pr = 3*(1+cosine*cosine)/(16*3.14159265);
+    float pm = .36/(4*3.14159265*pow(max(.04,1.64-1.6*cosine),1.5));
+    float3 wave = float3(.680,.550,.440);
+    float3 rayleigh = .00124062/(wave*wave*wave*wave);
+    float3 ozone = float3(1.209,3.5,.1582)*(.00001*300*2.687/15);
+    float3 trans = 1, L = 0;
+    [loop] for (int i=0;i<48 && ds>0;i++) {
+        float t = begin+(i+.5)*ds;
+        float r = sqrt(miss2+(t-closest)*(t-closest));
+        float h = max(0,r-R);
+        float e = clamp((origin*sunUp+t*cosine)/r,-1,1);
+        float tangent = horizonCos(R,r);
+        float a = sqrt(saturate(h/80));
+        float b = sqrt(saturate((e-tangent)/(1-tangent)));
+        float visible = smoothstep(-.004675,.004675,e-tangent);
+        float3 direct = visible*skyOptics.SampleLevel(wrapLinear,
+            (float2(128*b,64*a)+.5)/float2(129,90),0).rgb;
+        float3 ambient = skyOptics.SampleLevel(wrapLinear,
+            (float2(24*(1+sign(e)*sqrt(abs(e))),65+24*a)+.5)/float2(129,90),0).rgb;
+        float3 gas = exp(-h/8)*rayleigh;
+        float dust = exp(-h/1.2)*(.005328/1.2);
+        float3 extinction = gas+dust+saturate(1-abs(h-25)/15)*ozone;
+        float3 source = direct*(gas*pr+dust*.9*pm)+ambient*(gas+dust*.9);
+        float3 tr = exp(-extinction*ds);
+        L += trans*source*(1-tr)/max(1e-9,extinction);
+        trans *= tr;
+    }
+    // The game supplies the surface and sun. Store in-scatter only.
+    return float4(1-exp(-16*L),1-trans.g);
+}
+
+float4 skyAlong(float3 d, float mu, float horizon) {
+    float v = mu-horizon;
+    float row = .5+.5*sign(v)*sqrt(saturate(v/((v<0 ? -1 : 1)-horizon)));
+    float col = sqrt(saturate(.5-.5*dot(d,sun.xyz)));
+    float4 s = flightSky.SampleLevel(wrapLinear,(float2(col,row)*skySteps+.5)/(skySteps+1),0);
+    if (options.y<.5 && target.w<.5) s.rgb = pow(max(0,s.rgb),1/2.2);
+    return s;
+}
+#endif
+
 // Once a cloud cell becomes subpixel, integrate the coverage distribution
 // over its projected footprint. Keep the same weather coordinates and sun.
 float4 distantDeck(float3 p,float3 d,float footprint) {
@@ -2857,7 +2925,8 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
         float opacity = saturate(1.0 - (1.0 - atl.r) * (1.0 - atl.g) * (1.0 - atl.b * .72));
         float3 tint = lerp(float3(1,.36,.15),float3(1,.985,.975),smoothstep(-.06,.24,e));
         float3 c = tint*(.18+.86*pow(saturate(e),.72))*(.84+.18*atl.a);
-        c = lerp(c,float3(.31,.56,.89),.46*smoothstep(1,6,path));
+        // Physical aerial perspective is applied once after the handoff.
+        c = lerp(c,float3(.31,.56,.89),.46*smoothstep(1,6,path)*(1-horizonSettings.y));
         c = c*smoothstep(-.065,.085,e)+.00035;
         return float4(display(c)*opacity,opacity);
     }
@@ -3716,12 +3785,15 @@ Result Volume(Raster r) {
                * (1-smoothstep(.075,.37,saturate((alongRay-limbRange)/(eye.w+ceiling())))) : 0;
 #endif
     [branch] if (end > start) {
-        // Keep volumetric LOD and far-deck handoff strictly independent of camera
-        // FOV (length(dy)) so zooming FOV never rescales step budgets or swaps
-        // cloud models mid-zoom.
+        // Keep the base LOD independent of the lens. The extra handoff
+        // below is restricted to unresolved pixels on grazing replay rays.
         float refFootprint = start * .00075;
 #if !defined(ASVC_TOWER_FIXTURE) && !defined(ASVC_SINGLE_CUMULUS)
         farBlend = smoothstep(320000,1200000,start/style.x);
+#ifdef ASVC_REPLAY
+        float pitch = start*2*length(dy.xyz)/ceil(target.y/options.x);
+        farBlend = max(farBlend,smoothstep(.62,.94,limb)*smoothstep(220,570,pitch));
+#endif
 #endif
         float4 distant = 0;
         if (farBlend>0) {
@@ -3955,8 +4027,8 @@ Result Volume(Raster r) {
             samples = max(samples,min(6,(int)ceil(cuCrossing*probes)));
         }
 #endif
-#if defined(ASVC_REPLAY) && defined(ASVC_HORIZON_SAMPLING)
-        // Offscreen trial. Thin only heavily subdivided grazing intervals.
+#if defined(ASVC_REPLAY) && !defined(ASVC_FULL_HORIZON_SAMPLING)
+        // Thin only heavily subdivided grazing intervals.
         // The near grid, weather bracket, cloud entry refinement and opacity
         // integration still cover the complete ray. Protect zoom and references.
         [branch] if (samples>4 && grid>0 && style.y<64 && t>20000) {
@@ -4127,8 +4199,12 @@ Result Volume(Raster r) {
     if (limb>0 && o.light.a>0) {
         float e = dot(normalize(p+d*limbRange),sun.xyz);
         float3 sky = display(replayHazeCol(e,dot(d,sun.xyz))*smoothstep(-.10,.13,e)+.003);
+        if (horizonSettings.y>0) {
+            float4 scatter = skyAlong(d,dot(normalize(p),d),horizonCos(eye.w,length(p)));
+            sky = lerp(sky,scatter.rgb,horizonSettings.y);
+        }
         o.light.rgb = lerp(o.light.rgb,sky*o.light.a,.48*limb);
-        o.light *= 1-.61*limb;
+        o.light *= 1-horizonSettings.x*limb;
     }
     // Surface shadows lose contrast sooner than the bank above them.
     castContrast = 1-smoothstep(.03,.96,limb);
@@ -4454,6 +4530,24 @@ float4 composite(float4 sum,float shade,float z,float2 uv) {
     if (style.w==2) return float4((saturate(log2(max(1,z))/20)).xxx,1);
     if (style.w==3) return float4(shade.xxx,1);
     if (style.w==4) return float4(rayAt(uv)*.5+.5,1);
+#ifdef ASVC_REPLAY
+    // Replace the most opaque part of the horizon behind the clouds.
+    // Limit the near side by scene depth, and leave the solar disc to KSP.
+    [branch] if (horizonSettings.y>0 && sum.a<1) {
+        float3 dir = rayAt(uv);
+        float mu = dot(normalize(eye.xyz),dir);
+        float tangent = horizonCos(eye.w,length(eye.xyz));
+        float offset = mu-tangent;
+        float belt = 1-smoothstep(0,offset<0 ? .065 : .16,abs(offset));
+        belt *= smoothstep(18000,90000,surfaceDistance(eye.xyz,dir,z));
+        belt *= 1-smoothstep(.99990,.99999,dot(dir,sun.xyz));
+        [branch] if (belt>0) {
+            float4 scatter = skyAlong(dir,mu,tangent);
+            float a = horizonSettings.y*belt*scatter.a;
+            sum += float4(scatter.rgb,1)*(a*(1-sum.a));
+        }
+    }
+#endif
     [branch] if (options.z>0 || shade>0) {
         // Fill the gap between the stock, unfogged terrain and the sky at the
         // limb. Integrate only the last few kilometres of dense lower atmosphere.

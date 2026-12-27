@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include "flight_atmosphere.h"
 
 // The plugin is built without the C++ standard library.
 inline void* operator new(size_t,void* storage) noexcept { return storage; }
@@ -66,6 +67,7 @@ struct Params {
     float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair. y: ray overlay. zw: tiled test offset
     // Stored-field volumes, written on the render thread only (C# never submits these).
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
+    float horizonSettings[4]; // maximum fade and scattering weight, render-only
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
 };
 static float distanceSquared(const float* a,const float* b) {
@@ -379,7 +381,9 @@ struct Renderer {
     Ref<ID3D11VertexShader> vertex;
     Ref<ID3D11PixelShader> transmission, march, localMarch, accumulate, resolve, flare, lightFill;
     Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
-    Target regionTex;
+    Target regionTex, skyView;
+    Ref<ID3D11ShaderResourceView> skyOptics;
+    Ref<ID3D11PixelShader> buildSky;
     Ref<ID3D11PixelShader> buildMasks;
     // The third slot is allocated only for reduced-resolution warp lookahead.
     Target atlas[3], preview;
@@ -422,6 +426,39 @@ struct Renderer {
         lastWindUT=NAN; flightWindAccum=0.0; lastWindBody=0;
     }
 
+    // Only a sun-angle/height table is static. The view integral depends
+    // on altitude and sun elevation and runs separately at low resolution.
+    bool prepareSkyOptics() {
+        if (skyOptics.p) return true;
+        // Match the two texel-centred grids in SkyView. Keep the larger CPU
+        // reference out of the runtime, including its full view table.
+        using Tables = FlightAtmosphere<64,128,1,1,24,48>;
+        struct Storage {
+            Tables table;
+            float pixels[90][129][4];
+        };
+        void* memory=calloc(1,sizeof(Storage));
+        if (!memory) return false;
+        Storage* data=new(memory) Storage;
+        data->table.prepare(6371.);
+        for (int y=0;y<90;y++) for (int x=0;x<(y<65 ? 129 : 49);x++) {
+            const auto& sample=y<65 ? data->table.solar[y][x] : data->table.diffuse[y-65][x];
+            for (int c=0;c<3;c++) data->pixels[y][x][c]=(float)sample.v[c];
+        }
+        D3D11_TEXTURE2D_DESC desc={};
+        desc.Width=129; desc.Height=90;
+        desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+        desc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.Usage=D3D11_USAGE_IMMUTABLE; desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial={data->pixels,sizeof(data->pixels[0]),0};
+        Ref<ID3D11Texture2D> tex;
+        HRESULT result=device->CreateTexture2D(&desc,&initial,&tex.p);
+        free(memory);
+        CHECK(result);
+        CHECK(device->CreateShaderResourceView(tex.p,nullptr,&skyOptics.p));
+        return true;
+    }
+
     bool shaders(const char* src,EarthProvider* provider=nullptr) {
         const bool rep = provider && provider->replayMode;
         Ref<ID3D11PixelShader> generator, gAtlas, bHi, bLo;
@@ -430,9 +467,11 @@ struct Renderer {
             if (!compile(src,"WeatherProbe","ps_5_0",code,false)) return false;
             CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&generator.p));
         }
-        Ref<ID3D11PixelShader> masks;
+        Ref<ID3D11PixelShader> masks,sky;
         if (rep) {
-            Ref<ID3DBlob> maskCode;
+            Ref<ID3DBlob> maskCode,skyCode;
+            if (!compile(src,"SkyView","ps_5_0",skyCode,true) || !prepareSkyOptics()) return false;
+            CHECK(device->CreatePixelShader(skyCode->GetBufferPointer(),skyCode->GetBufferSize(),nullptr,&sky.p));
             if (!compile(src,"RegionalMasks","ps_5_0",maskCode,true)) return false;
             CHECK(device->CreatePixelShader(maskCode->GetBufferPointer(),maskCode->GetBufferSize(),nullptr,&masks.p));
             Ref<ID3DBlob> code, bh, bl;
@@ -485,6 +524,7 @@ struct Renderer {
         flare.take(fs); bake.take(bs); orbit.take(os); direct.take(ds); lightFill.take(ls);
         globalAtlas.take(gAtlas);
         buildMasks.take(masks);
+        buildSky.take(sky);
         if (provider) {
             provider->generate.take(generator);
             provider->blendHi.take(bHi);
@@ -594,6 +634,7 @@ struct Renderer {
             && p.foreground[1]==q.foreground[1] && !memcmp(p.effects,q.effects,sizeof p.effects)
             && !memcmp(p.options,q.options,sizeof p.options) && !memcmp(p.layer,q.layer,sizeof p.layer)
             && !memcmp(p.target,q.target,sizeof p.target)
+            && p.horizonSettings[0]==q.horizonSettings[0] && p.horizonSettings[2]==q.horizonSettings[2]
             && !memcmp(p.replayShells,q.replayShells,3*sizeof(float));
     }
 
@@ -1013,6 +1054,13 @@ struct Renderer {
             // In replay only, layer.z carries closed-deck strength. Old
             // clients still submit procedural coverage in [0,1]. Ignore it.
             p.layer[2]=p.layer[2]<=-1.f && p.layer[2]>=-2.f ? -1.f-p.layer[2] : .6f;
+            // Replay derives its phase from UT, leaving the submitted
+            // phase free for live horizon controls. Legacy phases use
+            // [-2*pi,2*pi], outside both tagged intervals.
+            float code=-p.style[2];
+            bool enabled=code>=10 && code<=11, disabled=code>=12 && code<=13;
+            p.horizonSettings[0]=enabled ? code-10 : disabled ? code-12 : .61f;
+            p.horizonSettings[2]=!small && !disabled ? 1.f : 0.f;
             // SubmitWeather has already scaled UT by replaySpeed. All detail
             // motion must stop with that clock, including the cell pulses.
             p.style[2]=earth->replayV2 ? float(fmod(request->time,21600.)*(6.283185307179586/21600.)) : 0.f;
@@ -1117,6 +1165,12 @@ struct Renderer {
             p.replayShells[0]=custom ? a[0][3] : (small ? 3000.f : 2500.f);
             p.replayShells[1]=custom ? a[1][3] : (small ? 11500.f : 6500.f);
             p.replayShells[2]=custom ? a[2][3] : (small ? 22000.f : 12500.f);
+        }
+        if (!request || !filter || !buildSky.p || eye[3]<6300000 || eye[3]>6450000)
+            p.horizonSettings[1]=0;
+        else {
+            float u=fminf(1.f,fmaxf(0.f,(altitude-1500.f)/4500.f));
+            p.horizonSettings[1]=p.horizonSettings[2]*u*u*(3.f-2.f*u)*(1.f-p.orbit[0]);
         }
         bool previewEarth=request && step.first==asvc_weather::Schedule::preview;
         bool earthReset = usingEarth!=(request!=nullptr) || step.reset || previewEarth!=coarse;
@@ -1449,6 +1503,21 @@ struct Renderer {
         if (lightFilling && !lightVolume[0].read.p) {
             for (int i=0;i<2;i++)
                 if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
+        }
+        if (p.horizonSettings[1]>0) {
+            if (!skyView.read.p && !skyView.create(device.p,65,193,DXGI_FORMAT_R16G16B16A16_FLOAT))
+                return false;
+            if (!reuse) {
+                D3D11_VIEWPORT lut={0,0,65,193,0,1};
+                ctx->RSSetViewports(1,&lut);
+                ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+                ctx->PSSetShaderResources(27,1,&skyOptics.p);
+                ctx->OMSetRenderTargets(1,&skyView.write.p,nullptr);
+                ctx->PSSetShader(buildSky.p,nullptr,0);
+                ctx->Draw(3,0);
+                ctx->OMSetRenderTargets(0,nullptr,nullptr);
+            }
+            ctx->PSSetShaderResources(28,1,&skyView.read.p);
         }
         // Reuse both advected regional masks across the flight and lighting
         // probes in this frame. A failed allocation keeps the direct path.
