@@ -1769,7 +1769,8 @@ float3 singleCumulusLight(float3 c, float height, float sky, float tau, float da
 #ifdef ASVC_REPLAY
 // Sample a warped shell of thermal centres in the advected low-level
 // frame. Height never changes which root owns the updraft.
-float replayCumulus(float3 low, float3 offset, float z, float supply, float fine, float cone) {
+float replayCumulus(float3 low, float3 offset, float z, float supply, float fine, float cone, out float relief) {
+    relief=0;
     if (z>1.53) return 0;
     float3 normal=normalize(low);
     float3 root=normal*(eye.w/(4560*style.x));
@@ -1846,6 +1847,8 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
         mass+=fine*(.19*(skin.g-.49)+.1*(skin.r-.50)-.015);
     }
     float edge=max(.065,cone*2);
+    // Reuse the lobe depth and folds as a relief proxy for the orbital shell.
+    relief=saturate(.24+.75*mass+.66*(m.b-.5)+.50*(l.g-.5));
     // Fade before crossing any square or diagonal cell face.
     float3 dist=abs(cell);
     float border=max(max(dist.x,max(dist.y,dist.z)),dot(dist,float3(2,2,2))/3);
@@ -1953,8 +1956,9 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // must not add extinction to the other mode or dim upper clouds.
     float weight=temporal.w>0 ? saturate(parcel[2].w) : 0;
     [branch] if (weight>0) {
+        float unusedRelief;
         float cu=replayCumulus(geographic(pL),offset,
-                                h/parcel[1].x,w.x,fine,cone);
+                                h/parcel[1].x,w.x,fine,cone,unusedRelief);
         tower=max(tower,cu*weight*parcel[2].x);
         if (weight>=1) return tower;
     }
@@ -2844,6 +2848,37 @@ int2 updateOffset(int stride) {
     return int2((phase+y)%stride,stride==3 ? (phase+2*y)%3 : y);
 }
 
+#ifdef ASVC_REPLAY
+// Resolve the low layer in the same geographic frame as flight while
+// individual thermals still span several display pixels. Project the
+// view or shadow ray from the orbital shell onto the live cloud layer.
+float3 orbitalThermal(float3 n, float3 dir, float shell, float footprint, float detail) {
+    float incidence = dot(n,dir);
+    float blend = detail * (1-smoothstep(700,2000,footprint/style.x))
+                * smoothstep(.08,.30,abs(incidence));
+    [branch] if (blend<=0) return 0;
+    // The maximum weather perturbation is .28. With less than .10
+    // residual cumulus the flight blend cannot exceed its .38 onset.
+    float4 sem = replaySem.SampleLevel(wrapLinear,geoUV(geographic(n)),0);
+    [branch] if (sem.r+sem.g+sem.b>=.90) return 0;
+    FlightWeather w = weather(n);
+    blend *= w[2].w;
+    [branch] if (blend<=0) return 0;
+    // A single sample through the broad part of each updraft
+    // approximates its optical column without a second march.
+    float depth = w[1].x*(layer.y-layer.x);
+    float alt = layer.x+w[0].z*(layer.y-layer.x)+.32*depth;
+    float3 pos = n*(eye.w+shell)+dir*((alt-shell)/incidence);
+    float3 low = geographic(flightAdvectLow(pos));
+    float3 offset = earthOffset(normalize(pos));
+    float filterWidth = min(.34,footprint/(3400*style.x));
+    float relief;
+    float rho = replayCumulus(low,offset,.32,w[0].x,0,filterWidth,relief);
+    float opacity = 1-exp(-rho*w[2].x*layer.w*depth*.66);
+    return float3(opacity,blend,relief);
+}
+#endif
+
 Result Orbit(Raster r) {
     if (orbit.z>1) {
         int2 stride = updatePitch();
@@ -2881,6 +2916,9 @@ Result Orbit(Raster r) {
     // heightfield shadows, inter-layer parallax shadows, and physical Rayleigh-red terminator lighting!
 #ifdef ASVC_EARTH
     [branch] if (temporal.w>0 && isReplay()) {
+        // Fade across the whole frame as the planet recedes. A cutoff
+        // based solely on local pixel size carves a circle out of the atlas.
+        float detail = smoothstep(1.45,3.55,diameter);
         float hLow = replayShells.x;
         float hMid = replayShells.y;
         float hHigh = replayHigh;
@@ -2908,6 +2946,15 @@ Result Orbit(Raster r) {
                 float limbFade = smoothstep(.02, .12, abs(dot(nS, d)));
                 float rawA = sh == 0 ? sS.r : (sh == 1 ? sS.g : sS.b);
                 rawA *= layerPresence(regionMask(gnS,sh));
+                float resolved = 0, thermalRelief = 0;
+#ifdef ASVC_REPLAY
+                [branch] if (sh==0 && detail>0) {
+                    float3 cu = orbitalThermal(nS,d,hLow,footS,detail);
+                    resolved = cu.y;
+                    thermalRelief = cu.z;
+                    rawA = lerp(rawA,cu.x,cu.y);
+                }
+#endif
                 float aS;
                 if (sh < 2) {
                     float boostK = sh == 0 ? 1.25 : 1.24;
@@ -2928,12 +2975,13 @@ Result Orbit(Raster r) {
                     float skyVis = smoothstep(skyVisLo, skyVisHi, eS);
                     float dayS = max(earthVis, skyVis);
 
-                    float reliefW = sh == 2 ? smoothstep(.14, .62, sS.a) : 1.0;
+                    float reliefW = sh == 2 ? smoothstep(.14, .62, sS.a) : 1.0-resolved;
                     float edgeLo = sh == 0 ? .18 : .22;
                     float edgeHi = sh == 0 ? .62 : .68;
                     float edgeClean = smoothstep(edgeLo, edgeHi, aS);
                     float slopeS = 0, selfSh = 0;
-                    float h0 = dot(sS, chW);
+                    // The atlas relief belongs to a different cloud footprint.
+                    float h0 = lerp(dot(sS, chW),thermalRelief,resolved);
                     if (earthVis > .01 && reliefW > .02) {
                         float relLo = sh == 0 ? 3400.0 : (sh == 1 ? 4800.0 : 6800.0);
                         float relHi = sh == 0 ? 5200.0 : (sh == 1 ? 8000.0 : 10800.0);
@@ -3030,6 +3078,12 @@ Result Orbit(Raster r) {
                         float leoVal = sh == 0 ? leoSh.r : (sh == 1 ? leoSh.g : leoSh.b);
                         shVal = lerp(shVal, leoVal, useLeo);
                     }
+#ifdef ASVC_REPLAY
+                    [branch] if (sh==0 && detail>0) {
+                        float3 cu = orbitalThermal(normalize(ground+sun.xyz*tr),sun.xyz,hLow,pitch*sqrt(viewPath),detail);
+                        shVal = lerp(shVal,cu.x,cu.y);
+                    }
+#endif
                     // Soft penumbra & Rayleigh-veiled max opacity: cool dark navy up close, slightly richer on full disks!
                     float edgeA = sh == 2 ? .28 : .24;
                     float edgeB = sh == 2 ? .90 : .88;

@@ -72,6 +72,24 @@ def cumulus_rows(folder, field=False):
                   (*np.percentile(reversal, [95, 99]), 100 * (red > 120).mean()))
 
 
+def cumulus_climb(folder):
+    """Track apparent cloud area and overlap across the fixed-footprint climb."""
+    from PIL import Image
+    print(folder, 'altitude_m bright_pct overlap_with_40km_pct')
+    baseline = np.memmap(folder / 'climb-40000.rgba', dtype='u1', mode='r')
+    baseline = baseline.reshape(540, 960, 4)[:, :, 0] > 120
+    for altitude in (30000, 40000, 47500, 55000, 62500, 70000, 90000):
+        path = folder / f'climb-{altitude}.rgba'
+        data = np.fromfile(path, dtype='u1').reshape(540, 960, 4)
+        Image.fromarray(data[:, :, :3]).save(path.with_suffix('.png'))
+        # Daylit clouds against the dark ocean in these two camera paths.
+        # Changing the sun, surface or exposure requires a different mask.
+        mask = data[:, :, 0] > 120
+        union = (mask | baseline).sum()
+        overlap = 100 * (mask & baseline).sum() / union if union else np.nan
+        print(altitude, '%.2f %.2f' % (100 * mask.mean(), overlap))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('captures', type=Path, nargs='?', default=Path('.build'))
@@ -81,7 +99,14 @@ def main():
                     help='save 960x540 replay PNGs and measure stripes under the sparse cloud')
     cu.add_argument('--cu-field', action='store_true',
                     help='save 960x540 field PNGs and measure stripes in the road view')
+    cu.add_argument('--cu-climb', action='store_true',
+                    help='save 960x540 ascent PNGs and compare with the 40 km view')
     args = ap.parse_args()
+    if args.cu_climb:
+        if args.reference:
+            cumulus_climb(args.reference)
+        cumulus_climb(args.captures)
+        return
     if args.cu_replay or args.cu_field:
         if args.reference:
             cumulus_rows(args.reference, args.cu_field)

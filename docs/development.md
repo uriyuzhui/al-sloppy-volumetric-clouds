@@ -169,7 +169,7 @@ lookup in the existing blue-noise tile ranks candidate centres within
 that field. Bind the tile before lighting and transmission so the sun
 and camera see the same clouds. The flight view deliberately leaves
 more openings than the regional cover fraction alone would suggest.
-This adjustment leaves the replay data and orbital atlas unchanged.
+This adjustment leaves the replay data and baked orbital atlas unchanged.
 
 Each centre has a main updraft and an offset shoulder. Two smaller
 lobes grow from the main updraft along opposite sides of an oblique
@@ -177,6 +177,15 @@ axis. A weak updraft hides more of the tip inside the parent. Taper
 increases with height so the crown can branch above a wider base.
 All four lobes share the same folds, erosion samples and extinction.
 They form one density field for camera, lighting and shadow rays.
+
+In close orbital views, the low shell samples those same centres at
+32% of the local cloud depth. The camera and sunlight rays intersect
+this level separately. The lobe depth and folds approximate relief.
+This single slice preserves openings through the flight transition,
+though individual silhouettes and shading can still change. The
+regional atlas gradually takes over with increasing pixel footprint,
+grazing angles and decreasing apparent planet size. A globe smaller
+than 1.45 frame heights uses the atlas alone.
 
 The camera march integrates scattered light along the line of sight.
 At each lit sample, `optical` or the light volume supplies the optical
@@ -223,6 +232,21 @@ python tests/isolated_clouds.py --case cumulus --output .build/runs/cu-sampling
 .build/replay_atlas.exe .build/runs/cu-sampling/cumulus.asvr cu --kerbin --cu-field --software --steps 32 --divisor 1 --res 960x540 --out-dir .build/runs/cu-field --shader-cache .build/shader_cache
 python tests/check_sampling.py --cu-field .build/runs/cu-field
 ```
+
+Add `--cu-climb` to either Kerbin capture above to hold a 36 km vertical
+span at 1,350 m and inspect the same weather through the 40–70 km blend.
+Each altitude is a camera cut at fixed replay time. For example, run
+
+```powershell
+.build/replay_atlas.exe .build/replay/earth_1962_1963.asvr cu --kerbin --cu-replay --cu-climb --software --steps 32 --divisor 2 --res 960x540 --out-dir .build/runs/cu-ascent --shader-cache .build/shader_cache
+python tests/check_sampling.py --cu-climb .build/runs/cu-ascent
+```
+
+Inspect the exported PNGs for double layers, drifting shadows and
+lost openings. The script reports the fraction of pixels with red
+above 120 and their intersection over union with the 40 km mask.
+These daylight ocean diagnostics depend on exposure and parallax.
+They do not measure the ERA5 cover fraction.
 
 Run `python tests/isolated_clouds.py --render --body kerbin --case cu-sparse --case cumulus --case cu-developing`.
 Alongside the usual views, these cases produce three vertical views

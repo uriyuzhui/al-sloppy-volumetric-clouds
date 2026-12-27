@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool stormView = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
-    bool singleCu = false, cuField = false, cuReplay = false, software = false;
+    bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, software = false;
     uint32_t cuSeed=0;
     float cuLobes=0, cuDensity=0;
     float edgeStrength = -1;
@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--single-cu")) { morphology = isolated = singleCu = true; }
         else if (!strcmp(argv[ai], "--cu-field")) { morphology = isolated = cuField = true; }
         else if (!strcmp(argv[ai], "--cu-replay")) { morphology = cuReplay = true; }
+        else if (!strcmp(argv[ai], "--cu-climb")) { cuClimb = true; }
         else if (!strcmp(argv[ai], "--software")) { software = true; }
         else if (!strcmp(argv[ai], "--cu-seed")) {
             char* end=nullptr;
@@ -429,6 +430,7 @@ int main(int argc, char** argv) {
     EXPECT(!cuField || (!singleCu && !towersOnly));
     EXPECT(singleCu || (!cuSeed && !cuLobes && !cuDensity));
     EXPECT(!cuReplay || (kerbin && !isolated && !stormView));
+    EXPECT(!cuClimb || (kerbin && (cuField || cuReplay) && !stormView));
     EXPECT(!software || (morphology && !measureHolds && !runBench));
     H.sky=isolated || cuReplay;
     if (software) puts("CPU software rendering (WARP). Disregard frame timings.");
@@ -564,10 +566,22 @@ int main(int argc, char** argv) {
                 {"scattered",110.5f,-16.5f,150,14,150},
                 {"mixed",9.5f,-28.5f,150,14,150},
                 {"mixed-flight",9.5f,-28.5f,2300,-8,150}};
+            // Match a 36 km vertical footprint at the low cloud plane.
+            // Cross both ends of Kerbin's 40–70 km shell blend at fixed UT.
+            const float climbKm[]={30,40,47.5f,55,62.5f,70,90};
             auto views=cuReplay ? replayViews : fieldViews;
-            size_t count=(cuReplay ? sizeof replayViews : sizeof fieldViews)/sizeof(FieldView);
+            size_t count=cuClimb ? sizeof climbKm/sizeof *climbKm :
+                         (cuReplay ? sizeof replayViews : sizeof fieldViews)/sizeof(FieldView);
             for (size_t i=0;i<count;i++) {
-                const auto& v=views[i];
+                FieldView v=views[cuClimb ? 0 : i];
+                char label[32];
+                if (cuClimb) {
+                    v.height=1000*climbKm[i];
+                    v.pitch=-90;
+                    v.yaw=0;
+                    snprintf(label,sizeof label,"climb-%05d",int(v.height));
+                    v.name=label;
+                }
                 // A geographic teleport can leave the camera pose identical.
                 // Signal a cut so no history or light volume crosses sites.
                 H.frameId += 10;
@@ -575,8 +589,16 @@ int main(int argc, char** argv) {
                 axes[3]=kerbin?2700:3000;
                 axes[7]=kerbin?5550:11500;
                 axes[11]=kerbin?9150:22000;
+                Params cam=pose(v.height,v.pitch,v.yaw);
+                if (cuClimb) {
+                    float zoom=18000.f/((v.height-1350.f)*y);
+                    for (int k=0;k<3;k++) {
+                        cam.right[k]*=zoom;
+                        cam.up[k]*=zoom;
+                    }
+                }
                 snprintf(out,sizeof out,"%s/%s.rgba",outDir,v.name);
-                EXPECT(H.renderToFileAt(fbW,fbH,pose(v.height,v.pitch,v.yaw),axes,ut,
+                EXPECT(H.renderToFileAt(fbW,fbH,cam,axes,ut,
                                         24,out,&ms,nullptr,true,measureHolds?48:1));
                 if (measureHolds) printf("HOLD %s 48 %.4f\n",v.name,ms);
             }
