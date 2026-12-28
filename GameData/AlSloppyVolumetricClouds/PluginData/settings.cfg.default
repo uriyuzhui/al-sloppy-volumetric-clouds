@@ -125,8 +125,10 @@ ASVC
         // Weather offset in degrees east (-180 to 180).
         weatherOffsetLongitude = 174
 
-        // Stock Kerbin forward flight only. Sample clouds at each supported
-        // exhaust particle (1) or use the legacy 512 m draw order (0).
+        // Extra shading detail under low cloud banks (0 off, 1 full).
+        undersideRelief = 1
+
+        // Depth-aware stock exhaust in compatible forward flight cameras (0 off, 1 on).
         depthAwareExhaust = 1
 
         // Cloud size (0.1-10) and light absorption (0-0.02).
@@ -147,6 +149,12 @@ ASVC
 
         // Weather offset in degrees east (-180 to 180).
         weatherOffsetLongitude = 0
+
+        // Extra shading detail under low cloud banks (0 off, 1 full).
+        undersideRelief = 0
+
+        // Depth-aware stock exhaust in compatible forward flight cameras (0 off, 1 on).
+        depthAwareExhaust = 0
 
         // Cloud size (0.1-10) and light absorption (0-0.02).
         cloudScale = 1.65

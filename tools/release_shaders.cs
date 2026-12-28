@@ -25,7 +25,7 @@ static class ReleaseShaders
         if (!verify) SetShaderCache(Path.GetFullPath("shader_cache"));
         var defaults = new SettingsFile(File.ReadAllText("settings.cfg.default"));
         var profile = new Profile(defaults.Values, earth);
-        string source = Profile.EarthSource("asvc.hlsl", profile.replayDefines, earth);
+        string source = Profile.ReplaySource("asvc.hlsl", profile.replayDefines);
         int compiled = 0;
         var timer = System.Diagnostics.Stopwatch.StartNew();
         if (PrepareReplayShaders(source, delegate(int index, int total) {

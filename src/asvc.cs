@@ -173,7 +173,7 @@ namespace asvc
             data=SettingsFile.Open(configPath,defaults,rss).WithDefaults(defaults);
             profile=new Profile(data,rss);
             shaderTime=File.GetLastWriteTimeUtc(shaderPath);
-            source=Profile.EarthSource(shaderPath,profile.replayDefines,rss);
+            source=Profile.ReplaySource(shaderPath,profile.replayDefines);
             noise=File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
             if (noise.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
             archive=Path.Combine(directory,"Weather",profile.weatherFile);
@@ -463,7 +463,7 @@ namespace asvc
                 if (time != shaderTime)
                 {
                     shaderTime = time;
-                    if (Native.Reload(Profile.EarthSource(shaderPath,startupDefines,rss)) == 0)
+                    if (Native.Reload(Profile.ReplaySource(shaderPath,startupDefines)) == 0)
                         Debug.LogError(Prefix + Native.Report());
                     else Debug.Log(Prefix + "Updated shaders");
                 }
@@ -533,6 +533,8 @@ namespace asvc
         void Activate(Profile next)
         {
             if (profile!=null && profile.preset!=next.preset) ++sequence;
+            if (profile!=null && profile.depthAwareExhaust!=next.depthAwareExhaust)
+                nextPlumeSearch=0;
             profile=next;
             active=next.preset!="NONE";
         }
@@ -1057,7 +1059,7 @@ namespace asvc
         // (Scatterer sky, ocean, flare, glass or screen-space distortion).
         bool QueueEffect(Camera cam,Renderer mesh)
         {
-            if (mesh==null || !mesh.enabled || !mesh.gameObject.activeInHierarchy ||
+            if (mesh==null || !mesh.enabled || mesh.forceRenderingOff || !mesh.gameObject.activeInHierarchy ||
                 (cam.cullingMask & (1 << mesh.gameObject.layer))==0 || !queued.Add(mesh)) return false;
             var particles=mesh as ParticleSystemRenderer;
             var trail=mesh as TrailRenderer;
@@ -1146,7 +1148,7 @@ namespace asvc
                         if (part!=null && !part.transform.IsChildOf(vessel.transform))
                             FindPlumes(part,part.Modules.Contains("ModuleWaterfallFX"));
                 }
-                if (!rss && !moddedSky && !moddedEffects) CacheStockEmitters();
+                if (UseStockDepth) CacheStockEmitters();
             }
         }
 
@@ -1182,6 +1184,8 @@ namespace asvc
         Native.StockParticle[] instances;
         float[] sortKeys;
         bool moddedEffects;
+        // Earth explicitly opts into stock materials while keeping its original draw stage.
+        bool UseStockDepth { get { return profile.depthAwareExhaust && (rss || (!moddedSky && !moddedEffects)); } }
 
         void CacheStockEmitters()
         {
@@ -1393,8 +1397,9 @@ namespace asvc
             }
             CameraEvent drawStage = Stages[profile.stage];
             // Keep the legacy order for unsupported effects and as a fallback.
-            bool stockEffects = stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
-                cam.actualRenderingPath==RenderingPath.Forward;
+            bool forwardEffects = scene==GameScenes.FLIGHT && !scaled && profile.stage==0 &&
+                frame[27]==0 && cam.actualRenderingPath==RenderingPath.Forward;
+            bool stockEffects = forwardEffects && !rss && !moddedSky;
             if (stockEffects)
             {
                 Vessel vessel=FlightGlobals.ActiveVessel;
@@ -1425,10 +1430,13 @@ namespace asvc
                     + " weather offset " + profile.weatherLongitude + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
             }
             SubmitWeather(time,body.GetInstanceID(),TimeWarp.fetch == null ? 0f : TimeWarp.CurrentRate);
-            if (stockEffects && profile.depthAwareExhaust && !moddedEffects &&
+            // Earth keeps its after-alpha sky and flare ordering. Only stock billboards
+            // accepted by SubmitStock are suppressed and excluded from CaptureExhaust.
+            if (forwardEffects && UseStockDepth &&
                 Native.SubmitStockParticles!=null && offset.magnitude-body.Radius<40000*profile.scale &&
-                SubmitStock(cam,flip,tan))
-                drawStage=CameraEvent.BeforeForwardAlpha;
+                SubmitStock(cam,flip,tan)) {
+                if (stockEffects) drawStage=CameraEvent.BeforeForwardAlpha;
+            }
             if (newView || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));

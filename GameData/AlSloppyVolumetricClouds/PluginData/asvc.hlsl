@@ -9,6 +9,7 @@ cbuffer Frame : register(b0) {
     float4 orbitMip30, orbitMip84Light30, orbitLight84Relief, orbitShadow;
     float4 cumulusNoise; // xy cumulus frequency and width, zw global width and frequency scales
     float4 jitter; // xy current and zw previous projection offset in NDC
+    float4 flightLighting; // x: underside relief strength (0 disables the extra samples)
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -2970,11 +2971,11 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     float3 fill = float3(.055,.12,.215)*lerp(.31,1,smoothstep(.0,.5,elev));
     float shade = shelter*smoothstep(.05,.27,elev);
     c = lerp(c,fill*(.52+.48*sky),shade*.58);
-#if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS) && !defined(ASVC_EARTH_PROFILE)
-    // Stock Kerbin banks often sit below the ground-return cutoff. In
+#if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS)
+    // Low banks can sit below the ground-return cutoff. In
     // optically thick shadows, vary diffuse exposure with the advected
     // condensation surface and the smaller billows underneath it.
-    [branch] if (eye.w==600000 && hasWeather() && h<.24 && tau>1 && elev>.045 && geomDist<32000) {
+    [branch] if (flightLighting.x>0 && hasWeather() && h<.24 && tau>1 && elev>.045 && geomDist<32000) {
         float3 low=flightAdvectLow(p);
         float3 q=low/(16900*style.x)*cloudFrequency()+earthOffset(normalize(p));
         float4 n,group;
@@ -2985,7 +2986,7 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
         float relief=1.45*(.49-baseNoise.g)+2.1*(billow.g-.48)+.66*(billow.r-.5);
         float base=(1-smoothstep(.015,.24,h))*smoothstep(1,4,tau);
         float wrap=base*(1-warm)*(1-smoothstep(16000,32000,geomDist));
-        c+=float3(.067,.078,.091)*wrap*clamp(relief,-.41,.59)*saturate(1.25*sky-.35-.48*cast);
+        c+=float3(.067,.078,.091)*wrap*clamp(relief,-.41,.59)*saturate(1.25*sky-.35-.48*cast)*flightLighting.x;
     }
 #endif
     c = lerp(float3(.002,.004,.009),c,day);
@@ -4619,7 +4620,7 @@ Result VolumeTo(Raster r,float z) {
     return o;
 }
 
-#if defined(ASVC_REPLAY) && !defined(ASVC_EARTH_PROFILE)
+#if defined(ASVC_REPLAY)
 struct StockParticle {
     float4 center; // camera xyz (target Y sign applied), diameter
     float4 color;
@@ -4664,7 +4665,7 @@ float4 StockPS(StockVertex v) : SV_Target {
 #endif
 
 Result March(Raster r) {
-#if defined(ASVC_REPLAY) && !defined(ASVC_EARTH_PROFILE)
+#if defined(ASVC_REPLAY)
     // Reuse the flight integrator and its lighting resources. A negative
     // count marks a compact 64-wide target, one texel per visible particle.
     float endpoint = 0;
@@ -4683,7 +4684,7 @@ Result March(Raster r) {
         r.pos.xy = min(int2(r.pos.xy)*stride+updateOffset(stride.x),int2(size)-1)+.5;
         r.uv = r.pos.xy/size;
     }
-#if defined(ASVC_REPLAY) && !defined(ASVC_EARTH_PROFILE)
+#if defined(ASVC_REPLAY)
     [branch] if (endpoint==0) endpoint=flightDepth(int2(r.uv*target.xy));
     return VolumeTo(r,endpoint);
 #else

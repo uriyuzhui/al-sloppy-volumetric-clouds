@@ -28,8 +28,22 @@ static class SettingsTests
         Check(kerbin.replayMid==5550 && kerbin.weatherLongitude==174 && earth.replayMid==6500 &&
               earth.weatherLongitude==0 && earth.orbitDetail[15]==1480,"Planet selection");
         Check(new Profile(data,false).depthAwareExhaust && !new Profile(data,true).depthAwareExhaust,
-              "Depth-aware exhaust must be limited to Kerbin");
-        var prior=new SettingsFile(template.Replace("depthAwareExhaust = 1",""));
+              "Planet exhaust defaults");
+        Check(kerbin.orbitDetail[20]==1 && earth.orbitDetail[20]==0,"Planet relief defaults");
+        data["EARTH/depthAwareExhaust"]="1";
+        data["EARTH/undersideRelief"]="0.65";
+        data["KERBIN/undersideRelief"]="0";
+        var adjusted=new Profile(data,true);
+        Check(adjusted.depthAwareExhaust && adjusted.orbitDetail[20]==.65f &&
+              new Profile(data,false).orbitDetail[20]==0 && adjusted.replayDefines==earth.replayDefines,
+              "Independent runtime lighting and exhaust controls");
+        data["EARTH/depthAwareExhaust"]="0";
+        data["EARTH/undersideRelief"]="0";
+        data["KERBIN/undersideRelief"]="1";
+        var prior=new SettingsFile(template.Replace("depthAwareExhaust = 1","").Replace("depthAwareExhaust = 0","")
+            .Replace("undersideRelief = 1","").Replace("undersideRelief = 0",""));
+        Check(new Profile(prior.WithDefaults(defaults),false).orbitDetail[20]==1 &&
+              new Profile(prior.WithDefaults(defaults),true).orbitDetail[20]==0,"Earlier planet settings");
         Check(new Profile(prior.WithDefaults(defaults),false).depthAwareExhaust,"Earlier Kerbin settings");
         data["KERBIN/depthAwareExhaust"]="0";
         Check(!new Profile(data,false).depthAwareExhaust,"Legacy exhaust toggle");
