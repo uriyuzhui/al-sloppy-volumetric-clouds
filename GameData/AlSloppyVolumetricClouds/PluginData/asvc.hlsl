@@ -4011,7 +4011,7 @@ FlightWeather intervalWeather(FlightWeather a, FlightWeather b, FlightWeather cu
     return lerp(a,b,u) + curve*(1-abs(2*u-1));
 }
 
-Result Volume(Raster r) {
+Result VolumeTo(Raster r,float z) {
     Result o;
     uint cameraProbes = 0;
 #ifdef ASVC_PROBE_STATS
@@ -4030,7 +4030,6 @@ Result Volume(Raster r) {
         return o;
     }
     float3 p = eye.xyz, d = rayAt(r.uv);
-    float z = flightDepth(int2(r.uv*target.xy));
     float surface = surfaceDistance(p,d,z);
     float height = length(p)-eye.w;
     float above = smoothstep(layer.y,layer.y+24000,height);
@@ -4583,14 +4582,76 @@ Result Volume(Raster r) {
     return o;
 }
 
+#if defined(ASVC_REPLAY) && !defined(ASVC_EARTH_PROFILE)
+struct StockParticle {
+    float4 center; // camera xyz (target Y sign applied), diameter
+    float4 color;
+    float4 axes; // cos, sin, target Y sign, additive
+};
+StructuredBuffer<StockParticle> stockParticles : register(t31);
+float2 stockScale() { return float2(length(dx.xyz),length(dy.xyz)); }
+
+// The two supported legacy Unity materials share premultiplied blending.
+// Flame adds energy without covering the background.
+Texture2D<float4> stockFront : register(t32);
+Texture2D<float4> stockSmoke : register(t33);
+Texture2D<float4> stockFire : register(t34);
+struct StockVertex {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation float4 tint : TEXCOORD1;
+    nointerpolation float4 front : TEXCOORD2;
+    nointerpolation float additive : TEXCOORD3;
+};
+StockVertex StockVS(uint id : SV_VertexID, uint i : SV_InstanceID) {
+    StockParticle p = stockParticles[i];
+    StockVertex v;
+    v.uv = float2(id&1,(id>>1)&1);
+    float2 q = v.uv-.5;
+    float2 a = p.axes.xy;
+    float2 offset = float2(dot(q,a),dot(q,float2(-a.y,a.x))*p.axes.z);
+    float z = p.center.z;
+    v.pos = float4((p.center.xy+p.center.w*offset)/stockScale(),dx.w*((dy.w-z)/(dy.w-dx.w)),z);
+    v.tint = p.color;
+    v.additive = p.axes.w;
+    v.front = stockFront.Load(int3(i%64,i/64,0));
+    return v;
+}
+float4 StockPS(StockVertex v) : SV_Target {
+    float4 fx = v.tint * (v.additive ? stockFire.Sample(wrapLinear,v.uv) : stockSmoke.Sample(wrapLinear,v.uv));
+    float a = saturate(fx.a);
+    float cover = v.additive ? 0 : a;
+    return float4((1-v.front.a)*fx.rgb*a + cover*v.front.rgb,cover);
+}
+
+#endif
+
 Result March(Raster r) {
+#if defined(ASVC_REPLAY) && !defined(ASVC_EARTH_PROFILE)
+    // Reuse the flight integrator and its lighting resources. A negative
+    // count marks a compact 64-wide target, one texel per visible particle.
+    float endpoint = 0;
+    [branch] if (foregroundFX.x<0) {
+        uint i = uint(r.pos.y)*64 + uint(r.pos.x);
+        if (i>=-foregroundFX.x) discard;
+        float3 c = stockParticles[i].center.xyz;
+        endpoint = c.z;
+        r.uv = saturate(.5 + float2(.5,-.5)*c.xy/(c.z*stockScale()));
+        r.pos.xy = r.uv*target.xy;
+    } else
+#endif
     if (orbit.z>1) {
         int2 stride = updatePitch();
         float2 size = ceil(target.xy/options.x);
         r.pos.xy = min(int2(r.pos.xy)*stride+updateOffset(stride.x),int2(size)-1)+.5;
         r.uv = r.pos.xy/size;
     }
-    return Volume(r);
+#if defined(ASVC_REPLAY) && !defined(ASVC_EARTH_PROFILE)
+    [branch] if (endpoint==0) endpoint=flightDepth(int2(r.uv*target.xy));
+    return VolumeTo(r,endpoint);
+#else
+    return VolumeTo(r,flightDepth(int2(r.uv*target.xy)));
+#endif
 }
 
 #ifdef ASVC_REPLAY

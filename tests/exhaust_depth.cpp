@@ -31,9 +31,26 @@ struct Pass {
     ID3D11SamplerState* point;
 };
 static Pass pass;
+// Match the radial profile in exhaust_depth.hlsl using an actual texture.
+static bool makeSprite(ID3D11Device* device,Ref<ID3D11Texture2D>& sprite) {
+    UINT pixels[64][64];
+    for(int y=0;y<64;y++)for(int x=0;x<64;x++){
+        float a=(x-31.5f)/32.f,b=(y-31.5f)/32.f;
+        float k=fmaxf(0.f,1.f-a*a-b*b);
+        pixels[y][x]=0xffffff|(UINT(k*k*255+.5f)<<24);
+    }
+    D3D11_TEXTURE2D_DESC t={};
+    t.Width=t.Height=64;t.MipLevels=t.ArraySize=t.SampleDesc.Count=1;
+    t.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    t.BindFlags=D3D11_BIND_SHADER_RESOURCE;t.Usage=D3D11_USAGE_IMMUTABLE;
+    D3D11_SUBRESOURCE_DATA input={pixels,256,0};
+    CHECK(device->CreateTexture2D(&t,&input,&sprite.p));
+    return true;
+}
 static void drawPlume(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* screen,
                       ID3D11DepthStencilView* dsv,ID3D11Buffer* constants,bool before) {
     if(pass.before!=before)return;
+    if(!pass.n){ctx->End(pass.begin);return;}
     UINT stride=sizeof(Particle),offset=0;
     ctx->End(pass.begin);
     ctx->OMSetRenderTargets(1,&screen,dsv);
@@ -72,7 +89,7 @@ static void drawPlume(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* screen,
     }
     ctx->End(pass.end);
 }
-static bool run(int aa,int count) {
+static bool run(int aa,int count,bool live) {
     constexpr UINT w=2560,h=1440;
     Ref<ID3D11Device> device;
     Ref<ID3D11DeviceContext> ctx;
@@ -109,7 +126,7 @@ static bool run(int aa,int count) {
         {"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D11_INPUT_PER_INSTANCE_DATA,1},
         {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,16,D3D11_INPUT_PER_INSTANCE_DATA,1}};
     CHECK(device->CreateInputLayout(elements,2,code->GetBufferPointer(),code->GetBufferSize(),&layout.p));
-    for(int j=0;j<2;j++){
+    for(int j=0;j<(live?1:2);j++){
         code.clear();
         if(!compile(shader,j?"DepthPlume":"PlainPlume","ps_5_0",code,true))return false;
         CHECK(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&passes[j].p));
@@ -127,8 +144,10 @@ static bool run(int aa,int count) {
     if(!tile.create(device.p,256,256,DXGI_FORMAT_R16G16B16A16_FLOAT))return false;
     Ref<ID3D11VertexShader> tileVS,cachedVS;
     Ref<ID3D11PixelShader> bake,cached;
-    shader=load(RUN "tile.hlsl");
-    for(int j=0;j<2;j++) {
+    Ref<ID3D11Texture2D> sprite;
+    if(live && !makeSprite(device.p,sprite))return false;
+    shader=live?nullptr:load(RUN "tile.hlsl");
+    for(int j=0;!live && j<2;j++) {
         code.clear();
         if(!compile(shader,j?"TileVS":"CachedVS","vs_5_0",code,true)) return false;
         CHECK(device->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,j?&tileVS.p:&cachedVS.p));
@@ -150,7 +169,7 @@ static bool run(int aa,int count) {
     q.Query=D3D11_QUERY_TIMESTAMP;
     for(auto& s:stamp) CHECK(device->CreateQuery(&q,&s.p));
     char path[256];
-    snprintf(path,sizeof path,RUN "timing-%d.csv",aa);
+    snprintf(path,sizeof path,RUN "%stiming-%d.csv",live?"stock-":"",aa);
     FILE* csv=fopen(path,"w");
     if(!csv)return false;
     fprintf(csv,"case,aa,trial,mode,cloud_ms,fx_ms,total_ms\n");
@@ -165,6 +184,11 @@ static bool run(int aa,int count) {
         auto data=(Particle*)malloc(n*sizeof(Particle));
         if(fread(data,sizeof(Particle),n,file)!=n)return false;
         fclose(file);
+        static Renderer::StockBatch::Particle fx[4096];
+        if(live)for(UINT j=0;j<n;j++){
+            auto& a=data[j];
+            fx[j]={{a.x,a.y,a.z,a.size},{a.add?1.f:.77f,a.add?.68f:.75f,a.add?.32f:.72f,a.alpha},{1,0,1,a.add}};
+        }
         D3D11_BUFFER_DESC bd={};bd.ByteWidth=n*sizeof(Particle);bd.Usage=D3D11_USAGE_IMMUTABLE;bd.BindFlags=D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA init={data,0,0};
         Ref<ID3D11Buffer> instances;
@@ -180,19 +204,25 @@ static bool run(int aa,int count) {
                   {1,32,0,0},{2,0,.85f,8950},{.8f,.65f,8,.03f}};
         const float sky[]={.19f,.37f,.63f,1};
         id+=10;
-        for(int k=sc==0?-112:-32;k<4*count;k++){
+        for(int k=sc==0?-112:-32;k<(live?2:4)*count;k++){
             // Balanced Latin square: rotate each method across the four
             // history phases and distribute the preceding draw equally.
             static const int orders[]={0,1,3,2, 1,2,0,3, 2,3,1,0, 3,0,2,1};
             int mode=orders[(k+112)%16];
+            if(live)mode%=2;
             ctx->ClearRenderTargetView(target.p,sky);
             ctx->ClearDepthStencilView(dsv.p,D3D11_CLEAR_DEPTH,0,0);
             ctx->OMSetRenderTargets(1,&target.p,dsv.p);
             pass={layout.p,mode>=2?cachedVS.p:vertex.p,mode>=2?cached.p:passes[mode].p,ds.p,raster.p,instances.p,stamp[1].p,stamp[2].p,n,
                   !mode && (sc==2 || sc==3 || sc>=6),mode==2?&tile:mode==3?&centers:nullptr,tileVS.p,bake.p,mode==3?point.p:nullptr};
             SubmitEarth(++id,(float*)&p,0,73129,17,axes);
+            if(live && mode) {
+                pass.n=0;
+                if(!SubmitStockParticles(id,fx,n,sprite.p,sprite.p))return false;
+            }
             ctx->Begin(clock.p);ctx->End(stamp[0].p);
             drawEvent(id);
+            if(live && mode)ctx->End(stamp[2].p);
             ctx->End(stamp[3].p);ctx->End(clock.p);
             if(!strstr(message,"era5-replay"))return false;
             D3D11_QUERY_DATA_TIMESTAMP_DISJOINT freq;
@@ -201,7 +231,7 @@ static bool run(int aa,int count) {
             if(hr!=S_OK || freq.Disjoint)return false;
             UINT64 ts[4];
             for(int j=0;j<4;j++)if(ctx->GetData(stamp[j].p,&ts[j],8,0)!=S_OK)return false;
-            if(k>=0)fprintf(csv,"%d,%d,%d,%d,%.6f,%.6f,%.6f\n",sc,aa,k/4,mode,
+            if(k>=0)fprintf(csv,"%d,%d,%d,%d,%.6f,%.6f,%.6f\n",sc,aa,k/(live?2:4),mode,
                 1000.*((ts[3]-ts[0])-(ts[2]-ts[1]))/freq.Frequency,1000.*(ts[2]-ts[1])/freq.Frequency,1000.*(ts[3]-ts[0])/freq.Frequency);
             // Do readbacks during warm-up, outside the timed trials.
             if(k>=-16 && k< -12){
@@ -209,7 +239,7 @@ static bool run(int aa,int count) {
                 ctx->CopyResource(read.p,aa>1?resolved.p:color.p);
                 D3D11_MAPPED_SUBRESOURCE map;
                 CHECK(ctx->Map(read.p,0,D3D11_MAP_READ,0,&map));
-                snprintf(path,sizeof path,RUN "view-%d-%d-%d.rgba",aa,sc,mode);
+                snprintf(path,sizeof path,RUN "%sview-%d-%d-%d.rgba",live?"stock-":"",aa,sc,mode);
                 FILE* out=fopen(path,"wb"); if(!out)return false;
                 for(UINT y=0;y<h;y++)fwrite((char*)map.pData+y*map.RowPitch,4,w,out);
                 fclose(out);ctx->Unmap(read.p,0);
@@ -221,6 +251,6 @@ static bool run(int aa,int count) {
     fclose(csv);return true;
 }
 int main(int argc,char** argv){
-    if(argc!=3 || !run(atoi(argv[1]),atoi(argv[2]))){puts(message);return 1;}
+    if(argc<3 || !run(atoi(argv[1]),atoi(argv[2]),argc==4 && !strcmp(argv[3],"--stock"))){puts(message);return 1;}
     return 0;
 }

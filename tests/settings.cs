@@ -27,6 +27,13 @@ static class SettingsTests
               "Default orbit warp tiers");
         Check(kerbin.replayMid==5550 && kerbin.weatherLongitude==174 && earth.replayMid==6500 &&
               earth.weatherLongitude==0 && earth.orbitDetail[15]==1480,"Planet selection");
+        Check(new Profile(data,false).depthAwareExhaust && !new Profile(data,true).depthAwareExhaust,
+              "Depth-aware exhaust must be limited to Kerbin");
+        var prior=new SettingsFile(template.Replace("depthAwareExhaust = 1",""));
+        Check(new Profile(prior.WithDefaults(defaults),false).depthAwareExhaust,"Earlier Kerbin settings");
+        data["KERBIN/depthAwareExhaust"]="0";
+        Check(!new Profile(data,false).depthAwareExhaust,"Legacy exhaust toggle");
+        data["KERBIN/depthAwareExhaust"]="1";
         var mix=file.WithDefaults(defaults);
         string[] defines={"","#define ASVC_BLEND_CUT .035\n","#define ASVC_BLEND_CUT .05\n",
                           "#define ASVC_SOFT_MIX 1\n"};

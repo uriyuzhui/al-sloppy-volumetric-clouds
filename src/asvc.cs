@@ -28,6 +28,13 @@ namespace asvc
         internal static ExhaustProc SubmitExhaust;
         internal delegate int ParticleProc(int id, IntPtr black, IntPtr white);
         internal static ParticleProc SubmitParticles;
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct StockParticle
+        {
+            public Vector4 center, color, axes;
+        }
+        internal delegate int StockProc(int id, [In] StockParticle[] data,int count,IntPtr smoke,IntPtr fire);
+        internal static StockProc SubmitStockParticles;
         internal delegate void CompileProgress(int index, int total);
         internal delegate int PrepareProc(string shader, CompileProgress progress);
         internal static PrepareProc PrepareReplayShaders;
@@ -56,6 +63,8 @@ namespace asvc
             BindFlare = Bind<FlareProc>(dll,"BindFlare");
             SubmitExhaust = Bind<ExhaustProc>(dll,"SubmitExhaust");
             SubmitParticles = Bind<ParticleProc>(dll,"SubmitParticles");
+            if (GetProcAddress(dll,"SubmitStockParticles")!=IntPtr.Zero)
+                SubmitStockParticles=Bind<StockProc>(dll,"SubmitStockParticles");
             SetupEarthFile = Bind<SetupEarthFileProc>(dll,"SetupEarthFile");
             SetOrbitDetail = Bind<OrbitDetailProc>(dll,"SetOrbitDetail");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
@@ -362,9 +371,15 @@ namespace asvc
                 {
                     // These mods can draw sky or water during the transparent pass.
                     foreach (var mod in AssemblyLoader.loadedAssemblies)
+                    {
+                        if (string.Equals(mod.name,"Waterfall",StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(mod.name,"SmokeScreen",StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(mod.name,"Kopernicus",StringComparison.OrdinalIgnoreCase))
+                            moddedEffects=true;
                         if (string.Equals(mod.name,"Scatterer",StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(mod.name,"EVEManager",StringComparison.OrdinalIgnoreCase))
                             moddedSky=true;
+                    }
                 }
                 defaults=startup.defaults;
                 InstallProfile(startup.data,startup.profile);
@@ -966,7 +981,7 @@ namespace asvc
         {
             if (state==exhaustStatus) return;
             exhaustStatus=state;
-            Debug.Log(Prefix+"Foreground "+state+", draws "+draws.Count);
+            Debug.Log(Prefix+"Foreground "+state+", draws "+(particleCamera!=null ? suppressedStock.Count : draws.Count));
         }
 
         struct EffectDraw : IComparable<EffectDraw>
@@ -1065,16 +1080,8 @@ namespace asvc
                 buffer.DrawRenderer(draw.mesh,draw.material,draw.index,0);
         }
 
-        void CaptureExhaust(Camera cam)
+        void RefreshPlumes(Vessel vessel)
         {
-            if (Diagnostics!=0) return;
-            if (cam.allowMSAA && QualitySettings.antiAliasing>1 &&
-                cam.actualRenderingPath!=RenderingPath.DeferredShading)
-            {
-                ReportExhaust("skipped for multisampled depth");
-                return;
-            }
-            Vessel vessel=FlightGlobals.ActiveVessel;
             if (vessel!=plumeVessel || Time.realtimeSinceStartup>=nextPlumeSearch)
             {
                 plumeVessel=vessel;
@@ -1087,7 +1094,153 @@ namespace asvc
                         if (part!=null && !part.transform.IsChildOf(vessel.transform))
                             FindPlumes(part,part.Modules.Contains("ModuleWaterfallFX"));
                 }
+                if (!rss && !moddedSky && !moddedEffects) CacheStockEmitters();
             }
+        }
+
+        // Preserve Unity's own simulation. Only take over the camera-facing
+        // billboards with the two supported stock blend conventions.
+        sealed class StockEmitter
+        {
+            public ParticleSystemRenderer mesh;
+            public ParticleSystem system;
+            public Material material;
+            public bool fire;
+        }
+        // GetNativeTexturePtr synchronizes the render thread. Cache once per
+        // stock texture, even when vessel discovery refreshes the emitter list.
+        sealed class StockTexture
+        {
+            Texture texture;
+            IntPtr pointer;
+            public IntPtr Get(Texture next)
+            {
+                if (texture!=next || pointer==IntPtr.Zero) {
+                    texture=next;
+                    pointer=next.GetNativeTexturePtr();
+                }
+                return pointer;
+            }
+        }
+        readonly StockTexture flameTexture=new StockTexture(), smokeTexture=new StockTexture();
+        readonly List<StockEmitter> emitters=new List<StockEmitter>();
+        readonly List<ParticleSystemRenderer> suppressedStock=new List<ParticleSystemRenderer>();
+        Camera particleCamera;
+        ParticleSystem.Particle[] scratch;
+        Native.StockParticle[] instances;
+        float[] sortKeys;
+        bool moddedEffects;
+
+        void CacheStockEmitters()
+        {
+            emitters.Clear();
+            foreach (Renderer item in plumes)
+            {
+                var mesh=item as ParticleSystemRenderer;
+                if (mesh==null || mesh.renderMode!=ParticleSystemRenderMode.Billboard ||
+                    mesh.alignment!=ParticleSystemRenderSpace.View) continue;
+                var mat=mesh.sharedMaterial;
+                var ps=mesh.GetComponent<ParticleSystem>();
+                if (ps==null || mat==null || mat.shader==null || !mat.HasProperty("_TintColor") ||
+                    ps.textureSheetAnimation.enabled || ps.trails.enabled) continue;
+                string shader=mat.shader.name;
+                bool fire=shader=="Legacy Shaders/Particles/Additive";
+                if (fire ? !mesh.name.StartsWith("fx_exhaust",StringComparison.Ordinal) :
+                    shader!="Legacy Shaders/Particles/Alpha Blended" ||
+                    !mesh.name.StartsWith("fx_smokeTrail",StringComparison.Ordinal)) continue;
+                emitters.Add(new StockEmitter { mesh=mesh, system=ps, material=mat, fire=fire });
+            }
+        }
+
+        bool SubmitStock(Camera cam,float flip,float tan)
+        {
+            RefreshPlumes(FlightGlobals.ActiveVessel);
+            if (emitters.Count==0) return false;
+            if (instances==null) {
+                instances=new Native.StockParticle[4096];
+                sortKeys=new float[instances.Length];
+                scratch=new ParticleSystem.Particle[instances.Length];
+            }
+            int count=0;
+            IntPtr smoke=IntPtr.Zero, fire=IntPtr.Zero;
+            var origin=cam.transform.position;
+            var inverse=Quaternion.Inverse(cam.transform.rotation);
+            float horizontal=tan*cam.aspect;
+            suppressedStock.Clear();
+            foreach (var e in emitters)
+            {
+                var ps=e.system;
+                var mesh=e.mesh;
+                if (mesh==null || !mesh.enabled || mesh.forceRenderingOff || !mesh.gameObject.activeInHierarchy ||
+                    (cam.cullingMask & (1<<mesh.gameObject.layer))==0 || ps==null || ps.particleCount==0) continue;
+                if (ps.particleCount>scratch.Length || e.material==null || mesh.sharedMaterial!=e.material) return false;
+                var main=ps.main;
+                bool local=main.simulationSpace==ParticleSystemSimulationSpace.Local;
+                if (!local && main.simulationSpace!=ParticleSystemSimulationSpace.World) return false;
+                var transformToWorld=ps.transform.localToWorldMatrix;
+                Color tint=e.material.GetColor("_TintColor")*2f;
+                int first=count, n=ps.GetParticles(scratch);
+                float maxSize=2*tan*mesh.maxParticleSize;
+                for (int j=0;j<n;j++)
+                {
+                    var particle=scratch[j];
+                    Vector3 pos=particle.position;
+                    if (local) pos=transformToWorld.MultiplyPoint3x4(pos);
+                    Vector3 q=inverse*(pos-origin);
+                    if (q.z<=cam.nearClipPlane || q.z>=cam.farClipPlane) continue;
+                    float size=Mathf.Min(particle.GetCurrentSize(ps),q.z*maxSize);
+                    if (Mathf.Abs(q.x)>q.z*horizontal+size || Mathf.Abs(q.y)>q.z*tan+size) continue;
+                    Color color=(Color)particle.GetCurrentColor(ps)*tint;
+                    if (color.a<=0 || size<=0) continue;
+                    if (count==instances.Length) return false;
+                    float angle=particle.rotation*Mathf.Deg2Rad;
+                    sortKeys[count]=-q.z;
+                    instances[count++]=new Native.StockParticle {
+                        center=new Vector4(q.x,q.y*flip,q.z,size), color=color,
+                        axes=new Vector4(Mathf.Cos(angle),Mathf.Sin(angle),flip,e.fire ? 1 : 0)
+                    };
+                }
+                if (first==count) continue;
+                var texture=e.material.mainTexture;
+                if (texture==null) return false;
+                IntPtr pointer=(e.fire ? flameTexture : smokeTexture).Get(texture);
+                IntPtr previous=e.fire ? fire : smoke;
+                if (pointer==IntPtr.Zero || (previous!=IntPtr.Zero && previous!=pointer)) return false;
+                if (e.fire) fire=pointer;
+                else smoke=pointer;
+                suppressedStock.Add(mesh);
+            }
+            if (count==0) return false;
+            Array.Sort(sortKeys,instances,0,count);
+            if (Native.SubmitStockParticles(sequence,instances,count,smoke,fire)==0) {
+                ReportExhaust("stock binding failed");
+                return false;
+            }
+            particleCamera=cam;
+            foreach (var mesh in suppressedStock) mesh.forceRenderingOff=true;
+            ReportExhaust("stock depth-aware");
+            return true;
+        }
+
+        void RestoreStock(Camera cam)
+        {
+            if (ReferenceEquals(particleCamera,null) || particleCamera!=cam) return;
+            foreach (var mesh in suppressedStock) if (mesh!=null) mesh.forceRenderingOff=false;
+            suppressedStock.Clear();
+            particleCamera=null;
+        }
+
+        void CaptureExhaust(Camera cam)
+        {
+            if (Diagnostics!=0) return;
+            if (cam.allowMSAA && QualitySettings.antiAliasing>1 &&
+                cam.actualRenderingPath!=RenderingPath.DeferredShading)
+            {
+                ReportExhaust("skipped for multisampled depth");
+                return;
+            }
+            Vessel vessel=FlightGlobals.ActiveVessel;
+            RefreshPlumes(vessel);
             haveFrustum=false;
             bool particles=QueueBursts(cam);
             if (vessel!=null)
@@ -1186,9 +1339,7 @@ namespace asvc
                     frame[27]=7+rayView;
             }
             CameraEvent drawStage = Stages[profile.stage];
-            // Let Unity draw stock exhaust once, with or without MSAA.
-            // Replaying into a separate texture can mirror the plume on
-            // single-sample backbuffers. Keep distant trails behind clouds.
+            // Keep the legacy order for unsupported effects and as a fallback.
             bool stockEffects = stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
                 cam.actualRenderingPath==RenderingPath.Forward;
             if (stockEffects)
@@ -1197,9 +1348,6 @@ namespace asvc
                 if (vessel!=null && (vessel.transform.position-t.position).sqrMagnitude<=LocalEffectRangeSq)
                     drawStage = CameraEvent.BeforeForwardAlpha;
             }
-            if (first || sequence == 0 || scaled != lastScaled || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
-                + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
-                    (Vector3)(star.position-body.position).normalized));
             bool newView = first || sequence == 0 || scaled != lastScaled;
             lastScaled = scaled;
             // A gap in event IDs discards history after a scene change, a
@@ -1224,6 +1372,13 @@ namespace asvc
                     + " weather offset " + profile.weatherLongitude + " KSP " + body.GetLatitude(position) + " " + body.GetLongitude(position));
             }
             SubmitWeather(time,body.GetInstanceID(),TimeWarp.fetch == null ? 0f : TimeWarp.CurrentRate);
+            if (stockEffects && profile.depthAwareExhaust && !moddedEffects &&
+                Native.SubmitStockParticles!=null && offset.magnitude-body.Radius<40000*profile.scale &&
+                SubmitStock(cam,flip,tan))
+                drawStage=CameraEvent.BeforeForwardAlpha;
+            if (newView || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
+                + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
+                    (Vector3)(star.position-body.position).normalized));
             bool overlays=scaled && profile.stage==0;
             Attach(cam,scene==GameScenes.FLIGHT && !scaled && !stockEffects,drawStage,overlays);
             if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)
@@ -1428,6 +1583,7 @@ namespace asvc
                 float sign=Shader.GetGlobalVector("_ProjectionParams").x;
                 if (sign==-1 || sign==1) stockInverted=sign<0;
             }
+            RestoreStock(cam);
             RestoreMapOverlays(cam);
         }
 
@@ -1500,6 +1656,7 @@ namespace asvc
         void Detach(Camera cam)
         {
             if (attached != cam) return;
+            RestoreStock(cam);
             RestoreMapOverlays(cam);
             if (cam != null) cam.RemoveCommandBuffer(stage, buffer);
             if (flareAttached && cam!=null) cam.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha,flarePass);

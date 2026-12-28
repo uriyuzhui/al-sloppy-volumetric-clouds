@@ -25,19 +25,9 @@ MODES = ('512 m', 'per fragment', '4x4 per particle', 'Particle center')
 
 
 def inputs():
-    # Instrument the benchmark copy only. Keep the production shader byte-identical
-    # for normal draws and fail on source drift rather than silently using scene Z.
     src = b'#define ASVC_EARTH 1\n' + (build.SOURCE / 'asvc.hlsl').read_bytes()
     (OUT / 'earth.hlsl').write_bytes(src)
     code = src.decode().replace('\r\n', '\n')
-    for old, new in [
-        ('Result Volume(Raster r) {', 'Result VolumeTo(Raster r,float z) {'),
-        ('    float z = flightDepth(int2(r.uv*target.xy));', ''),
-        ('return Volume(r);', 'return VolumeTo(r,flightDepth(int2(r.uv*target.xy)));'),
-    ]:
-        if code.count(old) != 1:
-            raise RuntimeError('Check the flight shader depth hook: ' + old)
-        code = code.replace(old, new)
     particle = (code + '\n' + Path('tests/exhaust_depth.hlsl').read_text()).encode()
     (OUT / 'particle.hlsl').write_bytes(particle)
     (OUT / 'tile.hlsl').write_bytes(particle + Path('tests/exhaust_tiles.hlsl').read_bytes())
@@ -63,6 +53,37 @@ def inputs():
         with (OUT / f'scene-{i}.bin').open('wb') as f:
             f.write(struct.pack('<fffI', pitch, height, .45, len(a)))
             f.write(a.astype('<f4').tobytes())
+
+
+def report_stock(aa):
+    t = np.loadtxt(OUT / f'stock-timing-{aa}.csv', delimiter=',', skiprows=1)
+    assert np.isfinite(t).all()
+    sheet = Image.new('RGB', (900, 760))
+    for i in range(len(SCENES)):
+        rows = t[t[:, 0] == i]
+        base, live = [rows[rows[:, 3] == m, -1] for m in (0, 1)]
+        assert len(base) == len(live) > 0
+        print(aa, i, 'legacy, stock, paired delta, stock p95 (ms)',
+              np.round([np.median(base), np.median(live), np.median(live-base), np.percentile(live, 95)], 3))
+    for col, i in enumerate((2, 6, 5)):
+        top = 455 if i == 5 else 705
+        for m in (0, 1):
+            buf = (OUT / f'stock-view-{aa}-{i}-{m}.rgba').read_bytes()
+            im = Image.frombytes('RGBA', (2560, 1440), buf)
+            sheet.paste(im.crop((1130, top, 1430, top+380)), (col*300, m*380))
+            # The fixed bank hides the old smoke. The equal angular-size
+            # control has a near flame and a 30 km flame behind the deck.
+            if i == 2:
+                smoke = np.asarray(im)[860:875, 1278:1283, :3].mean()
+                if m == 0:
+                    legacy = smoke
+                else:
+                    assert legacy-smoke > 8, 'Background bank still covers the smoke'
+            if i == 5 and m:
+                strip = np.asarray(im)[550:565, :, :3]
+                assert strip[:, 1166:1171].mean() > 245, 'Nearby fire dimmed'
+                assert strip[:, 1390:1395].mean() < 235, 'Distant fire leaked through the bank'
+    sheet.save(OUT / f'stock-{aa}.png')
 
 
 def report(aa):
@@ -124,6 +145,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--trials', type=int, default=60)
     ap.add_argument('--samples', nargs='+', type=int, choices=(1,8), default=[1,8])
+    ap.add_argument('--stock', action='store_true', help='Compare the live stock draw with the legacy order')
     ap.add_argument('--report-only', action='store_true')
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -135,5 +157,9 @@ if __name__ == '__main__':
                         '-ld3d11', '-o', OUT/'probe.exe'], check=True)
     for samples in args.samples:
         if not args.report_only:
-            subprocess.run([OUT/'probe.exe', str(samples), str(args.trials)], check=True)
-        report(samples)
+            cmd = [OUT/'probe.exe', str(samples), str(args.trials)]
+            subprocess.run(cmd + (['--stock'] if args.stock else []), check=True)
+        if args.stock:
+            report_stock(samples)
+        else:
+            report(samples)

@@ -65,7 +65,7 @@ struct Params {
     float target[4]; // filled on the render thread
     float oldCamera[4], oldRight[4], oldUp[4], oldForward[4], temporal[4];
     float orbit[4]; // flight blend, time interpolation, bake phase or flight stride, bake height or map scale
-    float foreground[4]; // x: 0 none, 1 additive, 2 black/white pair. y: ray overlay. zw: tiled test offset
+    float foreground[4]; // x: negative particle count, 0 none, 1 additive, 2 black/white pair. y: ray overlay. zw: tiled test offset
     // Stored-field volumes, written on the render thread only (C# never submits these).
     float lightEast[4], lightNorth[4], lightUp[4], lightInfo[4]; // tangent-radial lighting volume
     float horizonSettings[4]; // opacity loss, sky band weight, scattering enabled, low-altitude depth scale
@@ -371,10 +371,11 @@ struct ShaderCode {
         Blob& operator=(Blob&& other) { take(other); return *this; }
     };
     Blob sky, masks, atlas, hi, lo, vertex, bake, orbit, direct, march, local,
-         blend, transmission, accumulate, flare, light, resolve;
+         blend, transmission, accumulate, flare, light, resolve, stockVS, stockPS;
 
     bool load(const char* src,bool rep,CompileProgress progress=nullptr) {
         struct Pass { const char* entry; Blob& blob; bool enabled=true; const char* profile="ps_5_0"; };
+        bool stock=rep && !strstr(src,"#define ASVC_EARTH_PROFILE 1");
         Pass passes[] = {
             {"SkyView",sky,rep}, {"RegionalMasks",masks,rep}, {"GlobalAtlas",atlas,rep},
             {"BlendReplayHi",hi,rep}, {"BlendReplayLo",lo,rep},
@@ -384,15 +385,16 @@ struct ShaderCode {
             {rep ? "MarchReplay" : "March",march}, {"MarchLocal",local,rep},
             {"BlendOrbit",blend}, {"Transmission",transmission},
             {"Accumulate",accumulate}, {"Flare",flare},
-            {"LightSlice",light}, {"Resolve",resolve},
+            {"LightSlice",light}, {"StockVS",stockVS,stock,"vs_5_0"},
+            {"StockPS",stockPS,stock}, {"Resolve",resolve},
 #endif
         };
-        // Only replay startup reports progress. All passes are enabled there.
+        int total=0;
+        for (auto& pass : passes) if (pass.enabled) ++total;
         int index=0;
         for (auto& pass : passes) {
             if (!pass.enabled) continue;
-            if (!compile(src,pass.entry,pass.profile,pass.blob,rep,progress,++index,
-                         sizeof passes / sizeof passes[0])) return false;
+            if (!compile(src,pass.entry,pass.profile,pass.blob,rep,progress,++index,total)) return false;
         }
         return true;
     }
@@ -599,6 +601,14 @@ struct Renderer {
         CHECK(pixel(code.accumulate,ts));
         CHECK(pixel(code.resolve,rs));
         CHECK(pixel(code.light,ls));
+        Ref<ID3D11VertexShader> sv;
+        Ref<ID3D11PixelShader> sp;
+        if (code.stockVS.p) {
+            CHECK(device->CreateVertexShader(code.stockVS->GetBufferPointer(),code.stockVS->GetBufferSize(),nullptr,&sv.p));
+            CHECK(pixel(code.stockPS,sp));
+        }
+        stockVS.take(sv);
+        stockPS.take(sp);
 #endif
         transmission.take(light); vertex.take(vs); march.take(ps); localMarch.take(localPS);
         blendOrbit.take(bos); accumulate.take(ts); resolve.take(rs);
@@ -1210,6 +1220,105 @@ struct Renderer {
         }
     }
 
+    // Frame IDs follow SubmitEarth. Hold the Unity textures until the queued
+    // camera event has consumed its own copy of the sorted particle list.
+    struct StockBatch {
+        struct Particle { float center[4], color[4], axes[4]; };
+        Particle* data=nullptr;
+        UINT capacity=0, count=0;
+        Ref<ID3D11ShaderResourceView> sprites[2];
+        ~StockBatch() { free(data); }
+        void reset() { count=0; for (auto& s:sprites) s.clear(); }
+    } batches[32];
+    struct Sprite {
+        ID3D11Texture2D* texture=nullptr;
+        Ref<ID3D11ShaderResourceView> view;
+        bool bind(ID3D11Device* device,ID3D11Texture2D* next) {
+            if (texture==next) return true;
+            D3D11_TEXTURE2D_DESC desc;
+            next->GetDesc(&desc);
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv={};
+            srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels=desc.MipLevels;
+            switch (desc.Format) {
+                case DXGI_FORMAT_BC1_TYPELESS: srv.Format=DXGI_FORMAT_BC1_UNORM; break;
+                case DXGI_FORMAT_BC3_TYPELESS: srv.Format=DXGI_FORMAT_BC3_UNORM; break;
+                case DXGI_FORMAT_R8G8B8A8_TYPELESS: srv.Format=DXGI_FORMAT_R8G8B8A8_UNORM; break;
+                case DXGI_FORMAT_B8G8R8A8_TYPELESS: srv.Format=DXGI_FORMAT_B8G8R8A8_UNORM; break;
+                default: srv.Format=desc.Format;
+            }
+            Ref<ID3D11ShaderResourceView> fresh;
+            CHECK(device->CreateShaderResourceView(next,&srv,&fresh.p));
+            view.take(fresh);
+            texture=next;
+            return true;
+        }
+    } sprites[2];
+    Target stockFront;
+    Ref<ID3D11VertexShader> stockVS;
+    Ref<ID3D11PixelShader> stockPS;
+    Ref<ID3D11Buffer> stockBuffer;
+    Ref<ID3D11ShaderResourceView> stockView;
+    Ref<ID3D11RasterizerState> stockRaster;
+    Ref<ID3D11DepthStencilState> stockDepth;
+
+    bool prepareStock() {
+        if (stockView.p) return true;
+        if (!stockFront.create(device.p,64,64,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
+        D3D11_RASTERIZER_DESC raster={};
+        raster.FillMode=D3D11_FILL_SOLID;
+        raster.CullMode=D3D11_CULL_NONE;
+        raster.DepthClipEnable=raster.MultisampleEnable=TRUE;
+        stockRaster.clear();
+        CHECK(device->CreateRasterizerState(&raster,&stockRaster.p));
+        D3D11_DEPTH_STENCIL_DESC depthState={};
+        depthState.DepthEnable=TRUE;
+        depthState.DepthFunc=D3D11_COMPARISON_GREATER_EQUAL;
+        stockDepth.clear();
+        CHECK(device->CreateDepthStencilState(&depthState,&stockDepth.p));
+        D3D11_BUFFER_DESC desc={};
+        desc.StructureByteStride=sizeof(StockBatch::Particle);
+        desc.ByteWidth=4096*desc.StructureByteStride;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        stockBuffer.clear();
+        CHECK(device->CreateBuffer(&desc,nullptr,&stockBuffer.p));
+        CHECK(device->CreateShaderResourceView(stockBuffer.p,nullptr,&stockView.p));
+        return true;
+    }
+
+    void drawStock(StockBatch& batch,Params p,ID3D11RenderTargetView* screen,ID3D11DepthStencilView* z) {
+        D3D11_BOX region={0,0,0,UINT(batch.count*sizeof(*batch.data)),1,1};
+        ctx->UpdateSubresource(stockBuffer.p,0,&region,batch.data,0,0);
+        p.foreground[0]=-float(batch.count);
+        ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
+        D3D11_VIEWPORT vp={0,0,64,float((batch.count+63)/64),0,1};
+        ctx->RSSetViewports(1,&vp);
+        ctx->OMSetBlendState(nullptr,nullptr,~0u);
+        ctx->OMSetRenderTargets(1,&stockFront.write.p,nullptr);
+        ctx->PSSetShaderResources(31,1,&stockView.p);
+        ctx->PSSetShader(march.p,nullptr,0);
+        ctx->Draw(3,0);
+
+        vp.Width=p.target[0]; vp.Height=p.target[1];
+        ctx->RSSetViewports(1,&vp);
+        ctx->RSSetState(stockRaster.p);
+        ID3D11ShaderResourceView* empty[2]={};
+        ctx->PSSetShaderResources(1,2,empty);
+        ctx->OMSetRenderTargets(1,&screen,z);
+        ctx->OMSetBlendState(blend.p,nullptr,~0u);
+        ctx->OMSetDepthStencilState(stockDepth.p,0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx->VSSetConstantBuffers(0,1,&constants.p);
+        ID3D11ShaderResourceView* inputs[]={stockView.p,stockFront.read.p};
+        ctx->VSSetShaderResources(31,2,inputs);
+        ID3D11ShaderResourceView* textures[]={batch.sprites[0].p,batch.sprites[1].p};
+        ctx->PSSetShaderResources(33,2,textures);
+        ctx->VSSetShader(stockVS.p,nullptr,0);
+        ctx->PSSetShader(stockPS.p,nullptr,0);
+        ctx->DrawInstanced(4,batch.count,0,0);
+    }
+
     bool draw(Params p, UINT id,const EarthRequest* request) {
         if (initNoise.p) {
             immediate->ExecuteCommandList(initNoise.p,TRUE);
@@ -1570,7 +1679,8 @@ struct Renderer {
             (!request || (!previewEarth && request->time==earth->schedule.previous &&
                           (earth->replayMode || p.orbit[1]==previous.orbit[1]) && flightDeltaMag==0.f));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
-        bool reuse=stillFrames==12;
+        StockBatch& stock=batches[id&31];
+        bool reuse=stillFrames==12 && !stock.count;
         float priorMix=nxtMix;
         ID3D11ShaderResourceView* replayMaps[2]={};
         ASVC_STAMP(7); // Live weather ready, before replay atlas updates.
@@ -1923,6 +2033,7 @@ struct Renderer {
 #ifdef ASVC_EXHAUST_BENCH
         drawPlume(ctx.p,screen.p,dsv.p,constants.p,false);
 #endif
+        if (stock.count && stockVS.p) drawStock(stock,p,screen.p,dsv.p);
 #ifdef ASVC_PROFILE
         }
         if (profilePass==ProfilePass::ForceOrbit) { previous=p; lastId=id; }
@@ -1991,7 +2102,10 @@ static void __stdcall drawEvent(int id) {
         renderer.epoch[0]=renderer.epoch[1]=renderer.epoch[2]=INT64_MIN;
         renderer.age=0;
     }
-    if (ids[slot]==id) renderer.plume.ids[slot]=renderer.backdrop.ids[slot]=0;
+    if (ids[slot]==id) {
+        renderer.plume.ids[slot]=renderer.backdrop.ids[slot]=0;
+        renderer.batches[slot].reset();
+    }
 }
 // Compile the requested shader set once on cold entry. The Earth shader
 // also contains the procedural path for bodies without an active provider.
@@ -2074,8 +2188,35 @@ API int SubmitParticles(int id, ID3D11Texture2D* black, ID3D11Texture2D* white) 
     return renderer.backdrop.bind(renderer.device.p,id,white) &&
            renderer.plume.bind(renderer.device.p,id,black);
 }
+API int SubmitStockParticles(int id,const Renderer::StockBatch::Particle* data,UINT count,
+                             ID3D11Texture2D* smoke,ID3D11Texture2D* fire) {
+    Guard lock;
+    int slot=id&31;
+    if (!ready || id<=0 || ids[slot]!=id || !earthFrames[slot] || !renderer.stockVS.p ||
+        !data || !count || count>4096 || !renderer.prepareStock()) return false;
+    auto& batch=renderer.batches[slot];
+    batch.reset();
+    ID3D11Texture2D* textures[]={smoke,fire};
+    for (int i=0;i<2;i++) if (textures[i]) {
+        auto& sprite=renderer.sprites[i];
+        if (!sprite.bind(renderer.device.p,textures[i])) return false;
+        batch.sprites[i].p=sprite.view.p;
+        sprite.view->AddRef();
+    }
+    if (batch.capacity<count) {
+        UINT capacity=(count+255)&~255u;
+        auto* next=(Renderer::StockBatch::Particle*)realloc(batch.data,capacity*sizeof(*data));
+        if (!next) return false;
+        batch.data=next;
+        batch.capacity=capacity;
+    }
+    memcpy(batch.data,data,count*sizeof(*data));
+    batch.count=count;
+    return true;
+}
 API void SubmitFrame(int id, const float* values) {
     Guard lock;
+    renderer.batches[id&31].reset();
     memcpy(&frames[id&31],values,offsetof(Params,target));
     earthFrames[id&31]=false;
     ids[id&31]=id;
@@ -2094,6 +2235,7 @@ API int SetOrbitDetail(const float* edges,int count) {
 API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {
     Guard lock;
     int slot=id&31;
+    renderer.batches[slot].reset();
     memcpy(&frames[slot],values,offsetof(Params,target));
     memcpy(frames[slot].orbitDetail,orbitDetail,sizeof orbitDetail);
     EarthRequest& request=requests[slot];
