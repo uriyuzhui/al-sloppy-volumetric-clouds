@@ -3489,6 +3489,10 @@ Result Orbit(Raster r) {
         float hLow = replayShells.x;
         float hMid = replayShells.y;
         float hHigh = replayHigh;
+        // Kerbin's 9.15 km shell coincides with flight cirrus. The raw atlas
+        // fills gaps with opaque ice. Keep flight opacity for the 40-70 km
+        // handoff, then restore orbital detail gradually as the camera recedes.
+        float flightIce = look.w==0 && eye.w==600000 ? 1-smoothstep(70000,160000,height) : 0;
         float3 sunGeo = geographic(sun.xyz);
         float muRay = dot(d, sun.xyz);
 
@@ -3522,6 +3526,8 @@ Result Orbit(Raster r) {
                     rawA = lerp(rawA,low.x,low.y);
                 }
 #endif
+                [branch] if (sh==2 && flightIce>0)
+                    rawA = lerp(rawA,iceMask(nS,fronts(nS)),flightIce);
                 float aS;
                 if (sh < 2) {
                     float boostK = sh == 0 ? 1.25 : 1.24;
@@ -3566,7 +3572,10 @@ Result Orbit(Raster r) {
                             float shFade = sh == 0 ? smoothstep(-.05, .01, eS) : smoothstep(-.07, -.01, eS);
                             float3 hitPos = nS * (eye.w + hShell);
                             float trH = crossings(hitPos, sun.xyz, eye.w + hHigh).y;
-                            float4 shH = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trH)), max(footS, trH * .0093), 2);
+                            float3 highN = normalize(hitPos + sun.xyz * trH);
+                            float4 shH = replayAtlasRaw(geographic(highN), max(footS, trH * .0093), 2);
+                            [branch] if (flightIce>0)
+                                shH.b = lerp(shH.b,iceMask(highN,fronts(highN)),flightIce);
                             if (sh == 0) {
                                 float trM = crossings(hitPos, sun.xyz, eye.w + hMid).y;
                                 float4 shM = replayAtlasRaw(geographic(normalize(hitPos + sun.xyz * trM)), max(footS, trM * .0093), 1);
@@ -3637,7 +3646,8 @@ Result Orbit(Raster r) {
                     float minBlur = sh == 0 ? 500.0 : (sh == 1 ? 700.0 : 1100.0);
                     float tr = crossings(ground, sun.xyz, eye.w + hS).y;
                     float blur = max(pitch * 1.4, max(tr * .014, minBlur));
-                    float3 gnSh = geographic(normalize(ground + sun.xyz * tr));
+                    float3 shadowN = normalize(ground + sun.xyz * tr);
+                    float3 gnSh = geographic(shadowN);
                     float4 rawSh = replayAtlasRaw(gnSh, blur, sh);
                     float shVal = sh == 0 ? rawSh.r : (sh == 1 ? rawSh.g : rawSh.b);
                     [branch] if (useLeo > .01 && shVal > .02 && shVal < .98) {
@@ -3645,6 +3655,8 @@ Result Orbit(Raster r) {
                         float leoVal = sh == 0 ? leoSh.r : (sh == 1 ? leoSh.g : leoSh.b);
                         shVal = lerp(shVal, leoVal, useLeo);
                     }
+                    [branch] if (sh==2 && flightIce>0)
+                        shVal = lerp(shVal,iceMask(shadowN,fronts(shadowN)),flightIce);
                     // Soft penumbra & Rayleigh-veiled max opacity: cool dark navy up close, slightly richer on full disks!
                     float edgeA = sh == 2 ? .28 : .24;
                     float edgeB = sh == 2 ? .90 : .88;
