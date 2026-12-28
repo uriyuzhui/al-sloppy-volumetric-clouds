@@ -2,3 +2,5 @@ ziglang==0.13.0
 numpy>=2.0,<3
 scipy>=1.14,<2
 pillow>=10
+opencv-python-headless>=4.10
+numcodecs>=0.13

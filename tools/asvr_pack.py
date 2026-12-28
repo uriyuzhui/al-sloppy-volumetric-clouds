@@ -9,9 +9,8 @@ Supports configurable per-map resolution so grid/channel trade-offs can be tuned
   Map 5 (thermo):    RGBA8 [t2m(210..330K), rh_upper, t_upper(190..270K), mslp_anom(+-50hPa)]
 
 Usage:
-  python tools/asvr_pack.py --mode 1962-week --out .build/replay/proto_1962_week.asvr
-  python tools/asvr_pack.py --mode static-v2 --hour 48 --out .build/replay/static_v2.asvr
-  python tools/asvr_pack.py --inspect .build/replay/proto_1962_week.asvr
+  python tools/asvr_pack.py --mode year --era-dir .build/replay/era5_1962_1963 --seam .build/runs/seam/seam.npz --out .build/replay/earth.asvr
+  python tools/asvr_pack.py --inspect .build/replay/earth.asvr
 """
 from __future__ import annotations
 
@@ -25,7 +24,6 @@ import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DISTILL = REPO.parent / "ksp-volumetric-clouds-fcn3-distill"
 
 np = None
 cv2 = None
@@ -44,10 +42,8 @@ def _ensure_np():
 def _ensure_cv2():
     global cv2
     if cv2 is None:
-        for _sub in ("src", "scripts", "runs/replay_deps"):
-            _p = str(DISTILL / _sub)
-            if _p not in sys.path:
-                sys.path.insert(0, _p)
+        if (REPO / ".build" / "deps").is_dir():
+            sys.path.insert(0, str(REPO / ".build" / "deps"))
         import cv2 as _cv2
         cv2 = _cv2
     return cv2
@@ -145,6 +141,120 @@ SL_PROXY_COEFS = {
 }
 
 
+def coarse_semantics(col: dict[str, np.ndarray]) -> np.ndarray:
+    """Compute calibrated 8-channel cloud regime weights from vertical column features.
+
+    Channel groups normalize to 1 within each altitude layer:
+      [0..3]: Closed cells, Open cells, Scattered cumulus, Cloud streets (low)
+      [4..5]: Frontal sheet, Convective clusters (mid)
+      [6..7]: Cirrus streaks, Ice veil (high)
+    """
+    low, mid, high = col["cover"][0], col["cover"][1], col["cover"][2]
+    land = col["land"]
+    ocean = 1.0 - land
+    blh = col["blh_km"]
+    base0 = col["base_km"][0]
+    top0 = col["top_km"][0]
+    thk0 = col["thick_km"][0]
+    capped = col["capped_proxy"]
+    deep_mbl = col["deep_mbl"]
+    rain = col["rain"]
+    conv = col["conv"]
+    cape = col["cape"]
+    liq = col["liquid"]
+    ice = col["ice"]
+    spd0 = col["low_speed"]
+    spd2 = col["high_speed"]
+    shear_lh = col["shear_lh_mag"]
+    b_lm = col["bridge_lm"]
+    deep_col = col["deep_column"]
+    front_grad = col["front_grad"]
+
+    high_cover_low = _sat((low - 0.42) / 0.36)
+    shallow_top = _sat((1.48 - top0) / 0.55)
+    liq_deck = _sat(liq / 0.035)
+    quiet_upper = _sat(1.0 - (mid + high) / 0.45)
+    drizzle = _sat((conv * 1.4 + rain * 0.45) / 2.2e-5)
+
+    mbl_depth_open = _sat((top0 - 1.18) / 0.48) * _sat((thk0 - 0.48) / 0.32)
+    open_cover_env = _sat((low - 0.16) / 0.25) * (1.0 - 0.45 * _sat((low - 0.90) / 0.10))
+    open_buoy = _sat(1.0 - cape / 700.0)
+    open_aff = (
+        ocean
+        * open_cover_env
+        * open_buoy
+        * (0.55 * mbl_depth_open + 0.45 * deep_mbl)
+        * (0.38 + 0.62 * drizzle + 0.28 * _sat((blh - 0.85) / 0.55))
+        * 2.2
+    )
+
+    closed_aff = (
+        high_cover_low
+        * (0.45 + 0.55 * capped)
+        * (0.40 + 0.60 * shallow_top)
+        * (0.35 + 0.65 * liq_deck)
+        * (0.45 + 0.55 * quiet_upper)
+        * _sat(1.0 - cape / 420.0)
+        * (1.0 - 0.55 * _sat(open_aff))
+        * 2.1
+    )
+
+    wind_roll = _sat((spd0 - 5.8) / 5.2)
+    street_cover = _sat((low - 0.12) / 0.18) * _sat((0.84 - low) / 0.30)
+    street_depth = _sat((blh - 0.42) / 0.55) * _sat((1.65 - top0) / 0.70)
+    streets_aff = (
+        wind_roll
+        * street_cover
+        * (0.45 + 0.55 * street_depth)
+        * (1.0 - 0.55 * _sat(open_aff))
+        * (1.0 - 0.62 * _sat(closed_aff))
+        * 2.25
+    )
+
+    broken_env = _sat((0.78 - low) / 0.40)
+    trade_buoy = _sat(cape / 260.0) * 0.65 + _sat((base0 - 0.40) / 0.60) * 0.35
+    cumulus_aff = (
+        0.16
+        + broken_env * (0.52 + 0.48 * trade_buoy) * (1.0 - 0.48 * wind_roll)
+        + 0.35 * land * broken_env
+    )
+
+    low_stack = np.maximum(np.stack([closed_aff, open_aff, cumulus_aff, streets_aff], axis=0), 1e-4)
+    low_w = low_stack / low_stack.sum(axis=0, keepdims=True)
+
+    conv_sig = (
+        0.55 * _sat(cape / 450.0)
+        + 0.48 * _sat(conv / 1.1e-4)
+        + 0.35 * b_lm
+        + 0.50 * deep_col
+    )
+    conv_mid_aff = _sat(conv_sig) * (0.45 + 0.55 * _sat((col["top_km"][1] - 3.6) / 2.0)) * 1.65
+    front_mid_aff = (
+        0.18
+        + 0.58 * _sat(rain / 1.1e-4)
+        + 0.42 * _sat(front_grad / 1.8)
+        + 0.35 * _sat((mid - 0.22) / 0.45)
+    ) * (1.0 - 0.55 * _sat(cape / 550.0))
+    mid_stack = np.maximum(np.stack([front_mid_aff, conv_mid_aff], axis=0), 1e-4)
+    mid_w = mid_stack / mid_stack.sum(axis=0, keepdims=True)
+
+    cirrus_aff = (
+        0.15
+        + 0.65 * _sat((spd2 - 9.0) / 22.0)
+        + 0.45 * _sat((shear_lh - 8.0) / 20.0)
+    ) * (1.0 - 0.65 * _sat(ice / 0.14))
+    veil_aff = (
+        0.20
+        + 0.85 * _sat(ice / 0.09)
+        + 0.50 * _sat((high - 0.55) / 0.35)
+        + 0.40 * deep_col
+    )
+    high_stack = np.maximum(np.stack([cirrus_aff, veil_aff], axis=0), 1e-4)
+    high_w = high_stack / high_stack.sum(axis=0, keepdims=True)
+
+    return np.concatenate([low_w, mid_w, high_w], axis=0).astype(np.float32)
+
+
 def build_sl_wb2_maps(
     cov_full: np.ndarray,
     *,
@@ -169,12 +279,11 @@ def build_sl_wb2_maps(
     """Build Hybrid ASVR v2 maps from single-level ARCO + WB2 winds (no 37-level cube needed).
 
     All 2D input arrays except `cov_full` (`(3, Hc, Wc)`, -180..+180 lon, north-first)
-    are expected on the same grid (e.g. `(360, 720)`). Uses the exact `replay_semantics.coarse_semantics`
-    physical affinities fed by Phase 2 calibrated vertical proxies.
+    are expected on the same grid (e.g. `(180, 360)`). Uses `coarse_semantics()`
+    physical affinities fed by calibrated vertical proxies.
     """
     _ensure_np()
     _ensure_cv2()
-    from replay_semantics import coarse_semantics
 
     h, w = blh_m.shape
     low = _resize(cov_full[0], w, h)
@@ -274,7 +383,7 @@ def _pack_storm_records(storms: list[tuple[np.ndarray, float, np.ndarray, float]
 
 def _detect_cyclones_coarse(u10: np.ndarray, v10: np.ndarray, msl_anom: np.ndarray,
                             lat: np.ndarray, lon: np.ndarray) -> list[tuple[np.ndarray, float, np.ndarray, float]]:
-    """Lightweight vorticity + pressure-depression tracker for 1962 coarse wind/MSLP fields."""
+    """Lightweight vorticity + pressure-depression tracker for coarse wind/MSLP fields."""
     # Find deepest low-pressure tropical/subtropical depressions (|lat| < 42 deg)
     score = -msl_anom.copy()
     lat_mask = (np.abs(lat) < 42.0)[:, None]
@@ -533,174 +642,77 @@ def compute_flow_map(
     ]
 
 
-def build_1962_week(args: argparse.Namespace) -> dict:
-    _ensure_np()
-    full_dir = DISTILL / "runs" / "loop_1962_1963_365" / "full025"
-    pts_dir = DISTILL / "data" / "points"
-    start = dt.datetime(1962, 7, 16, 0, 0)
-    n_frames = args.frames
-    # Load static land mask (0=ocean, 1=land) if available
-    land_src = DISTILL / "data" / "static.npz"
-    if land_src.exists():
-        st = np.load(land_src)["static"].astype(np.float32)
-        land_48 = np.clip((np.roll(st[0], st.shape[2] // 2, axis=1) - 0.35) / 0.30, 0.0, 1.0)
-        assert land_48[18, 52] > 0.7 and land_48[24, 10] < 0.15, "land_48 longitude alignment check failed"
-    else:
-        land_48 = np.zeros((48, 96), dtype=np.float32)
-
-    frames_maps = []
-    raw_storms = []
-    aligned_checked = False
-
-    for i in range(n_frames):
-        ts = start + dt.timedelta(hours=6 * i)
-        stem = ts.strftime("%Y-%m-%dT%H")
-        f_cov = full_dir / f"{stem}.npy"
-        f_npz = pts_dir / f"{stem}.npz"
-        if not f_cov.exists() or not f_npz.exists():
-            raise FileNotFoundError(f"Missing 1962 data for {stem}: {f_cov.exists()=}, {f_npz.exists()=}")
-
-        cov = np.load(f_cov).astype(np.float32) / 255.0  # (4, 721, 1440): low, mid, high, total
-        # Drop duplicate South Pole row (721 -> 720) and roll 0..360 -> -180..+180 lon
-        cov = np.roll(cov[:, :720, :], 720, axis=2)
-        npz = np.load(f_npz)
-        fld = npz["fields"].astype(np.float32)  # (13, 48, 96)
-        lat = npz["latitude"].astype(np.float32)
-        lon = npz["longitude"].astype(np.float32)
-
-        # Verify/assert longitude alignment between rolled full025 and npz once on frame 0
-        if not aligned_checked:
-            _cv2 = _ensure_cv2()
-            c0_48 = _cv2.resize(cov[0], (96, 48), interpolation=_cv2.INTER_AREA)
-            corr_direct = float(np.corrcoef(c0_48.ravel(), fld[0].ravel())[0, 1])
-            corr_roll = float(np.corrcoef(np.roll(c0_48, 48, axis=1).ravel(), fld[0].ravel())[0, 1])
-            print(f"Alignment check {stem}: corr_aligned={corr_direct:.4f}, corr_roll180={corr_roll:.4f}", flush=True)
-            if corr_direct < 0.95 or corr_direct <= corr_roll + 0.1:
-                raise RuntimeError(f"Unexpected alignment between rolled full025 and npz: {corr_direct:.4f}")
-            aligned_checked = True
-
-        # Field order: [0:low, 1:mid, 2:high, 3:tcwv, 4:msl_anom, 5:u10, 6:v10, 7:u500, 8:v500, 9:liq, 10:ice, 11:cape, 12:total]
-        low_48, mid_48, high_48 = fld[0], fld[1], fld[2]
-        tcwv, msl_anom = fld[3], fld[4]
-        u10, v10, u500, v500 = fld[5], fld[6], fld[7], fld[8]
-        liq, ice, cape = np.maximum(0.0, fld[9]), np.maximum(0.0, fld[10]), np.maximum(0.0, fld[11])
-        spd_low = np.hypot(u10, v10)
-        spd_high = np.hypot(u500, v500)
-        ocean = 1.0 - land_48
-
-        # Physically grounded proxy semantics on (48, 96) combined with 0.25 deg cover
-        lw, lh = args.layers_res
-        low_hi = _resize(cov[0], lw, lh)
-        mid_hi = _resize(cov[1], lw, lh)
-        high_hi = _resize(cov[2], lw, lh)
-        lwp_hi = _resize(liq, lw, lh)
-        # Enhance lwp mildly with high-res cover so sharp fronts retain optical contrast
-        lwp_hi = np.maximum(lwp_hi, 0.0) * (0.45 + 0.55 * np.maximum(low_hi, mid_hi))
-
-        lat_grid = np.broadcast_to(lat[:, None], (48, 96)).astype(np.float32)
-        abs_lat = np.abs(lat_grid)
-        quiet_upper = _sat(1.0 - (mid_48 + high_48) / 0.55)
-        closed_aff = _sat((low_48 - 0.42) / 0.36) * _sat(0.45 + 0.55 * quiet_upper) * _sat(1.0 - cape / 420.0) * (0.45 + 0.55 * ocean)
-        open_aff = ocean * _sat((low_48 - 0.16) / 0.28) * (1.0 - _sat((low_48 - 0.85) / 0.15)) * _sat(1.0 - cape / 650.0) * _sat(0.35 + 0.65 * (1.0 - abs_lat / 65.0))
-        streets_aff = _sat((spd_low - 6.5) / 7.0) * _sat((low_48 - 0.15) / 0.35) * _sat(1.0 - cape / 500.0)
-        cu_aff = np.maximum(0.08, _sat(1.0 - low_48 * 0.7) * (0.4 + 0.6 * _sat(cape / 400.0)))
-        ssum = np.maximum(closed_aff + open_aff + streets_aff + cu_aff, 1e-5)
-        closed_w = closed_aff / ssum
-        open_w = open_aff / ssum
-        streets_w = streets_aff / ssum
-        conv_mid = _sat(0.55 * (cape / 900.0) + 0.45 * (liq + ice) * 1.4 - 0.15 * np.abs(abs_lat - 10.0) / 50.0)
-
-        # Vertical & aux proxies
-        low_base = _sat(0.22 + 0.16 * (1.0 - low_48) + 0.08 * land_48 - 0.08 * _sat(tcwv / 55.0))
-        low_top = _sat(low_base + 0.18 + 0.22 * _sat(cape / 1200.0) + 0.10 * open_w)
-        conn = _sat(0.50 * (low_48 * mid_48) + 0.50 * _sat(cape / 1000.0))
-        cirrus_w = _sat(0.35 + 0.45 * _sat((spd_high - 10.0) / 22.0) - 0.25 * _sat(ice * 2.5))
-
-        # Aux: u_high/v_high (+-50 m/s), surface RH proxy from tcwv & latitude, rain proxy from liq+cape
-        t2m_k = np.clip(300.0 - 44.0 * np.sin(np.deg2rad(lat_grid)) ** 2 + 0.0001 * msl_anom, 225.0, 312.0)
-        sat_tcwv = 6.0 + 48.0 * np.exp(-((lat_grid / 28.0) ** 2))
-        surf_rh = _sat(tcwv / np.maximum(sat_tcwv, 8.0) * 0.78 + 0.12 * low_48)
-        rain_rate = _sat((np.maximum(0.0, liq - 0.05) * 2.5 + np.maximum(0.0, cape - 300.0) / 4000.0) * mid_48)
-        rh_upper = _sat(0.20 + 0.72 * high_48 + 0.10 * _sat(ice * 4.0))
-        t_upper_k = np.clip(t2m_k - 62.0 + 8.0 * np.sin(np.deg2rad(lat_grid)) ** 2, 195.0, 255.0)
-
-        frames_maps.append({
-            "layers": [low_hi, mid_hi, high_hi, np.sqrt(np.clip(lwp_hi, 0.0, 1.0))],
-            "state": [np.sqrt(np.clip(ice, 0.0, 1.0)), np.sqrt(np.clip(cape / 4000.0, 0.0, 1.0)),
-                      (u10 + 32.0) / 64.0, (v10 + 32.0) / 64.0],
-            "sem": [closed_w, open_w, streets_w, conv_mid],
-            "vert": [low_base, low_top, conn, cirrus_w],
-            "aux": [(u500 + 50.0) / 100.0, (v500 + 50.0) / 100.0, surf_rh, np.sqrt(rain_rate)],
-            "thermo": [(t2m_k - 210.0) / 120.0, rh_upper, (t_upper_k - 190.0) / 80.0, (msl_anom / 100.0 + 50.0) / 100.0],
-        })
-        raw_storms.append(_detect_cyclones_coarse(u10, v10, msl_anom, lat, lon))
-
-    tracked = _track_storms(raw_storms)
-    include_flow = not bool(getattr(args, "no_flow", False)) and len(frames_maps) > 1
-    if include_flow:
-        fres = getattr(args, "flow_res", (180, 90))
-        n_f = len(frames_maps)
-        for i in range(n_f):
-            j = (i + 1) % n_f if args.periodic else min(i + 1, n_f - 1)
-            fm0, fm1 = frames_maps[i], frames_maps[j]
-            ul = (fm0["state"][2] - 0.5) * 64.0
-            vl = (fm0["state"][3] - 0.5) * 64.0
-            uh = (fm0["aux"][0] - 0.5) * 100.0
-            vh = (fm0["aux"][1] - 0.5) * 100.0
-            if i == j:
-                zero = np.full((fres[1], fres[0]), 0.5, dtype=np.float32)
-                fm0["flow"] = [zero, zero, zero, zero]
-            else:
-                fm0["flow"] = compute_flow_map(
-                    fm0["layers"][0], fm0["layers"][2], fm1["layers"][0], fm1["layers"][2],
-                    ul, vl, uh, vh, flow_res=fres,
-                )
-    map_res = {
-        "layers": args.layers_res,
-        "state": args.state_res,
-        "sem": args.sem_res,
-        "vert": args.vert_res,
-        "aux": args.aux_res,
-        "thermo": args.thermo_res,
-    }
-    if include_flow:
-        map_res["flow"] = getattr(args, "flow_res", (180, 90))
-    return write_asvr_v2(
-        Path(args.out), map_res, frames_maps, tracked,
-        dt_seconds=6 * 3600, periodic=bool(args.periodic), codec=args.codec, quant=args.quant,
-    )
+def _find_wb2_file(era_dir: Path, meta: dict) -> Path:
+    candidates = []
+    if meta.get("wb2_file"):
+        candidates.append(era_dir / meta["wb2_file"])
+    candidates.append(era_dir / "wb2.npz")
+    candidates.extend(sorted(era_dir.glob("wb2_*.npz")))
+    for p in candidates:
+        if p.exists():
+            return p
+    raise FileNotFoundError(f"Missing wb2.npz in {era_dir}; run tools/fetch_era5_year.py first")
 
 
-def build_1962_year(args: argparse.Namespace) -> dict:
-    """Build full periodic 1,460-frame Jan 1-rotated 1962-1963 ASVR v2 archive."""
+def _find_cover_arrays(era_dir: Path, n_all: int) -> dict[str, np.ndarray]:
+    out = {}
+    for short in ("lcc", "mcc", "hcc"):
+        matches = sorted(era_dir.glob(f"arco_{short}_*.npy"))
+        if not matches:
+            raise FileNotFoundError(
+                f"Missing arco_{short}_*.npy in {era_dir}; run tools/fetch_era5_year.py first"
+            )
+        arr = np.load(matches[0], mmap_mode="r")
+        if arr.shape[0] < n_all:
+            raise ValueError(f"{matches[0].name} has {arr.shape[0]} frames, need {n_all}")
+        out[short] = arr
+    return out
+
+
+def build_year(args: argparse.Namespace) -> dict:
+    """Build a periodic Jan 1-rotated yearly ASVR v2 archive from self-contained ERA5 arrays."""
     from concurrent.futures import ThreadPoolExecutor
     _ensure_np()
     _ensure_cv2()
     era_dir = Path(args.era_dir)
     seam_path = Path(args.seam)
-    full_dir = DISTILL / "runs" / "loop_1962_1963_365" / "full025"
+    cover_dir = Path(args.cover_dir) if args.cover_dir else None
 
-    wb2_p = era_dir / "wb2_1962_1963.npz"
-    if not wb2_p.exists():
-        raise FileNotFoundError(f"Missing {wb2_p}; run tools/fetch_1962_year.py first")
+    meta = {}
+    meta_path = era_dir / "metadata.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    start_str = args.start or meta.get("start") or "1962-06-21T18"
+    loop_days = args.loop_days if args.loop_days is not None else int(meta.get("loop_days", 365))
+    overlap_days = args.overlap_days if args.overlap_days is not None else int(meta.get("overlap_days", 30))
+    start_all = dt.datetime.strptime(start_str, "%Y-%m-%dT%H")
+    n_loop = loop_days * 4
+    n_ov = overlap_days * 4 + 1
+    n_all = n_loop + n_ov
+    n_pure = n_loop - (n_ov - 1)
+    if n_pure < 0:
+        raise ValueError(f"overlap_days ({overlap_days}) exceeds loop_days ({loop_days})")
+
+    wb2_p = _find_wb2_file(era_dir, meta)
     with np.load(wb2_p) as _wf:
         wb2 = {k: _wf[k] for k in _wf.files}
-    start_all = dt.datetime(1962, 6, 21, 18, 0)
-    n_all = 1581  # 1962-06-21T18 .. 1963-07-21T18 (30d pre-roll + 365d)
-    n_ov = 121    # 30d overlap: indices [0..120] (1962) vs [1460..1580] (1963)
-    n_loop = 1460 # exact 365.0 days at 6h
 
-    # Load all 8 single-level ARCO (1581, 180, 360) float16 arrays
+    # Load all 8 single-level ARCO (N, 180, 360) arrays
     arco_names = ("liquid", "ice", "cape", "blh", "cbh", "conv", "rain", "dew")
     arco = {}
     for vn in arco_names:
         fp = era_dir / f"arco_{vn}_180x360.npy"
         if not fp.exists():
-            raise FileNotFoundError(f"Missing {fp}; run tools/fetch_1962_year.py first")
+            raise FileNotFoundError(f"Missing {fp}; run tools/fetch_era5_year.py first")
         arco[vn] = np.load(fp, mmap_mode="r")
-        assert arco[vn].shape == (n_all, 180, 360), f"{vn}: {arco[vn].shape}"
+        if arco[vn].shape[0] < n_all or arco[vn].shape[1:] != (180, 360):
+            raise ValueError(f"{vn}: shape {arco[vn].shape}, need (>={n_all}, 180, 360)")
 
-    # Load Phase 3B graph-cut seam surface T_steps (180, 360)
+    # Load cloud cover either from self-contained arco_{lcc,mcc,hcc}_*.npy or optional --cover-dir
+    cover_arrs = None if cover_dir else _find_cover_arrays(era_dir, n_all)
+
+    # Load graph-cut seam surface T_steps
     seam = np.load(seam_path)
     T_steps = seam["T_steps"].astype(np.float32)
     W_steps = float(seam["W_steps"])
@@ -708,17 +720,28 @@ def build_1962_year(args: argparse.Namespace) -> dict:
     u_ov = np.clip((t_ov - T_steps[None] + W_steps) / max(1e-4, 2.0 * W_steps), 0.0, 1.0)
     alpha_ov = (u_ov * u_ov * u_ov * (u_ov * (u_ov * 6.0 - 15.0) + 10.0)).astype(np.float32)
 
-    # Static land mask on (180, 360)
-    st = np.load(DISTILL / "data" / "static.npz")["static"].astype(np.float32)
-    land_48 = np.clip((np.roll(st[0], st.shape[2] // 2, axis=1) - 0.35) / 0.30, 0.0, 1.0)
-    land_180 = _resize_wrap(land_48, 360, 180)
+    # Land mask on (180, 360) from WB2 lsm
+    if "lsm" in wb2:
+        land_180 = np.clip(_resize_wrap(wb2["lsm"].astype(np.float32), 360, 180), 0.0, 1.0)
+    else:
+        print(f"WARNING: 'lsm' not found in {wb2_p.name}; defaulting land mask to ocean (zeros)", flush=True)
+        land_180 = np.zeros((180, 360), dtype=np.float32)
     lat_180 = (89.5 - np.arange(180, dtype=np.float32)).astype(np.float32)
     lon_180 = (-179.5 + np.arange(360, dtype=np.float32)).astype(np.float32)
 
-    def _frame_maps(idx: int) -> tuple[dict[str, list[np.ndarray]], list]:
+    def _load_cover(idx: int) -> np.ndarray:
+        if cover_arrs is not None:
+            layers = []
+            for short in ("lcc", "mcc", "hcc"):
+                a = cover_arrs[short][idx]
+                layers.append(a.astype(np.float32) / 255.0 if a.dtype == np.uint8 else a.astype(np.float32))
+            return np.stack(layers, axis=0)
         ts = start_all + dt.timedelta(hours=6 * idx)
-        cov = np.load(full_dir / f"{ts.strftime('%Y-%m-%dT%H')}.npy")[:3, :720, :]
-        cov = np.roll(cov, 720, axis=2).astype(np.float32) / 255.0
+        cov = np.load(cover_dir / f"{ts.strftime('%Y-%m-%dT%H')}.npy")[:3, :720, :]
+        return np.roll(cov, 720, axis=2).astype(np.float32) / 255.0
+
+    def _frame_maps(idx: int) -> tuple[dict[str, list[np.ndarray]], list]:
+        cov = _load_cover(idx)
         u850 = _resize_wrap(wb2["u850"][idx], 360, 180)
         v850 = _resize_wrap(wb2["v850"][idx], 360, 180)
         u250 = _resize_wrap(wb2["u250"][idx], 360, 180)
@@ -771,25 +794,24 @@ def build_1962_year(args: argparse.Namespace) -> dict:
         "thermo": args.thermo_res,
     }
 
-    print(f"Building 1,460 periodic loop frames (graph-cut seam across 30d July overlap)...", flush=True)
+    print(f"Building {n_loop} periodic loop frames (graph-cut seam across {overlap_days}d overlap)...", flush=True)
     # Loop timeline before Jan 1 rotation:
-    #   m = 0 .. 1339  -> pure 1962-07-21T18 .. 1963-06-21T12 (idx = 120 + m)
-    #   m = 1340..1459 -> overlap blend of Branch A (1963 tail idx = 1460+t) -> Branch B (1962 pre-roll idx = t)
-    #                      where t = m - 1340 in [0..119]
+    #   m = 0 .. n_pure - 1      -> pure frames (idx = (n_ov - 1) + m)
+    #   m = n_pure .. n_loop - 1 -> overlap blend of Branch A (idx = n_loop + t_i) -> Branch B (idx = t_i)
     loop_maps: list[dict[str, list[np.ndarray]]] = []
     loop_storms: list[list] = []
     for m in range(n_loop):
-        if m < 1340:
-            fm, stms = _frame_maps(120 + m)
+        if m < n_pure:
+            fm, stms = _frame_maps((n_ov - 1) + m)
         else:
-            t_i = m - 1340
+            t_i = m - n_pure
             al = alpha_ov[t_i]
             if al.max() <= 1e-4:
-                fm, stms = _frame_maps(1460 + t_i)
+                fm, stms = _frame_maps(n_loop + t_i)
             elif al.min() >= 1.0 - 1e-4:
                 fm, stms = _frame_maps(t_i)
             else:
-                fma, sta = _frame_maps(1460 + t_i)
+                fma, sta = _frame_maps(n_loop + t_i)
                 fmb, stb = _frame_maps(t_i)
                 fm = {}
                 for k in ("layers", "state", "sem", "vert", "aux", "thermo"):
@@ -803,16 +825,23 @@ def build_1962_year(args: argparse.Namespace) -> dict:
         if (m + 1) % 200 == 0 or m + 1 == n_loop:
             print(f"  built {m + 1}/{n_loop} frames", flush=True)
 
-    # Rotate so frame 0 = 1963-01-01T00 (offset 653 steps from 1962-07-21T18)
-    rot = 653
-    loop_maps = loop_maps[rot:] + loop_maps[:rot]
-    loop_storms = loop_storms[rot:] + loop_storms[:rot]
+    # Rotate so frame 0 = Jan 1 00:00 UTC when the loop spans a year boundary
+    rot = 0
+    if not args.no_rotate and loop_days >= 365:
+        loop_start = start_all + dt.timedelta(hours=6 * (n_ov - 1))
+        next_jan1 = dt.datetime(loop_start.year + 1, 1, 1, 0, 0)
+        if loop_start <= next_jan1 < loop_start + dt.timedelta(hours=6 * n_loop):
+            rot = int((next_jan1 - loop_start).total_seconds() // (6 * 3600))
+            print(f"Rotating loop by {rot} steps so frame 0 = {next_jan1:%Y-%m-%dT%H}", flush=True)
+    if rot:
+        loop_maps = loop_maps[rot:] + loop_maps[:rot]
+        loop_storms = loop_storms[rot:] + loop_storms[:rot]
     tracked = _track_storms(loop_storms)
 
-    include_flow = not bool(getattr(args, "no_flow", False))
+    include_flow = not bool(getattr(args, "no_flow", False)) and n_loop > 1
     fres = getattr(args, "flow_res", (180, 90))
     if include_flow:
-        print(f"Computing cycle-consistent DIS optical flow ({fres[0]}x{fres[1]}) for 1,460 periodic pairs...", flush=True)
+        print(f"Computing cycle-consistent DIS optical flow ({fres[0]}x{fres[1]}) for {n_loop} periodic pairs...", flush=True)
         def _fl_job(i: int):
             j = (i + 1) % n_loop
             fm0, fm1 = loop_maps[i], loop_maps[j]
@@ -837,65 +866,6 @@ def build_1962_year(args: argparse.Namespace) -> dict:
         Path(args.out), map_res, loop_maps, tracked,
         dt_seconds=6 * 3600, periodic=True, codec=args.codec, quant=args.quant,
     )
-
-
-def build_static_v2(args: argparse.Namespace) -> dict:
-    _ensure_np()
-    import os
-    prev = os.getcwd()
-    os.chdir(DISTILL)
-    try:
-        from replay_vertical import vertical_column
-        from replay_semantics import coarse_semantics
-        from replay_cyclone import detect as detect_cyclones
-        col = vertical_column(args.hour)
-        sem = coarse_semantics(col)
-        storms_raw = detect_cyclones(args.hour)
-    finally:
-        os.chdir(prev)
-
-    closed_w, open_w, streets_w = sem[0], sem[1], sem[3]
-    lsum = np.maximum(closed_w + open_w + streets_w + sem[2], 1e-5)
-    u_low, v_low = col["wind"][0, ..., 0], col["wind"][0, ..., 1]
-    u_high, v_high = col["wind"][2, ..., 0], col["wind"][2, ..., 1]
-    conn = np.clip(0.55 * col["bridge_lm"] + 0.45 * col["deep_column"], 0.0, 1.0)
-    surf_rh = np.clip(0.55 + 0.40 * col["cover"][0], 0.0, 1.0)
-    rain = np.clip(col["rain"] / 2.5e-5, 0.0, 1.0)
-    t2m = np.full(col["cover"][0].shape, (288.0 - 210.0) / 120.0, dtype=np.float32)
-    rh_u = np.clip(0.2 + 0.7 * col["cover"][2], 0.0, 1.0)
-    t_u = np.full(col["cover"][0].shape, (220.0 - 190.0) / 80.0, dtype=np.float32)
-    mslp = np.full(col["cover"][0].shape, 0.5, dtype=np.float32)
-
-    fm = {
-        "layers": [col["cover"][0], col["cover"][1], col["cover"][2], np.sqrt(np.clip(col["liquid"], 0.0, 1.0))],
-        "state": [np.sqrt(np.clip(col["ice"], 0.0, 1.0)), np.sqrt(np.clip(col["cape"] / 4000.0, 0.0, 1.0)),
-                  (u_low + 32.0) / 64.0, (v_low + 32.0) / 64.0],
-        "sem": [closed_w / lsum, open_w / lsum, streets_w / lsum, sem[5]],
-        "vert": [col["base_km"][0] / 3.0, col["top_km"][0] / 4.5, conn, sem[6]],
-        "aux": [(u_high + 50.0) / 100.0, (v_high + 50.0) / 100.0, surf_rh, np.sqrt(rain)],
-        "thermo": [t2m, rh_u, t_u, mslp],
-    }
-    storms = []
-    for speed, cx, cy, peak, heading in storms_raw[:8]:
-        lon_deg = cx * 0.5 - 180.0
-        lat_deg = 90.0 - cy * 0.5
-        center = _geo_xyz(lon_deg, lat_deg)
-        lon, lat = np.deg2rad(lon_deg), np.deg2rad(lat_deg)
-        east = np.array([-np.sin(lon), 0.0, np.cos(lon)], dtype=np.float32)
-        north = np.array([-np.cos(lon) * np.sin(lat), np.cos(lat), -np.sin(lon) * np.sin(lat)], dtype=np.float32)
-        axis = east * float(np.cos(heading)) + north * float(np.sin(heading))
-        axis /= max(float(np.linalg.norm(axis)), 1e-6)
-        storms.append((center, float(peak), axis, float(np.clip(speed * 0.80, 12.0, 28.0))))
-
-    map_res = {
-        "layers": args.layers_res,
-        "state": args.state_res,
-        "sem": args.sem_res,
-        "vert": args.vert_res,
-        "aux": args.aux_res,
-        "thermo": args.thermo_res,
-    }
-    return write_asvr_v2(Path(args.out), map_res, [fm], [storms], dt_seconds=21600, periodic=False, codec=args.codec, quant=args.quant)
 
 
 def inspect_asvr(path: Path) -> dict:
@@ -936,12 +906,16 @@ def inspect_asvr(path: Path) -> dict:
 
 def main():
     ap = argparse.ArgumentParser(description="Pack/inspect hybrid-resolution ASVR v2 archives.")
-    ap.add_argument("--mode", choices=("1962-week", "1962-year", "static-v2"), default="1962-week")
-    ap.add_argument("--hour", type=int, default=48)
-    ap.add_argument("--frames", type=int, default=29, help="Number of 6-hourly frames for 1962-week (29 = 7 days).")
-    ap.add_argument("--periodic", action="store_true", help="Mark archive as periodic loop.")
-    ap.add_argument("--era-dir", default=".build/replay/era5_1962_1963", help="Cached WB2+ARCO directory for 1962-year.")
-    ap.add_argument("--seam", default=".build/runs/phase3_seam/seam_1962_1963.npz", help="Graph-cut seam npz for 1962-year.")
+    ap.add_argument("--mode", choices=("year",), default="year")
+    ap.add_argument("--era-dir", default=".build/replay/era5_1962_1963",
+                    help="Directory produced by tools/fetch_era5_year.py.")
+    ap.add_argument("--cover-dir", default=None,
+                    help="Optional fallback directory of per-timestamp YYYY-MM-DDTHH.npy cloud-cover frames.")
+    ap.add_argument("--start", default=None, help="UTC pre-roll start YYYY-MM-DDTHH (defaults to metadata.json).")
+    ap.add_argument("--loop-days", type=int, default=None, help="Periodic loop length in days (defaults to metadata.json or 365).")
+    ap.add_argument("--overlap-days", type=int, default=None, help="Overlap window length in days (defaults to metadata.json or 30).")
+    ap.add_argument("--no-rotate", action="store_true", help="Disable Jan 1 00:00 UTC loop rotation.")
+    ap.add_argument("--seam", default=".build/runs/seam/seam.npz", help="Graph-cut seam npz from tools/asvr_seam.py.")
     ap.add_argument("--codec", choices=("zlib-paeth", "zlib", "raw"), default="zlib-paeth")
     ap.add_argument("--quant", choices=("none", "light", "med"), default="none",
                     help="Optional bit-mask quantization (default: none / lossless).")
@@ -953,19 +927,14 @@ def main():
     ap.add_argument("--thermo-res", type=parse_res, default=(90, 45))
     ap.add_argument("--flow-res", type=parse_res, default=(180, 90))
     ap.add_argument("--no-flow", action="store_true", help="Omit ASVR_MAP_FLOW.")
-    ap.add_argument("--out", default=".build/replay/proto_1962_week.asvr")
+    ap.add_argument("--out", default=".build/replay/earth.asvr")
     ap.add_argument("--inspect", default=None)
     args = ap.parse_args()
 
     if args.inspect:
         print(json.dumps(inspect_asvr(Path(args.inspect)), indent=2))
         return
-    if args.mode == "1962-week":
-        info = build_1962_week(args)
-    elif args.mode == "1962-year":
-        info = build_1962_year(args)
-    else:
-        info = build_static_v2(args)
+    info = build_year(args)
     print(json.dumps(info, indent=2))
 
 

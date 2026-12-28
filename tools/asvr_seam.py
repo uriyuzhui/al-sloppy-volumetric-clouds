@@ -21,7 +21,9 @@ import time
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
-DISTILL = REPO.parent / "ksp-volumetric-clouds-fcn3-distill"
+_DEPS = REPO / ".build" / "deps"
+if _DEPS.is_dir():
+    sys.path.insert(0, str(_DEPS))
 
 
 def _smootherstep(x: np.ndarray) -> np.ndarray:
@@ -60,7 +62,41 @@ def _gauss_wrap(arr: np.ndarray, sigma: float) -> np.ndarray:
     return sm[:, pad:-pad].astype(np.float32)
 
 
-def _load_overlap_pair(full_dir: Path, start_a: dt.datetime, start_b: dt.datetime,
+def _find_cover_file(era_dir: Path, short: str) -> Path:
+    matches = sorted(era_dir.glob(f"arco_{short}_*.npy"))
+    if not matches:
+        raise FileNotFoundError(
+            f"Missing arco_{short}_*.npy in {era_dir}; run tools/fetch_era5_year.py first"
+        )
+    return matches[0]
+
+
+def _load_overlap_from_era(era_dir: Path, start_a: dt.datetime, n_loop: int,
+                           n_ov: int, w: int, h: int) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Load Branch A (tail) & Branch B (pre-roll) from arco_{lcc,mcc,hcc}_*.npy arrays."""
+    import cv2
+    arrs = [np.load(_find_cover_file(era_dir, s), mmap_mode="r") for s in ("lcc", "mcc", "hcc")]
+    expected_min = n_loop + n_ov
+    for s, arr in zip(("lcc", "mcc", "hcc"), arrs):
+        if arr.shape[0] < expected_min:
+            raise ValueError(f"arco_{s} has {arr.shape[0]} frames, need at least {expected_min}")
+
+    def _to_f32_slice(arr: np.ndarray, idx: int) -> np.ndarray:
+        frame = arr[idx]
+        f = frame.astype(np.float32) / 255.0 if arr.dtype == np.uint8 else frame.astype(np.float32)
+        if f.shape != (h, w):
+            f = cv2.resize(f, (w, h), interpolation=cv2.INTER_AREA)
+        return f
+
+    a_list, b_list, stamps = [], [], []
+    for i in range(n_ov):
+        a_list.append(np.stack([_to_f32_slice(arr, n_loop + i) for arr in arrs]))
+        b_list.append(np.stack([_to_f32_slice(arr, i) for arr in arrs]))
+        stamps.append((start_a + dt.timedelta(hours=6 * i)).strftime("%Y-%m-%dT%H"))
+    return np.stack(a_list), np.stack(b_list), stamps
+
+
+def _load_overlap_pair(cover_dir: Path, start_a: dt.datetime, start_b: dt.datetime,
                        n_frames: int, w: int, h: int) -> tuple[np.ndarray, np.ndarray, list[str]]:
     """Load Branch A (tail) & Branch B (pre-roll) cloud layers (n, 3, h, w) rolled -180..+180."""
     import cv2
@@ -68,8 +104,8 @@ def _load_overlap_pair(full_dir: Path, start_a: dt.datetime, start_b: dt.datetim
     for i in range(n_frames):
         ta = start_a + dt.timedelta(hours=6 * i)
         tb = start_b + dt.timedelta(hours=6 * i)
-        fa = full_dir / f"{ta.strftime('%Y-%m-%dT%H')}.npy"
-        fb = full_dir / f"{tb.strftime('%Y-%m-%dT%H')}.npy"
+        fa = cover_dir / f"{ta.strftime('%Y-%m-%dT%H')}.npy"
+        fb = cover_dir / f"{tb.strftime('%Y-%m-%dT%H')}.npy"
         if not fa.exists() or not fb.exists():
             raise FileNotFoundError(f"Missing overlap frame: {fa.exists()=} {fb.exists()=} ({ta}, {tb})")
         ca = np.load(fa)[:3, :720, :]  # drop total & duplicate south pole
@@ -183,7 +219,7 @@ def solve_ishikawa_seam(
 
 
 def _alpha_volume(T_steps: np.ndarray, n_frames: int, half_w: float) -> np.ndarray:
-    """Compute (n_frames, H, W) smootherstep blend weight: 0 = Branch A (1963), 1 = Branch B (1962)."""
+    """Compute (n_frames, H, W) smootherstep blend weight: 0 = Branch A (tail), 1 = Branch B (pre-roll)."""
     t = np.arange(n_frames, dtype=np.float32)[:, None, None]
     return _smootherstep((t - T_steps[None, :, :] + half_w) / max(1e-4, 2.0 * half_w))
 
@@ -341,8 +377,15 @@ def _evaluate_seam(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Solve & benchmark 3D Ishikawa spatiotemporal annual cloud seam.")
-    ap.add_argument("--full-dir", default=str(DISTILL / "runs/loop_1962_1963_365/full025"))
-    ap.add_argument("--out-dir", default=str(REPO / ".build/runs/phase3_seam"))
+    ap.add_argument("--era-dir", default=str(REPO / ".build/replay/era5_1962_1963"),
+                    help="Directory produced by tools/fetch_era5_year.py (contains metadata.json and arco_{lcc,mcc,hcc}_*.npy).")
+    ap.add_argument("--cover-dir", default=None,
+                    help="Optional fallback directory of per-timestamp YYYY-MM-DDTHH.npy cloud-cover frames.")
+    ap.add_argument("--start", default=None, help="UTC pre-roll start YYYY-MM-DDTHH (defaults to metadata.json).")
+    ap.add_argument("--loop-days", type=int, default=None, help="Periodic loop length in days (defaults to metadata.json or 365).")
+    ap.add_argument("--overlap-days", type=int, default=None, help="Overlap window length in days (defaults to metadata.json or 30).")
+    ap.add_argument("--out-dir", default=str(REPO / ".build/runs/seam"))
+    ap.add_argument("--out", default=None, help="Output seam .npz path (default: <out-dir>/seam.npz).")
     ap.add_argument("--solve-w", type=int, default=90)
     ap.add_argument("--solve-h", type=int, default=45)
     ap.add_argument("--eval-w", type=int, default=360)
@@ -352,15 +395,28 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    full_dir = Path(args.full_dir)
+    seam_out = Path(args.out) if args.out else (out_dir / "seam.npz")
+    era_dir = Path(args.era_dir)
 
-    start_a = dt.datetime(1963, 6, 21, 18, 0)
-    start_b = dt.datetime(1962, 6, 21, 18, 0)
-    n_frames = 121  # 30 days at 6h
+    meta = {}
+    meta_path = era_dir / "metadata.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-    print(f"Loading 121-frame 30-day overlap ({start_a} vs {start_b})...", flush=True)
+    start_str = args.start or meta.get("start") or "1962-06-21T18"
+    loop_days = args.loop_days if args.loop_days is not None else int(meta.get("loop_days", 365))
+    overlap_days = args.overlap_days if args.overlap_days is not None else int(meta.get("overlap_days", 30))
+    n_loop = loop_days * 4
+    n_frames = overlap_days * 4 + 1
+    start_b = dt.datetime.strptime(start_str, "%Y-%m-%dT%H")
+    start_a = start_b + dt.timedelta(hours=6 * n_loop)
+
+    print(f"Loading {n_frames}-frame {overlap_days}-day overlap ({start_a} vs {start_b})...", flush=True)
     t0 = time.perf_counter()
-    a_hi, b_hi, stamps = _load_overlap_pair(full_dir, start_a, start_b, n_frames, args.eval_w, args.eval_h)
+    if args.cover_dir:
+        a_hi, b_hi, stamps = _load_overlap_pair(Path(args.cover_dir), start_a, start_b, n_frames, args.eval_w, args.eval_h)
+    else:
+        a_hi, b_hi, stamps = _load_overlap_from_era(era_dir, start_a, n_loop, n_frames, args.eval_w, args.eval_h)
     print(f"Loaded shape {a_hi.shape} in {time.perf_counter() - t0:.1f}s", flush=True)
 
     # Downsample to coarse solve grid
@@ -385,21 +441,26 @@ def main() -> None:
     real_grad_mean = float(np.mean([
         np.hypot(0.5 * (np.roll(a_hi[t], -1, axis=2) - np.roll(a_hi[t], 1, axis=2)),
                  np.gradient(a_hi[t], axis=1)).mean()
-        for t in range(0, n_frames, 4)
+        for t in range(0, n_frames, max(1, min(4, n_frames)))
     ]))
     print(f"Real ERA5 baselines: mean 6h step={real_step_mae:.4f}, mean grad={real_grad_mean:.4f}", flush=True)
 
-    # Candidate cut times: inner 24 days t in [12, 108]
-    cand_t = np.linspace(12.0, 108.0, args.k_steps, dtype=np.float32)
+    # Candidate cut times inside the overlap window (scales cleanly for short test runs)
+    margin = min(12, max(1, n_frames // 10))
+    if n_frames <= 2 * margin + 1:
+        margin = 0
+    k_eff = min(args.k_steps, max(2, n_frames - 2 * margin))
+    cand_t = np.linspace(float(margin), float(n_frames - 1 - margin), k_eff, dtype=np.float32)
 
-    # Baseline 1: Hard cut at end (t=120 -> 1963-07-21T18)
+    # Baseline 1: Hard cut at end of overlap window
     alpha_hard = np.zeros((n_frames, args.eval_h, args.eval_w), np.float32)
     alpha_hard[-1] = 1.0
     m_hard, _ = _evaluate_seam("hard_cut", a_hi, b_hi, alpha_hard, "linear", cos_hi, real_step_mae, real_grad_mean)
 
-    # Baseline 2: Global 5-day smootherstep dissolve (matching prior fcn3-distill setup)
+    # Baseline 2: Global smootherstep dissolve (5-day dissolve for 30-day overlap)
     t_arr = np.arange(n_frames, dtype=np.float32)[:, None, None]
-    alpha_g5 = np.broadcast_to(_smootherstep((t_arr - 100.0) / 20.0), (n_frames, args.eval_h, args.eval_w)).copy()
+    g5_len = min(20.0, max(1.0, float(n_frames - 1) * 0.25))
+    alpha_g5 = np.broadcast_to(_smootherstep((t_arr - (n_frames - 1 - g5_len)) / g5_len), (n_frames, args.eval_h, args.eval_w)).copy()
     m_g5, _ = _evaluate_seam("global_5d", a_hi, b_hi, alpha_g5, "linear", cos_hi, real_step_mae, real_grad_mean)
 
     print(f"\n{'Method':24s} | {'MaxDip%':>7s} | {'IntDipD':>7s} | {'GhMean':>6s} | {'GhP99':>6s} | {'MaxStp':>6s} | {'GradR':>5s} | {'Solve':>5s}")
@@ -417,8 +478,8 @@ def main() -> None:
     for win_h, lam in [(24, 0.08), (24, 0.15), (24, 0.30), (24, 0.50), (36, 0.15), (36, 0.30), (36, 0.50), (48, 0.30), (48, 0.50)]:
         half_w = (win_h / 6.0) * 0.5  # in 6h steps
         # Compute window-averaged unary data cost for each candidate cut time
-        dc = np.zeros((args.k_steps, sh, sw), np.float32)
-        ew = np.zeros((args.k_steps, sh, sw), np.float32)
+        dc = np.zeros((k_eff, sh, sw), np.float32)
+        ew = np.zeros((k_eff, sh, sw), np.float32)
         for k, tk in enumerate(cand_t):
             w_t = np.maximum(0.0, 1.0 - np.abs(np.arange(n_frames, dtype=np.float32) - tk) / max(1.0, half_w + 0.5))
             w_t /= max(w_t.sum(), 1e-6)
@@ -472,8 +533,9 @@ def main() -> None:
                       key=lambda m: m["ghost_mean_mismatch"] * 10.0 + m["max_contrast_dip_pct"] * 0.12 + max(0.0, m["max_step_vs_real"] - 1.15) * 2.0)
 
     # Save winning seam surface + full metrics
+    seam_out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
-        out_dir / "seam_1962_1963.npz",
+        seam_out,
         T_steps=best_T_hi.astype(np.float32),
         W_steps=np.float32(best_W),
         lam=np.float32(best_lam),
@@ -481,6 +543,8 @@ def main() -> None:
         start_a=start_a.strftime("%Y-%m-%dT%H"),
         start_b=start_b.strftime("%Y-%m-%dT%H"),
         n_frames=np.int32(n_frames),
+        loop_days=np.int32(loop_days),
+        overlap_days=np.int32(overlap_days),
         hotspot_g5_json=json.dumps(m_g5["worst_hotspot"]),
         hotspot_gc_json=json.dumps(best_mode_m["worst_hotspot"]),
     )
@@ -499,7 +563,7 @@ def main() -> None:
     print(f"\nWinner: {best_mode_m['name']} | MaxDip={best_mode_m['max_contrast_dip_pct']}% (vs g5 {m_g5['max_contrast_dip_pct']}%) | "
           f"GhMean={best_mode_m['ghost_mean_mismatch']} (vs g5 {m_g5['ghost_mean_mismatch']}) | "
           f"Hotspot GC={best_mode_m['worst_hotspot']} | Hotspot g5={m_g5['worst_hotspot']}")
-    print(f"Saved {out_dir / 'seam_1962_1963.npz'} and {out_dir / 'seam_metrics.json'}")
+    print(f"Saved {seam_out} and {out_dir / 'seam_metrics.json'}")
 
 
 if __name__ == "__main__":

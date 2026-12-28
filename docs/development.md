@@ -78,8 +78,8 @@ Without the Sol hook the menu should still log `BeforeForwardAlpha`.
 | `render.exe` | For tests | Built by `python build.py --test` or directly via `zig c++` (below) |
 | `replay_atlas.exe` | Optional | Built directly via `zig c++` (below); needed only for replay tests |
 | `shader_cache/` | Optional | Auto-populated on first compile by `build.py`, `asvc-native.dll`, and `tools/run_tests.py` (safe to delete) |
-| `replay/earth_1962_1963.asvr` | For annual replay | Use the bundled 1962-63 stream. Pass `--skip-replay` for procedural tests only. |
-| `replay/earth.bin` | Optional | Legacy snapshot from `python tools/build_replay_snapshot.py` |
+| `replay/earth_1962_1963.asvr` | For annual replay | Use the bundled 1962-63 stream, or build any year with `tools/fetch_era5_year.py` -> `tools/asvr_seam.py` -> `tools/asvr_pack.py`. Pass `--skip-replay` for procedural tests only. |
+| `replay/earth.asvr` | Optional | Output of `python tools/asvr_pack.py --mode year` |
 | `weather/climate/earth.bin` | Optional | `python tools/weather/climate.py --fetch` (legacy weather research) |
 
 Direct harness build commands (PowerShell):
