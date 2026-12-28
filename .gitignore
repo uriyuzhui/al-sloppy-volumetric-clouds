@@ -25,6 +25,7 @@ __pycache__/
 *.png
 shader_cache/
 *.dxbc
+/GameData/AlSloppyVolumetricClouds/PluginData/asvc.shaders
 
 # Installable ASVC release files only
 !/GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll

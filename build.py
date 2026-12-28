@@ -10,7 +10,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
@@ -22,6 +24,8 @@ DATA = OUT/'PluginData'
 SOURCE = ROOT/'GameData'/'AlSloppyVolumetricClouds'/'PluginData'
 NATIVE = CACHE/'asvc-native.dll'
 NOISE = CACHE/'billow.raw'
+CSC = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+SHADER_INPUTS = ('asvc64.d3d11', 'asvc.hlsl', 'settings.cfg.default')
 
 
 def compiler():
@@ -41,8 +45,7 @@ def compile_code(ksp):
                     'native/renderer.cpp','-ld3dcompiler_47','-o',NATIVE], check=True)
     libs = ksp/'KSP_x64_Data'/'Managed'
     refs = ['Assembly-CSharp','UnityEngine','UnityEngine.CoreModule','UnityEngine.InputLegacyModule','UnityEngine.IMGUIModule','UnityEngine.AnimationModule','UnityEngine.ParticleSystemModule','UnityEngine.UI']
-    csc = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    subprocess.run([csc,'/nologo','/target:library','/optimize+',
+    subprocess.run([CSC,'/nologo','/target:library','/optimize+',
                     f'/out:{CACHE/"asvc.dll"}',
                     *[f'/r:{libs}/{lib}.dll' for lib in refs], str(ROOT/'src/asvc.cs'), str(ROOT/'src/settings.cs')],check=True)
     prune_build_temps()
@@ -92,6 +95,70 @@ def digest(src):
     return result.hexdigest()
 
 
+def prepare_shaders(directory, mode):
+    for profile in ('Kerbin', 'Earth'):
+        subprocess.run([directory/'prepare.exe', profile, mode], cwd=directory, check=True)
+
+
+def release_shaders():
+    # Keep development shaders out of the release. Reuse this set on repeat builds.
+    inputs = [DATA/name for name in SHADER_INPUTS]
+    key = hashlib.sha256()
+    # The linked DLL changes timestamps even for otherwise identical rebuilds.
+    for path in (DATA/'asvc.hlsl', DATA/'settings.cfg.default',
+                 ROOT/'src/settings.cs', ROOT/'native/renderer.cpp'):
+        key.update(hashlib.sha256(path.read_bytes()).digest())
+    stage = CACHE/'release-shaders'/key.hexdigest()[:20]
+    stage.mkdir(parents=True, exist_ok=True)
+    for path in inputs:
+        shutil.copy2(path, stage/path.name)
+    helper = stage/'prepare.exe'
+    subprocess.run([CSC, '/nologo', '/platform:x64', f'/out:{helper}',
+                    ROOT/'tools/release_shaders.cs', ROOT/'src/settings.cs'], check=True)
+    prepare_shaders(stage, 'build')
+    shaders = sorted((stage/'shader_cache').glob('*.dxbc'))
+    if len(shaders) != 34:
+        raise SystemExit(f'Expected 17 shaders per profile, found {len(shaders)} in {stage}')
+    bundle = DATA/'asvc.shaders'
+    write_shader_bundle(bundle, shaders)
+    return helper, bundle
+
+
+def write_shader_bundle(bundle, shaders):
+    # Matches native/shader_bundle.h. Independent streams keep repairs per pass.
+    if not 1 <= len(shaders) <= 64:
+        raise ValueError('Invalid shader count')
+    index = bytearray(struct.pack('<8sI', b'ASVCDX01', len(shaders)))
+    payload = bytearray()
+    keys = set()
+    for src in shaders:
+        raw = src.read_bytes()
+        if (not 32 < len(raw) < 16*1024*1024 or raw[:4] != b'DXBC' or
+                struct.unpack_from('<I', raw, 24)[0] != len(raw)):
+            raise SystemExit(f'Invalid shader cache entry. Remove {src} and rebuild.')
+        key = (int(src.name[:16], 16), int(src.name[16:32], 16))
+        if key in keys:
+            raise ValueError(f'Duplicate shader key in {src}')
+        keys.add(key)
+        packed = zlib.compress(raw, 9)
+        offset = 12 + 32*len(shaders) + len(payload)
+        record = struct.pack('<QQIII', *key, offset, len(packed), len(raw))
+        index.extend(record + struct.pack('<I', zlib.adler32(record) ^ zlib.adler32(packed)))
+        payload.extend(packed)
+    bundle.write_bytes(index + payload)
+
+
+def verify_shaders(package, helper, bundle):
+    # Launch fresh processes beside the extracted DLL, with no access to build caches.
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+        inputs = [DATA/name for name in SHADER_INPUTS]
+        for path in inputs + [bundle]:
+            package.extract(path.relative_to(ROOT/'dist').as_posix(), tmp)
+        directory = Path(tmp)/DATA.relative_to(ROOT/'dist')
+        shutil.copy2(helper, directory/helper.name)
+        prepare_shaders(directory, 'verify')
+
+
 def build(args):
     stream = args.replay or CACHE/'replay/earth_1962_1963.asvr'
     if not args.replay and not stream.exists():
@@ -137,7 +204,8 @@ def build(args):
         dst.parent.mkdir(parents=True,exist_ok=True)
         if not dst.exists() or not filecmp.cmp(src,dst,shallow=False):
             shutil.copy2(src,dst)
-    files = list(files.values())
+    helper, bundle = release_shaders()
+    files = list(files.values()) + [bundle]
     # Keep links usable when the README is installed outside the repository.
     url = 'https://github.com/uriyuzhui/al-sloppy-volumetric-clouds'
     readme = OUT/'README.md'
@@ -148,16 +216,17 @@ def build(args):
     name = 'asvc.zip'
     with zipfile.ZipFile(ROOT/'dist'/name,'w',zipfile.ZIP_DEFLATED) as archive:
         for path in paths:
-            archive.write(folder/path, path, compress_type=zipfile.ZIP_STORED if path.suffix=='.asvr' else zipfile.ZIP_DEFLATED)
+            archive.write(folder/path, path, compress_type=zipfile.ZIP_STORED if path.suffix in ('.asvr','.shaders') else zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(ROOT/'dist'/name) as package:
         for path in paths:
             with package.open(path.as_posix()) as packed, (folder/path).open('rb') as source:
                 if digest(packed)!=digest(source):
                     raise SystemExit(f'Package verification failed for {path}')
+        verify_shaders(package, helper, bundle)
     sources = ['GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                version_file.relative_to(ROOT).as_posix(), 'NetKAN/asvc.netkan',
-               'src/asvc.cs','src/settings.cs','tests/settings.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
+               'src/asvc.cs','src/settings.cs','tests/settings.cs','native/renderer.cpp','native/shader_bundle.h','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
                'tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
@@ -167,7 +236,7 @@ def build(args):
                'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py','tests/check_sequence.py',
                'tests/check_sampling.py','tests/replay_atlas.cpp','native/flight_atmosphere.h','native/bluenoise.h',
                'tests/check_consistency.py','tests/check_shader_loading.py',
-               'tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
+               'tools/release_shaders.cs','tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
                'tests/check_advection.py','tests/check_semantics.py','tests/panels.py','tests/compare_cape.py',
                'tests/profile_cape.py','tests/morphology.py','tests/isolated_clouds.py','tests/single_cumulus.hlsl',
                'tools/fetch_era5_year.py','tools/asvr_seam.py','tools/asvr_pack.py',

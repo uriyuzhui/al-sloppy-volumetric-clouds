@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include "flight_atmosphere.h"
+#include "inflate.h"
 
 // The plugin is built without the C++ standard library.
 inline void* operator new(size_t,void* storage) noexcept { return storage; }
@@ -264,10 +265,10 @@ static uint64_t cacheFnv1a(const void* data, size_t len, uint64_t h) {
     }
     return h;
 }
-static bool defaultCacheDirPath(wchar_t* outDir, size_t cap) {
+static bool modulePath(wchar_t* outDir, size_t cap, const wchar_t* name) {
     HMODULE hm = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCWSTR)&defaultCacheDirPath, &hm))
+                            (LPCWSTR)&modulePath, &hm))
         return false;
     DWORD n = GetModuleFileNameW(hm, outDir, (DWORD)cap);
     if (!n || n >= cap) return false;
@@ -277,11 +278,12 @@ static bool defaultCacheDirPath(wchar_t* outDir, size_t cap) {
     if (!slash) return false;
     *slash = 0;
     size_t len = wcslen(outDir);
-    if (len + 16 >= cap) return false;
-    wcscpy(outDir + len, L"\\shader_cache");
+    if (len + wcslen(name) >= cap) return false;
+    wcscpy(outDir + len, name);
     return true;
 }
-static void cacheFilePath(const char* src, size_t srcLen, const char* entry, const char* profile,
+struct ShaderKey { uint64_t lo, hi; };
+static void cacheFilePath(ShaderKey& key, bool repair, const char* src, size_t srcLen, const char* entry, const char* profile,
                           UINT flags, bool replay, wchar_t* outDir, size_t dirCap, wchar_t* outFile, size_t fileCap) {
     outDir[0] = 0; outFile[0] = 0;
     if (shaderCacheOverride) {
@@ -291,7 +293,7 @@ static void cacheFilePath(const char* src, size_t srcLen, const char* entry, con
             wn = MultiByteToWideChar(CP_ACP, 0, shaderCacheDir, -1, outDir, (int)dirCap);
             if (wn <= 0) { outDir[0] = 0; return; }
         }
-    } else if (!defaultCacheDirPath(outDir, dirCap)) {
+    } else if (!modulePath(outDir, dirCap, L"\\shader_cache")) {
         return;
     }
     uint64_t h0 = 14695981039346656037ULL;
@@ -305,37 +307,51 @@ static void cacheFilePath(const char* src, size_t srcLen, const char* entry, con
     h0 = cacheFnv1a(entry, strlen(entry) + 1, h0); h1 = cacheFnv1a(entry, strlen(entry) + 1, h1);
     h0 = cacheFnv1a(src, srcLen, h0); h1 = cacheFnv1a(src, srcLen, h1);
     h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL; h1 ^= h1 >> 33;
+    key={h0,h1};
     wchar_t wEntry[64] = {};
     for (int i = 0; i < 63 && entry[i]; ++i) wEntry[i] = (wchar_t)entry[i];
-    _snwprintf(outFile, fileCap, L"%ls\\%016llx%016llx_%ls_%ls.dxbc", outDir,
-               (unsigned long long)h0, (unsigned long long)h1, wEntry, replay ? L"R1" : L"R0");
-    outFile[fileCap - 1] = 0;
+    int written=_snwprintf(outFile, fileCap, L"%ls\\%016llx%016llx_%ls_%ls.%ls", outDir,
+               (unsigned long long)h0, (unsigned long long)h1, wEntry, replay ? L"R1" : L"R0",
+               repair ? L"asvc" : L"dxbc");
+    if (written<0 || (size_t)written>=fileCap) outFile[0]=0;
 }
+
+#include "shader_bundle.h"
 
 using CompileProgress = void (*)(int index, int total);
 
 static bool compile(const char* src, const char* entry, const char* profile, Ref<ID3DBlob>& blob,
-                    bool replay=false, CompileProgress progress=nullptr, int index=0, int total=0) {
+                    bool replay=false, CompileProgress progress=nullptr, int index=0, int total=0,
+                    ShaderBundle* bundle=nullptr) {
     const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
     const size_t srcLen = strlen(src);
     wchar_t cDir[MAX_PATH], cFile[MAX_PATH];
-    cacheFilePath(src, srcLen, entry, profile, flags, replay, cDir, MAX_PATH, cFile, MAX_PATH);
+    ShaderKey key={};
+    cacheFilePath(key,bundle!=nullptr,src,srcLen, entry, profile, flags, replay, cDir, MAX_PATH, cFile, MAX_PATH);
+    if (bundle && bundle->read(key,profile,blob)) return true;
+    // Runtime repairs include a checksum. Keep raw development DXBC files separate.
     if (cFile[0]) {
         FILE* f = _wfopen(cFile, L"rb");
         if (f) {
             fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
+            long sz = ftell(f) - (bundle ? 4 : 0);
             if (sz > 32 && sz < 16 * 1024 * 1024 && fseek(f, 0, SEEK_SET) == 0) {
                 if (SUCCEEDED(D3DCreateBlob((SIZE_T)sz, &blob.p)) &&
                     (long)fread(blob->GetBufferPointer(), 1, (size_t)sz, f) == sz) {
-                    fclose(f);
-                    return true;
+                    uint32_t checksum=0;
+                    if (!bundle || (fread(&checksum,4,1,f)==1 &&
+                        checksum==shaderChecksum(key,blob.p) && validShader(blob.p,profile))) {
+                        if (bundle) ++bundle->local;
+                        fclose(f);
+                        return true;
+                    }
                 }
                 blob.clear();
             }
             fclose(f);
         }
     }
+    if (bundle) ++bundle->rebuilt;
     if (progress) progress(index,total);
     Ref<ID3DBlob> log;
     const D3D_SHADER_MACRO macros[] = { {"ASVC_REPLAY","1"}, {nullptr,nullptr} };
@@ -354,9 +370,14 @@ static bool compile(const char* src, const char* entry, const char* profile, Ref
         if (wf) {
             size_t bsz = blob->GetBufferSize();
             bool ok = fwrite(blob->GetBufferPointer(), 1, bsz, wf) == bsz;
-            fclose(wf);
-            if (ok) MoveFileExW(tmpFile, cFile, MOVEFILE_REPLACE_EXISTING);
-            else DeleteFileW(tmpFile);
+            if (bundle) {
+                uint32_t checksum=shaderChecksum(key,blob.p);
+                ok=ok && fwrite(&checksum,4,1,wf)==1;
+            }
+            if (fclose(wf)!=0) ok=false;
+            if (ok && MoveFileExW(tmpFile,cFile,MOVEFILE_REPLACE_EXISTING)) {
+                if (bundle) ++bundle->saved;
+            } else DeleteFileW(tmpFile);
         }
     }
     return true;
@@ -388,12 +409,18 @@ struct ShaderCode {
 #endif
         };
         // Only replay startup reports progress. All passes are enabled there.
+        ShaderBundle bundle;
+        bool runtime=rep && !shaderCacheOverride;
+        if (runtime) bundle.open();
         int index=0;
         for (auto& pass : passes) {
             if (!pass.enabled) continue;
             if (!compile(src,pass.entry,pass.profile,pass.blob,rep,progress,++index,
-                         sizeof passes / sizeof passes[0])) return false;
+                         sizeof passes / sizeof passes[0],runtime ? &bundle : nullptr)) return false;
         }
+        if (runtime && progress)
+            snprintf(message,sizeof message,"asvc.shaders %s. Bundled %u, local %u, recompiled %u, saved %u.",
+                     bundle.status,bundle.hits,bundle.local,bundle.rebuilt,bundle.saved);
         return true;
     }
 };
