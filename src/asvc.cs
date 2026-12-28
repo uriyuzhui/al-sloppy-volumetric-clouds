@@ -956,6 +956,8 @@ namespace asvc
             }
         }
 
+        const float LocalEffectRangeSq = 512f*512f;
+
         // Replay only local effects, never arbitrary transparent scene meshes
         // (Scatterer sky, ocean, flare, glass or screen-space distortion).
         bool QueueEffect(Camera cam,Renderer mesh)
@@ -970,7 +972,7 @@ namespace asvc
             if (local)
             {
                 // Without per-particle depth, distant effects may be behind a bank.
-                if (distance>512f*512f || (trail!=null && trail.positionCount<2)) return false;
+                if (distance>LocalEffectRangeSq || (trail!=null && trail.positionCount<2)) return false;
                 if (particles!=null)
                 {
                     var ps=particles.GetComponent<ParticleSystem>();
@@ -1159,12 +1161,18 @@ namespace asvc
             }
             CameraEvent drawStage = Stages[profile.stage];
             // Stock exhaust writes no depth. With MSAA the single-sample
-            // replay textures cannot share camera depth, so let Unity draw
-            // transparencies once against the original depth after clouds.
+            // replay textures cannot share camera depth. Use the vessel as
+            // a proxy for plume distance and keep the same local range as
+            // particle replay. At long zoom, composite over the trail so
+            // foreground clouds can obscure it.
             if (stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
                 cam.actualRenderingPath==RenderingPath.Forward &&
                 cam.allowMSAA && QualitySettings.antiAliasing>1)
-                drawStage = CameraEvent.BeforeForwardAlpha;
+            {
+                Vessel vessel=FlightGlobals.ActiveVessel;
+                if (vessel!=null && (vessel.transform.position-t.position).sqrMagnitude<=LocalEffectRangeSq)
+                    drawStage = CameraEvent.BeforeForwardAlpha;
+            }
             if (first || sequence == 0 || scaled != lastScaled || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));
