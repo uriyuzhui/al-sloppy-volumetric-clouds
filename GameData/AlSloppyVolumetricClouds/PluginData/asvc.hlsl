@@ -2144,6 +2144,14 @@ void bankFields(inout float3 q, float3 pL, float h, float4 w, out float4 n,
     quiet = organized*smoothstep(.53,.89,w.x);
 }
 
+#ifdef ASVC_REPLAY
+// Sparse low banks on compact worlds share a smooth supporting
+// envelope. Keep their individual billows visible within that envelope.
+float brokenBank(float4 w) {
+    return weatherScale()==style.x ? (1-smoothstep(.50,.69,w.x))*(1-smoothstep(.22,.46,w.y)) : 0;
+}
+#endif
+
 float bankMass(float4 w, float4 n, float4 group, float organized, float quiet) {
     float mass = n.r + .36*(n.g-.48) + .66*(w.x-.5) - .506;
     mass += .083*organized*(group.a-.5)+.028*quiet;
@@ -2524,6 +2532,12 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
         float3 detailUV = flowUV*9.63 + (folds.abr-.5)*.127;
         float4 edge = noise3(mul(float3x3(.8,-.6,0,.48,.64,-.6,.36,.48,.8),detailUV));
         float erosion = (edge.g-.485)*lerp(.13,.16,crisp) + (edge.r-.5)*.05;
+#ifdef ASVC_REPLAY
+        // Carve connected folds on the inside of the front. Never let
+        // the higher-frequency field seed cloud in previously clear air.
+        float carve = smoothstep(.0,.13,.51-edge.g+.38*(.48-edge.r));
+        erosion -= brokenBank(w)*.085*carve;
+#endif
         // Use smooth turbulence inside the bank. Away from the
         // perimeter the small cellular lobes would read as a lattice.
         erosion = lerp(erosion,(edge.a-.5)*.057,calm);
@@ -2556,7 +2570,7 @@ float density(float3 p, float h, FlightWeather w, float fine, inout Cell cell) {
 float altitude(float3 p) { return (length(p)-eye.w-layer.x)/(layer.y-layer.x); }
 
 // Optical thickness along the light path. Increase sample spacing in the interior.
-float2 optical(float3 p, FlightWeather w, Cell cell, float lod, float phase, float jitterWeight, int probes) {
+float2 optical(float3 p, FlightWeather w, Cell cell, float lod, float phase, float jitterWeight, int probes, float matchDirect) {
     // Direct lighting may miss distant shadows at low sun with a short path.
     // The shared light volume always traces the full 15 probes.
     float total=0, remote=0, dist=0, stride=lerp(57,141,lod)*style.x;
@@ -2580,6 +2594,10 @@ float2 optical(float3 p, FlightWeather w, Cell cell, float lod, float phase, flo
         float mass = rho*stride/(1+unresolved*.69*rho*stride*layer.w);
         // Fade the contribution of remote occluders behind a dense
         // foreground lobe before terminating the light ray.
+        // Fade the extra volume-only intervals on isolated low banks.
+        // A remote shadow appearing after the volume fills otherwise
+        // stamps the rotating update grid across an already lit rim.
+        if (i>=max(8,effects.z)) mass *= 1-matchDirect;
         remote += mass*smoothstep(550,2500,dist/style.x)*(1-smoothstep(2,5,total*layer.w));
         total += mass;
         if (total*layer.w>5) break;
@@ -2782,7 +2800,13 @@ float4 LightSlice(Raster r) : SV_Target {
     hv = (hv ^ (hv >> 16)) * 2246822519u;
     hv = (hv ^ (hv >> 13)) * 3266489917u;
     float phase = (hv >> 8) / 16777216.0;
-    float2 path = optical(p, w, cell, orbit.x, phase, .3, 15);
+    float matchDirect = 0;
+#ifdef ASVC_REPLAY
+    float sunHeight = dot(p / R,sun.xyz);
+    float grazingSun = smoothstep(-.04,.04,sunHeight)*(1-smoothstep(.15,.30,sunHeight));
+    matchDirect = brokenBank(w[0])*grazingSun*(1-smoothstep(.60,.90,altitude(p)));
+#endif
+    float2 path = optical(p, w, cell, orbit.x, phase, .3, 15, matchDirect);
     float cover = 0;
     float openUnder = 1;
     [branch] if (path.x > .10) {
@@ -2837,7 +2861,7 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
         // The screenshot budget exceeds the configurable flight range.
         if (probes<=15 && geomDist>36000*style.x) probes=min(probes,ASVC_DISTANT_SUN);
 #endif
-        float2 direct = optical(p,w,cell,orbit.x,sunPhase,jitter,probes);
+        float2 direct = optical(p,w,cell,orbit.x,sunPhase,jitter,probes,0);
         float2 blendT = lerp(exp(-direct * float2(.65, 1)), cached.rg, fade);
         path = -log(max(blendT, 1e-4)) * float2(1.0/.65, 1);
     }
