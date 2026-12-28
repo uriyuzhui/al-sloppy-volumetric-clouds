@@ -29,10 +29,11 @@ namespace asvc
         internal delegate int ParticleProc(int id, IntPtr black, IntPtr white);
         internal static ParticleProc SubmitParticles;
         internal delegate void CompileProgress(int index, int total);
-        internal delegate int PrepareProc(string shader, CompileProgress progress);
+        internal delegate int PrepareProc([MarshalAs(UnmanagedType.LPUTF8Str)] string shader, CompileProgress progress);
         internal static PrepareProc PrepareReplayShaders;
-        internal delegate int ReloadProc(string shader);
-        internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise, string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+        internal delegate int ReloadProc([MarshalAs(UnmanagedType.LPUTF8Str)] string shader);
+        internal delegate IntPtr SetupEarthFileProc(IntPtr texture, byte[] noise,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string shader, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
         internal delegate int OrbitDetailProc(float[] edges, int count);
         internal static OrbitDetailProc SetOrbitDetail;
         internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
@@ -160,21 +161,13 @@ namespace asvc
             data=SettingsFile.Open(configPath,defaults,rss).WithDefaults(defaults);
             profile=new Profile(data,rss);
             shaderTime=File.GetLastWriteTimeUtc(shaderPath);
-            source=EarthSource(shaderPath,profile.replayDefines,rss);
+            source=Profile.EarthSource(shaderPath,profile.replayDefines,rss);
             noise=File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
             if (noise.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
             archive=Path.Combine(directory,"Weather",profile.weatherFile);
             if (!File.Exists(archive) && profile.weatherFile==defaults.Values[SettingsFile.Archive])
                 archive=Path.Combine(directory,"earth.bin");
             if (!File.Exists(archive)) throw new FileNotFoundException("Missing PluginData/Weather/"+profile.weatherFile);
-        }
-
-        internal static string EarthSource(string path,string defines,bool earthProfile)
-        {
-            // Both planets use the Earth replay pipeline. Compile out Kerbin
-            // lighting on Earth to keep the RSS and Sol shader bytecode stable.
-            string planet=earthProfile ? "#define ASVC_EARTH_PROFILE 1\n" : "";
-            return "#define ASVC_EARTH 1\n"+planet+defines+File.ReadAllText(path);
         }
     }
 
@@ -442,7 +435,7 @@ namespace asvc
                 if (time != shaderTime)
                 {
                     shaderTime = time;
-                    if (Native.Reload(Startup.EarthSource(shaderPath,startupDefines,rss)) == 0)
+                    if (Native.Reload(Profile.EarthSource(shaderPath,startupDefines,rss)) == 0)
                         Debug.LogError(Prefix + Native.Report());
                     else Debug.Log(Prefix + "Updated shaders");
                 }
