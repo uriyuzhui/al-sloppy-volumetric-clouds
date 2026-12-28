@@ -91,7 +91,7 @@ struct Harness {
     Ref<ID3D11Query> disjoint, tBegin, tEnd;
     Ref<ID3D11Buffer> thermalParams;
     int frameId=0;
-    int trailMode=0; // 1 pans over clear depth, 2 pans with moving foreground objects.
+    int trailMode=0; // 1 clear, 2 uncover at frame zero, 3 keep the foreground visible.
     bool sky=false;
 
     bool init(bool software) {
@@ -250,9 +250,8 @@ struct Harness {
                     v[1]=y*cosf(angle)-z*sinf(angle);
                     v[2]=z*cosf(angle)+y*sinf(angle);
                 }
-                if (trailMode==2 && k<0) {
-                    // Reversed D24. The pole and tank clip the cloud rays at
-                    // 300 and 650 m. Uncover the entire image on frame zero.
+                if ((trailMode==2 && k<0) || trailMode==3) {
+                    // Reversed D24. The pole and tank are 300 and 650 m away.
                     auto* mask=(unsigned*)calloc(w*h,sizeof(unsigned));
                     if (!mask) return false;
                     for (int j=h/4;j<h;j++) {
@@ -846,8 +845,26 @@ int main(int argc, char** argv) {
                 }
                 if (sum>worst) worst=sum;
             }
-            free(frames[0]); free(frames[1]);
             printf("Worst 80-pixel foreground trail %.2f / 255\n",worst/80.);
+            // A clear history must not come at the cost of visible clouds
+            // through the objects. The centre strip is below cloud base.
+            H.trailMode=3;
+            renderer.age=0;
+            snprintf(out,sizeof out,"%s/trail_masked.rgba",outDir);
+            EXPECT(H.renderToFileAt(w,h,p,axes,ut,32,out));
+            auto masked=(unsigned char*)loadFile(out);
+            int leaks=0, covered=0;
+            for (int j=h/2;j<3*h/4;j++) {
+                int x[]={w/3+(h-j)/8+2,2*w/3-13,2*w/3+13};
+                for (int i:x) {
+                    int k=4*(w*j+i);
+                    if (frames[0][k]>32) ++covered;
+                    if (masked[k]>8) ++leaks;
+                }
+            }
+            free(masked); free(frames[0]); free(frames[1]);
+            printf("Foreground leaks %d, bright background samples %d\n",leaks,covered);
+            EXPECT(covered>h/8 && leaks==0);
             EXPECT(worst<8*80);
             return 0;
         }

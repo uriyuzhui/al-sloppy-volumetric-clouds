@@ -2226,10 +2226,13 @@ float bankClosure(FlightWeather parcel, float4 n, float4 group) {
 // Return the retained thickness, crown retreat and upper edge taper.
 float3 bankEdge(float3 q, float3 pL, FlightWeather parcel, inout float4 n, float4 group, float organized, float quiet) {
     float4 w = parcel[0];
+    // A minor bank already fades with its share of the mixed low layer.
+    // Applying the overcast erosion again can erase it and its shadow.
+    float sheet = smoothstep(.15,.35,1-layerMix(parcel[2].w));
     // Use the intact bank to keep the new margin out of humid interiors.
     float strength = smoothstep(.38,.78,w.y)*smoothstep(.23,.53,w.x);
     float massBase = bankMass(w,n,group,organized,quiet);
-    float margin = strength*(1-smoothstep(.06,.27,massBase));
+    float margin = sheet*strength*(1-smoothstep(.06,.27,massBase));
     // Trace short forks on selected edges. Keep long clearings open.
     float web = 1-smoothstep(.02,.14,abs(n.a-.5+.22*(group.g-.46)));
     float arm = web*smoothstep(.47,.74,n.b+.11*(group.a-.5));
@@ -2243,7 +2246,7 @@ float3 bankEdge(float3 q, float3 pL, FlightWeather parcel, inout float4 n, float
     float thinning = 1-rim*(.20+.26*(1-shelter));
     // Keep the regional footprint and the condensation surface. Let
     // exposed tops recede into the bank independently of base density.
-    float edge = smoothstep(.32,.73,w.y)*(1-smoothstep(.52,.94,w.x));
+    float edge = sheet*smoothstep(.32,.73,w.y)*(1-smoothstep(.52,.94,w.x));
     [branch] if (edge>0) {
         float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x));
         float4 tufts = noise3(anchor*4.7+.18*(n.abr-.5));
@@ -3876,9 +3879,22 @@ static const float foregroundDepth = 128;
 bool maskForeground() {
     return look.w==0 && style.w==0 && orbit.x==0;
 }
+bool foregroundMask(int2 pixel, float z) {
+    if (!maskForeground()) return false;
+    if (z<foregroundDepth) return true;
+    // A distant mast can still erase multiple sparse updates as it pans.
+    // Trace through narrow silhouettes bounded by sky, leaving continuous
+    // terrain and its ground shadow on the regular depth path.
+    [branch] if (z<1000) {
+        int2 span = int2(16*options.x,0);
+        return pixel.x>=span.x && pixel.x+span.x<target.x &&
+               min(sceneZ(pixel-span),sceneZ(pixel+span))>80000;
+    }
+    return false;
+}
 float flightDepth(int2 pixel) {
     float z = sceneZ(pixel);
-    return z<foregroundDepth && maskForeground() ? 1e9 : z;
+    return foregroundMask(pixel,z) ? 1e9 : z;
 }
 
 // Reserve the first few intervals for the camera neighbourhood. Taking
@@ -4583,7 +4599,8 @@ float previousShadow(float2 uv, float2 size, float depthZ, float fallback) {
 }
 
 // Fractional stride tags retain the same integer 2x2 trace lattice.
-bool proceduralDolly() { return orbit.z==2.25; }
+bool fastDolly() { return orbit.z==2.75; }
+bool proceduralDolly() { return orbit.z==2.25 || fastDolly(); }
 
 Result Accumulate(Raster r) {
     int2 pixel = int2(r.pos.xy);
@@ -4633,7 +4650,9 @@ Result Accumulate(Raster r) {
 #endif
     // On a cut, missing pixels still need this frame's spatial fallback.
     if (temporal.x==0 && fresh && smoothing==0) return o;
-    float kernel = 3;
+    // Rapid travel leaves fewer aligned observations. Keep the nearest
+    // traced pair sharp when interpolating between rows or columns.
+    float kernel = fastDolly() ? 6 : 3;
 #ifdef ASVC_REPLAY
     // Use the same footprint for traced and reconstructed pixels. A
     // rotating 2x2 grid otherwise flashes as a thin bank passes through
@@ -4735,11 +4754,13 @@ Result Accumulate(Raster r) {
     }
 #ifdef ASVC_REPLAY
     // Share the same footprint between traced and interpolated pixels.
-    // Preserve high-contrast edges and exclude unrelated depth surfaces.
+    // The sparse grid changes phase during a dolly. Switching kernels
+    // at high contrast makes frayed edges pulse as they cross a tap.
     float4 span = hi-lo;
     float contrast = max(span.a,max(span.r,max(span.g,span.b)));
     if (smoothing>0 && total>.0001)
-        current = lerp(current,spatialSum/filterWeight,smoothing*(1-smoothstep(.24,.68,contrast)));
+        current = lerp(current,spatialSum/filterWeight,smoothing*
+                       (orbit.z==2 ? 1 : 1-smoothstep(.24,.68,contrast)));
 #endif
     o.light = current;
     if (temporal.x==0) return o;
@@ -4887,7 +4908,11 @@ Result Accumulate(Raster r) {
         float travel = smoothstep(.025,.08,length(shift)/guide.z);
         float conflict = smoothstep(.10,.36,abs(prior.a-current.a))
                        * smoothstep(.25,1.5,motion*mismatch);
-        weight = (fresh ? .40 : .77)*(1-.80*travel)*(1-.95*conflict);
+        // Keep the two history weights close enough that bright edges
+        // don't show the rotating lattice. Drop history faster up close.
+        weight = fastDolly() ? (fresh ? .54 : .81)*(1-.90*travel)
+                             : (fresh ? .40 : .77)*(1-.80*travel);
+        weight *= 1-.95*conflict;
     }
     o.light = lerp(current,prior,weight);
     return o;
@@ -5068,7 +5093,7 @@ float4 Resolve(Raster r) : SV_Target {
     [branch] if (foregroundFX.y>0)
         return cloud.Load(int3(int2(r.uv*ceil(target.xy/options.x)),0));
     float z = sceneZ(int2(r.pos.xy));
-    [branch] if (z<foregroundDepth && maskForeground()) {
+    [branch] if (foregroundMask(int2(r.pos.xy),z)) {
         float height = length(eye.xyz)-eye.w;
 #ifdef ASVC_REPLAY
         if (height<-256 || height>ceiling()+256) return 0;
