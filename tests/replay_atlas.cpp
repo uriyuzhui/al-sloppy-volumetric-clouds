@@ -417,7 +417,7 @@ int main(int argc, char** argv) {
     const char* snapPath = argc>1 ? argv[1] : ".build/replay/snapshot_720x360.bin";
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
-    bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
+    bool twilight = false, leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool zoomGrain = false, bankShadow = false, padStripes = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
     bool zoomPullback = false, zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
@@ -509,6 +509,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--storm-view")) { morphology = stormView = true; }
         else if (!strcmp(argv[ai], "--measure-holds")) { morphology = measureHolds = true; }
         else if (!strcmp(argv[ai], "--perturb-profile")) { perturbProfile = true; }
+        else if (!strcmp(argv[ai], "--twilight")) { twilight = leoOnly = true; }
         else if (!strcmp(argv[ai], "--leo-only")) { leoOnly = true; }
         else if (!strcmp(argv[ai], "--temporal")) { runTemporal = true; runAtlas = false; }
         else if (!strcmp(argv[ai], "--warp")) { warpBench = capeMotion = runBench = true; runAtlas = false; }
@@ -640,7 +641,8 @@ int main(int argc, char** argv) {
     }
     size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 192 + (fixture ? strlen(fixture) : 0);
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s%s",
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s%s%s",
+             kerbin ? "#define ASVC_KERBIN_PROFILE 1\n" : "",
              softMix ? "#define ASVC_SOFT_MIX 1\n" : "",
              horizonAir ? "#define ASVC_HORIZON_AIR 1\n" : "",
              horizonOverride && !horizonSampling ? "#define ASVC_FULL_HORIZON_SAMPLING 1\n" : "",
@@ -1517,7 +1519,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (kerbin) {
+    if (kerbin && !twilight) {
         // Fixed weather isolates orbital visibility from cloud motion. Cover
         // flight at divisor two and the single-pass scaled map separately.
         float axes[12], eyeDir[3];
@@ -2673,10 +2675,48 @@ int main(int argc, char** argv) {
         Params p={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                   {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                   {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
+        if (kerbin) { p.camera[0]=2100000; p.camera[3]=600000; p.style[0]=1; }
         snprintf(out,sizeof out,"%s/_bake_tmp.rgba",outDir);
         EXPECT(H.renderToFile(64,64,p,identityAxes,33,out,&ms));
         printf("Baked replay atlas[0]: %ux%u (readyStrips=%d)\n", renderer.atlas[0].width, renderer.atlas[0].height, renderer.readyStrips[0]);
 
+        // Side-lit disk with the Sun on the left. Vary only the shell
+        // heights, keeping the same surface terminator and frozen atlas.
+        if (twilight) {
+            EXPECT(renderer.opticsRadiusKm==(kerbin ? 600. : 6371.));
+            float axes[12], ed[3];
+            geoBasis(-71.8f,16.5f,axes,ed);
+            float radius=kerbin ? 600000.f : 6371000.f;
+            Params view={{radius*1.48f,0,0,radius},{0,0,.54f,1200.f},{0,.27f,0,6e12f},
+                         {-1,0,0,1.f},{0,0,-1,.88f},{1350,6900,.36f,.0017f},
+                         {kerbin?1.f:1.65f,32,0,0},{1,0,0,12500},{.45f,.65f}};
+            const float scales[]={.6f,1.f,1.4f};
+            double previousRed=0;
+            for (float scale : scales) {
+                axes[3]=scale*(kerbin ? 2700 : 2500);
+                axes[7]=scale*(kerbin ? 5550 : 6500);
+                axes[11]=scale*(kerbin ? 9150 : 12500);
+                snprintf(out,sizeof out,"%s/twilight_%s_%d.rgba",outDir,tag,int(scale*100+.5f));
+                EXPECT(H.renderToFileAt(1280,640,view,axes,0,2,out,&ms,nullptr,true,8));
+                // The right half is past surface sunset. The fixed annual
+                // fixture should light more cloud as each shell rises.
+                auto pixels=(unsigned char*)loadFile(out);
+                double red=0, night=0;
+                for (int y=0;y<640;y++) {
+                    for (int x=640;x<850;x++) red+=pixels[4*(1280*y+x)];
+                    for (int x=1180;x<1280;x++) night+=pixels[4*(1280*y+x)];
+                }
+                free(pixels);
+                red/=640*210; night/=640*100;
+                printf("Height %.1fx: twilight red %.2f, deep night %.2f\n",scale,red,night);
+                EXPECT(red>previousRed+.25 && night<13);
+                previousRed=red;
+            }
+        }
+        if (kerbin) {
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
         // leo_oblique (exact benchmark camera)
         {
             float axes[12], ed[3];
@@ -2713,6 +2753,19 @@ int main(int argc, char** argv) {
                       {1.65f,32,0,0},{1.f,0,0,12500},{.45f,.65f}};
             snprintf(out,sizeof out,"%s/leo_sunward_%s.rgba",outDir,tag);
             EXPECT(H.renderToFile(1280,720,p,axes,1,out,&ms,nullptr,true));
+            if (twilight) {
+                // The far tangent lies in sunset behind the visible ground.
+                // A detached pink stripe here regresses the sunward limb fix.
+                auto pixels=(unsigned char*)loadFile(out);
+                int warm=0;
+                for (int y=365;y<391;y++) for (int x=340;x<460;x++) {
+                    int i=4*(y*1280+x);
+                    if (pixels[i]>pixels[i+2]) warm++;
+                }
+                free(pixels);
+                printf("Sunward limb warm pixels: %d\n",warm);
+                EXPECT(warm==0);
+            }
         }
         // term_check (oblique terminator crossing e = 0 across Low/Mid/High overcast)
         {

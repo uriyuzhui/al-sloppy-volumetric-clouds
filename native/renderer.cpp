@@ -438,6 +438,7 @@ struct Renderer {
     Ref<ID3D11PixelShader> bake, orbit, direct, globalAtlas, blendOrbit;
     Target regionTex, skyView;
     Ref<ID3D11ShaderResourceView> skyOptics, cloudTransmission;
+    double opticsRadiusKm=0;
     using SkyTables = FlightAtmosphere<64,128,1,1,24,48>;
     static constexpr int airSize=32;
     float cloudDepth[airSize][airSize][airSize];
@@ -517,10 +518,11 @@ struct Renderer {
         return true;
     }
 
-    // The view integral depends on altitude and sun elevation and runs
-    // separately at low resolution.
-    bool prepareSkyOptics() {
-        if (skyOptics.p) return true;
+    // The active profile is known before the first frame. Build only one
+    // table, including the different curvature of Kerbin's grazing rays.
+    bool prepareSkyOptics(double radiusKm) {
+        if (skyOptics.p && opticsRadiusKm==radiusKm) return true;
+        // The separate flight-only depth table is only used on Earth.
         for (int z=0;z<airSize;z++) for (int y=0;y<airSize;y++) for (int x=0;x<airSize;x++)
             cloudDepth[z][y][x]=(float)SkyTables::cloudOpticalDepth(
                 6371.,airHeight(x),airHeight(y),800.*z/(airSize-1));
@@ -534,7 +536,7 @@ struct Renderer {
         void* memory=calloc(1,sizeof(Storage));
         if (!memory) return false;
         Storage* data=new(memory) Storage;
-        data->table.prepare(6371.);
+        data->table.prepare(radiusKm);
         for (int y=0;y<90;y++) for (int x=0;x<(y<65 ? 129 : 49);x++) {
             const auto& sample=y<65 ? data->table.solar[y][x] : data->table.diffuse[y-65][x];
             for (int c=0;c<3;c++) data->pixels[y][x][c]=(float)sample.v[c];
@@ -549,7 +551,10 @@ struct Renderer {
         HRESULT result=device->CreateTexture2D(&desc,&initial,&tex.p);
         free(memory);
         CHECK(result);
-        CHECK(device->CreateShaderResourceView(tex.p,nullptr,&skyOptics.p));
+        Ref<ID3D11ShaderResourceView> view;
+        CHECK(device->CreateShaderResourceView(tex.p,nullptr,&view.p));
+        skyOptics.take(view);
+        opticsRadiusKm=radiusKm;
         return true;
     }
 
@@ -573,7 +578,8 @@ struct Renderer {
         };
         Ref<ID3D11PixelShader> masks,sky;
         if (rep) {
-            if (!prepareSkyOptics()) return false;
+            const bool kerbin=strstr(src,"#define ASVC_KERBIN_PROFILE 1")!=nullptr;
+            if (!prepareSkyOptics(kerbin ? 600. : 6371.)) return false;
             CHECK(pixel(code.sky,sky));
             CHECK(pixel(code.masks,masks));
             CHECK(pixel(code.atlas,gAtlas));
@@ -1735,6 +1741,9 @@ struct Renderer {
             for (int i=0;i<2;i++)
                 if (!lightVolume[i].create(device.p,lightW,lightW,lightD,DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
         }
+        // Orbital replay uses the same optics even with flight haze off.
+        if (p.horizonSettings[2]>0 || (request && earth->replayMode && p.orbit[0]>0))
+            ctx->PSSetShaderResources(27,1,&skyOptics.p);
         if (p.horizonSettings[2]>0) {
             if (!prepareCloudTransmission(p.horizonSettings[3])) return false;
             if (!skyView.read.p && !skyView.create(device.p,65,193,DXGI_FORMAT_R16G16B16A16_FLOAT))
@@ -1743,7 +1752,6 @@ struct Renderer {
                 D3D11_VIEWPORT lut={0,0,65,193,0,1};
                 ctx->RSSetViewports(1,&lut);
                 ctx->UpdateSubresource(constants.p,0,nullptr,&p,0,0);
-                ctx->PSSetShaderResources(27,1,&skyOptics.p);
                 ctx->OMSetRenderTargets(1,&skyView.write.p,nullptr);
                 ctx->PSSetShader(buildSky.p,nullptr,0);
                 ctx->Draw(3,0);

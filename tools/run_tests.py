@@ -379,6 +379,8 @@ def main() -> int:
         regression('foreground-trails', closed)
         if annual:
             regression('pad-stripes', snap)
+            regression('twilight', snap)
+            regression('twilight', snap, '--kerbin', label='twilight-kerbin')
             for case in ('low-map', 'zoom-continuity', 'zoom-pullback', 'zoom-grain', 'horizon-gaps',
                          'horizon-descent', 'bank-shadow'):
                 regression(case, snap)
