@@ -285,12 +285,16 @@ across the cloud edge and unchanged brightness over clear areas. Check
 the `EarthAurorasBase queued after clouds` log entry. Toggle ASVC off and
 back on, return to flight and confirm the original EVE layer still renders.
 
-Check daylight clouds and regional cover first, including a map-to-flight
-round trip. Use an off-center globe to make vertical inversion obvious. Check
-the selected camera and stage in KSP.log. With the Scatterer Sun hook active,
-forward map rendering uses the same vertical sign as deferred rendering.
-Compare automatic orientation with both explicit signs at 1× and 8× startup.
-Leave `flipY = 0` for the normal flight/map transition.
+In stock flight, press M on the pad and keep the vessel in focus. Rotate
+until Kerbin sits above center, then below center. Compare BALANCED with
+NONE at each angle. Clouds should follow the terrain limb on both sides.
+Centering the globe can hide a vertical inversion. Check regional cover
+and repeat after a map-to-flight round trip.
+
+Check for Camera ScaledSpace at AfterForwardAlpha in KSP.log. Compare
+`flipY = 0` with both explicit signs at 1× and 8× startup. Stock forward
+maps with MSAA use the same negative sign as deferred rendering and
+forward maps with the Scatterer Sun hook. Restore `flipY = 0` afterwards.
 
 With RSSVE and Scatterer,
 compare stages 0 and 4 at a fixed partial eclipse near 8,500 km and 60° FOV.

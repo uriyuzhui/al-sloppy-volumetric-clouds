@@ -1136,9 +1136,12 @@ namespace asvc
             float flip = profile.flip;
             if (flip == 0)
             {
+                // Stock forward maps also render into an inverted MSAA target.
+                // ScaledSpace has its own AA state, independent of Camera 00.
+                bool stockMapMSAA = scaled && !rss && cam.allowMSAA && QualitySettings.antiAliasing > 1;
                 bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
                     (cam.actualRenderingPath == RenderingPath.Forward &&
-                     ((stockFlight && stockInverted) || (scaled && mapHook!=null)));
+                     ((stockFlight && stockInverted) || stockMapMSAA || (scaled && mapHook!=null)));
                 flip = inverted ? -1 : 1;
             }
             Put(8, (basis * t.up) * (tan * flip), far * units);
