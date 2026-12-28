@@ -221,7 +221,8 @@ namespace asvc
         // Pair order matches the final four registers of the shader's Frame buffer.
         static readonly string[] OrbitPairs = { "cloud30","cloud30Far","cloud84","lighting30",
                                                "lighting84","relief","shadow","lowShadow" };
-        internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2];
+        // The optional last pair follows the 16 legacy orbital filter edges.
+        internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2+2];
         readonly int[] warpDivisors=new int[6];
 
         internal int WarpDivisor(float rate)
@@ -300,6 +301,8 @@ namespace asvc
                 if (orbitDetail[i*2+1]<=orbitDetail[i*2])
                     throw new FormatException(OrbitPairs[i]+"End must exceed Start");
             }
+            orbitDetail[16]=Read(data,"CLOUDS/noiseFrequency",.001f,.5f);
+            orbitDetail[17]=Read(data,"CLOUDS/edgeWidth",.001f,.3f);
             int sparse=Int(data,"EXPERIMENTAL/sparseCumulus",0,1);
             int sun=Int(data,"EXPERIMENTAL/distantSunProbes",0,15);
             int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,3);

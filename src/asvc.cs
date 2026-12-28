@@ -513,12 +513,12 @@ namespace asvc
         SettingsFile defaults;
         Dictionary<string,string> original, values;
         readonly HashSet<string> expanded=new HashSet<string>{"QUALITY"};
-        static readonly string[] Groups={"QUALITY","GENERAL","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
+        static readonly string[] Groups={"Clouds","QUALITY","GENERAL","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
 
         void InstallProfile(Dictionary<string,string> data,Profile next)
         {
             if (Native.SetOrbitDetail(next.orbitDetail,next.orbitDetail.Length)==0)
-                throw new InvalidOperationException("Invalid orbital detail settings");
+                throw new InvalidOperationException("Invalid orbit or cloud settings");
             original=data;
             values=new Dictionary<string,string>(data);
             Activate(next);
@@ -555,6 +555,44 @@ namespace asvc
             } catch (Exception e) { notice="Apply failed. "+e.Message; }
         }
 
+        // Share pending edits with the full settings groups. Preserve typed precision
+        // and incomplete numeric input until the user moves the slider or applies.
+        void CloudControl(string label,string key,float min,float max,string format)
+        {
+            string text=values[key];
+            float current;
+            if (!float.TryParse(text,NumberStyles.Float,CultureInfo.InvariantCulture,out current) ||
+                float.IsNaN(current)) current=min;
+            current=Mathf.Clamp(current,min,max);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label+(text!=original[key] ? " *" : ""),GUILayout.Width(145));
+            float next=GUILayout.HorizontalSlider(current,min,max,GUILayout.Width(163));
+            if (next!=current) text=next.ToString(format,CultureInfo.InvariantCulture);
+            values[key]=GUILayout.TextField(text,32,GUILayout.Width(85));
+            GUILayout.EndHorizontal();
+        }
+
+        void DrawClouds()
+        {
+            string planet=rss ? "EARTH/" : "KERBIN/";
+            GUILayout.Label("Cumulus noise   /   All planets");
+            CloudControl("Noise frequency","CLOUDS/noiseFrequency",.001f,.5f,"0.000");
+            CloudControl("Edge width","CLOUDS/edgeWidth",.001f,.3f,"0.000");
+            GUILayout.Label(rss ? "Earth" : "Kerbin");
+            CloudControl("Cloud scale",planet+"cloudScale",.1f,10,"0.00");
+            CloudControl("Extinction",planet+"extinction",0,.02f,"0.00000");
+            GUILayout.Label("All planets");
+            CloudControl("Overcast closure","APPEARANCE/overcastClosure",0,1,"0.00");
+            CloudControl("Horizon fade","APPEARANCE/horizonFade",0,1,"0.00");
+            CloudControl("Ground shadows","APPEARANCE/shadows",0,1,"0.00");
+            if (!active) return;
+            string quality="QUALITY/"+profile.preset+"/";
+            GUILayout.Label("Flight sampling   /   "+profile.preset);
+            CloudControl("Ray steps",quality+"steps",16,192,"0");
+            CloudControl("Sunlight probes",quality+"sunlightProbes",1,profile.preset=="ULTRA" ? 32 : 15,"0");
+            CloudControl("Ray cutoff",quality+"cameraTermination",.001f,.1f,"0.000");
+        }
+
         void DrawSettings()
         {
             foreach (string group in Groups) {
@@ -570,6 +608,10 @@ namespace asvc
                     if (open) expanded.Remove(group); else expanded.Add(group);
                 }
                 if (!open) continue;
+                if (group=="Clouds") {
+                    DrawClouds();
+                    continue;
+                }
                 foreach (string key in defaults.Keys) {
                     if (!key.StartsWith(prefix,StringComparison.Ordinal)) continue;
                     GUILayout.BeginHorizontal();

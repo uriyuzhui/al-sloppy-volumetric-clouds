@@ -7,6 +7,7 @@ cbuffer Frame : register(b0) {
     float4 replayShells; // configured low, middle, high shell altitudes (m)
     // Pairs of smoothstep edges in metres per pixel. See Profile.OrbitKeys.
     float4 orbitMip30, orbitMip84Light30, orbitLight84Relief, orbitShadow;
+    float4 cumulusNoise; // x spatial frequency multiplier, y density edge width
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -1944,7 +1945,9 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     a.y+=(.32+1.25*rnd.z)*a.x*a.x*(1-t);
     // Broad folds shape all lobes. Only erode the outer edge at
     // high frequency to avoid scattering detached tufts around it.
-    float3 uv=(low/(16900*style.x)+offset)*1.28;
+    // Scale spatial detail independently of the phase and cell placement.
+    float frequency=cumulusNoise.x>0 ? cumulusNoise.x : 1;
+    float3 uv=(low/(16900*style.x)*frequency+offset)*1.28;
     float4 n=noise3(uv);
     float4 m=noise3(uv*2.63+.067*n.bra);
     a+=float3(.40,.41,.19)*(n.abr-.5)+.11*(m.gbr-.5);
@@ -1974,7 +1977,7 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
         float4 skin=noise3(uv*14.5+.10*l.bra);
         mass+=fine*(.19*(skin.g-.49)+.1*(skin.r-.50)-.015);
     }
-    float edge=max(.065,cone*2);
+    float edge=max(cumulusNoise.y>0 ? cumulusNoise.y : .065,cone*2);
     // Reuse the lobe depth and folds as a relief proxy for the orbital shell.
     float3 localSun=geographic(flightAdvectLow(sun.xyz));
     float2 lightDir=float2(dot(localSun,along),dot(localSun,cross(normal,along)));

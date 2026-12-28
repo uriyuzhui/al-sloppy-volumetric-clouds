@@ -87,6 +87,11 @@ static class SettingsTests
         var edits=new Dictionary<string,string>(original);
         Check(new Profile(original,true).WarpDivisor(1000)==1,"Fallback for pre-warp settings");
         Check(new Profile(original,true).lowAltitudeOpticalDepth==.5f,"Legacy cloud haze default");
+        var oldClouds=new Profile(original,false);
+        Check(oldClouds.orbitDetail[16]==.093f && oldClouds.orbitDetail[17]==.065f,
+              "Legacy cumulus noise defaults");
+        edits["CLOUDS/noiseFrequency"]="0.186";
+        edits["CLOUDS/edgeWidth"]="0.12";
         const string balanced="QUALITY/BALANCED/warpDivisors";
         var legacy=new SettingsFile("ASVC\n{\n ORBIT_DETAIL\n {\n warpDivisors = 1,1,2,4,8,16\n }\n}\n");
         var inherited=legacy.WithDefaults(defaults);
@@ -109,6 +114,15 @@ static class SettingsTests
         string saved=File.ReadAllText(path);
         Check(saved.Contains("preset = BALANCED // keep") && saved.Contains("// external edit"),"Comments and casing");
         data=new SettingsFile(saved).WithDefaults(defaults);
+        var loadedClouds=new Profile(data,false);
+        Check(loadedClouds.orbitDetail[16]==.186f && loadedClouds.orbitDetail[17]==.12f &&
+              earth.orbitDetail[16]==.186f && earth.orbitDetail[17]==.12f,"Shared noise edits");
+        foreach (string field in new[]{"noiseFrequency","edgeWidth"}) {
+            var invalid=new Dictionary<string,string>(data);
+            invalid["CLOUDS/"+field]="0";
+            try { new Profile(invalid,true); throw new Exception("Invalid noise value accepted"); }
+            catch (FormatException) {}
+        }
         Check(earth.WarpDivisor(9.99f)==1 && earth.WarpDivisor(10)==2 && earth.WarpDivisor(99)==2 &&
               earth.WarpDivisor(100)==4 && earth.WarpDivisor(999)==4 && earth.WarpDivisor(1000)==8 &&
               earth.WarpDivisor(10000)==16 && earth.WarpDivisor(100000)==1 && earth.WarpDivisor(10000000)==2,

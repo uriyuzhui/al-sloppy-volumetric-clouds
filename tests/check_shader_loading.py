@@ -84,14 +84,14 @@ def check(bundle_dir=None):
         bundle.unlink()
         assert prepare() == cold
         native.Status(report, len(report))
-        assert b'missing or unreadable' in report.value and b'recompiled 17, saved 0' in report.value
+        assert b'missing or unreadable' in report.value and f'recompiled {count}, saved 0'.encode() in report.value
         cache.unlink()
         assert prepare() == cold
         assert prepare() == []
         bundle.write_bytes(good)
         assert prepare() == []
         native.Status(report, len(report))
-        assert b'Bundled 17, local 0' in report.value, report.value
+        assert f'Bundled {count}, local 0'.encode() in report.value, report.value
         print('Shader bundle and local repair checks passed')
         return
 

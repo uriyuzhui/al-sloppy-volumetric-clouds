@@ -72,6 +72,7 @@ struct Params {
     float horizonSettings[4]; // opacity loss, sky band weight, scattering enabled, low-altitude depth scale
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
     float orbitDetail[16]; // four float4s of replay filter and shadow edges, metres per pixel
+    float cumulusNoise[4]; // frequency multiplier, edge width, padding
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -159,6 +160,7 @@ struct LightState {
     float activePhase = 0, activeBlend = 0, activeSun[3] = {};
     float buildPhase = 0, buildBlend = 0, buildSun[3] = {};
     double activeWindAccum = 0, buildWindAccum = 0;
+    float cumulusNoise[2] = {};
     float layer[4] = {}, stormTop = 0, scale = 0, radius = 0, earth = 0;
 };
 
@@ -494,7 +496,7 @@ struct Renderer {
     int dynAtlasSize=4096;
     int warpSize=0, slowFrames=0;
     bool fastStep=false;
-    float atlasKey[3]={};
+    float atlasKey[5]={};
     double windQuatLow[4]={0,0,0,1}, windQuatMid[4]={0,0,0,1};
     double lastWindUT=NAN, flightWindAccum=0.0;
     int lastWindBody=0;
@@ -769,6 +771,7 @@ struct Renderer {
             && !memcmp(p.target,q.target,sizeof p.target)
             && p.horizonSettings[0]==q.horizonSettings[0] && p.horizonSettings[2]==q.horizonSettings[2]
             && p.horizonSettings[3]==q.horizonSettings[3]
+            && !memcmp(p.cumulusNoise,q.cumulusNoise,sizeof p.cumulusNoise)
             && !memcmp(p.orbitDetail,q.orbitDetail,sizeof p.orbitDetail)
             && !memcmp(p.replayShells,q.replayShells,3*sizeof(float));
     }
@@ -1124,7 +1127,7 @@ struct Renderer {
             }
             ctx->PSSetShaderResources(10,1,&earth->detail.read.p);
         }
-        const float key[]={p.camera[3],p.style[0],p.layer[2]};
+        const float key[]={p.camera[3],p.style[0],p.layer[2],p.cumulusNoise[0],p.cumulusNoise[1]};
         if (memcmp(key,atlasKey,sizeof key)) {
             memcpy(atlasKey,key,sizeof key);
             epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
@@ -1794,6 +1797,7 @@ struct Renderer {
         } else if (!single && !reuse) {
             bool skipped = !hadHistory || id != lastId + 1;
             bool structural = regional!=next.regional || memcmp(p.layer, next.layer, sizeof next.layer) != 0 ||
+                memcmp(p.cumulusNoise,next.cumulusNoise,sizeof next.cumulusNoise) ||
                 p.options[3] != next.stormTop || p.style[0] != next.scale ||
                 p.camera[3] != next.radius || p.temporal[3] != next.earth ||
                 (p.effects[1] > 0.f) != next.bounce;
@@ -1868,6 +1872,7 @@ struct Renderer {
                 next.buildWindAccum=nextWindAccum;
                 next.buildSun[0]=p.sun[0]; next.buildSun[1]=p.sun[1]; next.buildSun[2]=p.sun[2];
                 memcpy(next.layer, p.layer, sizeof next.layer);
+                memcpy(next.cumulusNoise,p.cumulusNoise,sizeof next.cumulusNoise);
                 next.stormTop=p.options[3]; next.scale=p.style[0];
                 next.radius=p.camera[3]; next.earth=p.temporal[3];
                 next.bounce=p.effects[1] > 0.f;
@@ -2260,12 +2265,18 @@ API void SubmitFrame(int id, const float* values) {
 // Snapshot at submission so an in-flight frame never sees a later profile reload.
 // Keep the original frame prefix and SubmitEarth ABI for existing callers.
 static float orbitDetail[16]={470,810,1590,2270,1350,1950,320,620,790,1280,470,1250,640,1410,680,1480};
+static float cumulusNoise[4]={1.f,.065f};
 API int SetOrbitDetail(const float* edges,int count) {
-    if (!edges || count!=16) return false;
-    for (int i=0;i<count;i+=2)
+    // Existing clients submit only orbital detail. Reset both shape controls in that case.
+    if (!edges || (count!=16 && count!=18)) return false;
+    if (count==18 && !(edges[16]>=.001f && edges[16]<=.5f &&
+                       edges[17]>=.001f && edges[17]<=.3f)) return false;
+    for (int i=0;i<16;i+=2)
         if (!(edges[i]>=0 && edges[i]<edges[i+1] && edges[i+1]<=100000)) return false;
     Guard lock;
     memcpy(orbitDetail,edges,sizeof orbitDetail);
+    cumulusNoise[0]=count==18 ? edges[16]/.093f : 1.f;
+    cumulusNoise[1]=count==18 ? edges[17] : .065f;
     return true;
 }
 API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {
@@ -2274,6 +2285,7 @@ API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int bo
     renderer.batches[slot].reset();
     memcpy(&frames[slot],values,offsetof(Params,target));
     memcpy(frames[slot].orbitDetail,orbitDetail,sizeof orbitDetail);
+    memcpy(frames[slot].cumulusNoise,cumulusNoise,sizeof cumulusNoise);
     EarthRequest& request=requests[slot];
     request.time=time;
     request.seed=seed;
