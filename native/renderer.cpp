@@ -1911,12 +1911,18 @@ struct Renderer {
         ID3D11ShaderResourceView* results[]={filter ? history[output].read.p : color.read.p,
                                             filter ? ranges[output].read.p : meta.read.p};
         if (!single) ctx->PSSetShaderResources(3,2,results);
+#ifdef ASVC_EXHAUST_BENCH
+        drawPlume(ctx.p,screen.p,dsv.p,constants.p,true);
+#endif
         if (restore) {
             ctx->PSSetShaderResources(11,1,&plume.view.p);
             if (paired[id&31]) ctx->PSSetShaderResources(16,1,&backdrop.view.p);
         }
         ctx->PSSetShader(single ? ((semantic || (p.style[3]>6.5f && globalAtlas.p)) ? globalAtlas.p : direct.p) : resolve.p,nullptr,0);
         ctx->Draw(3,0);
+#ifdef ASVC_EXHAUST_BENCH
+        drawPlume(ctx.p,screen.p,dsv.p,constants.p,false);
+#endif
 #ifdef ASVC_PROFILE
         }
         if (profilePass==ProfilePass::ForceOrbit) { previous=p; lastId=id; }
