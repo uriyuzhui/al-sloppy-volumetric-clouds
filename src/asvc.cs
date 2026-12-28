@@ -160,7 +160,7 @@ namespace asvc
             data=SettingsFile.Open(configPath,defaults,rss).WithDefaults(defaults);
             profile=new Profile(data,rss);
             shaderTime=File.GetLastWriteTimeUtc(shaderPath);
-            source=EarthSource(shaderPath,profile.replayDefines);
+            source=EarthSource(shaderPath,profile.replayDefines,rss);
             noise=File.ReadAllBytes(Path.Combine(directory,"billow.raw"));
             if (noise.Length != 128*128*128*4) throw new InvalidDataException("Invalid noise size");
             archive=Path.Combine(directory,"Weather",profile.weatherFile);
@@ -169,9 +169,12 @@ namespace asvc
             if (!File.Exists(archive)) throw new FileNotFoundException("Missing PluginData/Weather/"+profile.weatherFile);
         }
 
-        internal static string EarthSource(string path,string defines)
+        internal static string EarthSource(string path,string defines,bool earthProfile)
         {
-            return "#define ASVC_EARTH 1\n"+defines+File.ReadAllText(path);
+            // Both planets use the Earth replay pipeline. Compile out Kerbin
+            // lighting on Earth to keep the RSS and Sol shader bytecode stable.
+            string planet=earthProfile ? "#define ASVC_EARTH_PROFILE 1\n" : "";
+            return "#define ASVC_EARTH 1\n"+planet+defines+File.ReadAllText(path);
         }
     }
 
@@ -439,7 +442,7 @@ namespace asvc
                 if (time != shaderTime)
                 {
                     shaderTime = time;
-                    if (Native.Reload(Startup.EarthSource(shaderPath,startupDefines)) == 0)
+                    if (Native.Reload(Startup.EarthSource(shaderPath,startupDefines,rss)) == 0)
                         Debug.LogError(Prefix + Native.Report());
                     else Debug.Log(Prefix + "Updated shaders");
                 }
