@@ -1977,7 +1977,7 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
         float4 skin=noise3(uv*14.5+.10*l.bra);
         mass+=fine*(.19*(skin.g-.49)+.1*(skin.r-.50)-.015);
     }
-    float edge=max(cumulusNoise.y>0 ? cumulusNoise.y : .065,cone*2);
+    float edge=max(cumulusNoise.y>0 ? cumulusNoise.y : .02,cone*2);
     // Reuse the lobe depth and folds as a relief proxy for the orbital shell.
     float3 localSun=geographic(flightAdvectLow(sun.xyz));
     float2 lightDir=float2(dot(localSun,along),dot(localSun,cross(normal,along)));

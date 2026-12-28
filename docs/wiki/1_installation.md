@@ -14,7 +14,7 @@ For releases with a separate weather download, place the ASVR v2 file under `Gam
 
 ## Check your installation
 
-Start a flight on Kerbin or Earth and open **SLOP** on the toolbar. Select **BALANCED** and look for `era5-replay` in the renderer status. Enable **Show regional cloud cover** to see the weather map, then switch it off to return to the clouds.
+Start a flight on Kerbin or Earth and open **SLOP** on the toolbar. Select **BALANCED** and look for `era5-replay` in the renderer status. Select **Regions** to see the weather map, then **Normal** to return to the clouds.
 
 Select **NONE** to turn clouds off. Choose any other quality preset to turn them back on. **Apply (Reload)** saves your selection.
 

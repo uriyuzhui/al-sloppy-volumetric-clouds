@@ -505,15 +505,16 @@ namespace asvc
         ApplicationLauncherButton button;
         Texture2D icon;
         Texture2D probeScale;
-        bool show, uiHidden, semanticMap;
-        int rayView;
+        bool show, uiHidden;
+        int debugView;
+        static readonly string[] DebugViews={"Normal","Regions","Fresh rays","Probe count"};
         Rect panel = new Rect(120,95,480,490);
         Vector2 scroll;
         string notice = "";
         SettingsFile defaults;
         Dictionary<string,string> original, values;
         readonly HashSet<string> expanded=new HashSet<string>{"QUALITY"};
-        static readonly string[] Groups={"Clouds","QUALITY","GENERAL","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
+        static readonly string[] Groups={"QUALITY","GENERAL","CLOUD","WEATHER","APPEARANCE","PLANET","ORBIT_DETAIL","EXPERIMENTAL","DEBUG"};
 
         void InstallProfile(Dictionary<string,string> data,Profile next)
         {
@@ -608,7 +609,7 @@ namespace asvc
                     if (open) expanded.Remove(group); else expanded.Add(group);
                 }
                 if (!open) continue;
-                if (group=="Clouds") {
+                if (group=="CLOUD") {
                     DrawClouds();
                     continue;
                 }
@@ -739,18 +740,18 @@ namespace asvc
             if (choice!=current && choice>=0) SelectPreset(SettingsFile.Presets[choice]);
             highQualityScreenshots=GUILayout.Toggle(highQualityScreenshots,"High-quality F1 screenshot");
             if (active) {
-                semanticMap=GUILayout.Toggle(semanticMap,"Show regional cloud cover");
-                if (!semanticMap) {
-                    rayView=GUILayout.Toolbar(rayView,new[]{"Normal","Fresh rays","Probe count"});
-                    if (rayView==1) GUILayout.Label("Flight   Green = traced now   Dark = reused");
-                    if (rayView==2) DrawProbeScale();
+                debugView=GUILayout.Toolbar(debugView,DebugViews);
+                switch (debugView) {
+                    case 0: GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1."); break;
+                    case 1:
+                        GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
+                        GUILayout.Label("Orange = broken    White = overcast");
+                        break;
+                    case 2: GUILayout.Label("Flight   Green = traced now   Dark = reused"); break;
+                    case 3: DrawProbeScale(); break;
                 }
             }
-            if (active && semanticMap) {
-                GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
-                GUILayout.Label("Orange = broken    White = overcast");
-            } else if (active && rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            float reserved = 32 + (active ? (semanticMap ? 354 : rayView==2 ? 397 : 358) : 300);
+            float reserved = 32 + (active ? (debugView==1 ? 354 : debugView==3 ? 375 : 336) : 300);
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             DrawSettings();
             GUILayout.EndScrollView();
@@ -1377,9 +1378,9 @@ namespace asvc
             bool hold = scene == GameScenes.FLIGHT && FlightDriver.Pause;
             SetWeather(scaled,hold);
             if (!uiHidden) {
-                if (semanticMap) frame[27]=6;
-                else if (rayView!=0 && !scaled && scene==GameScenes.FLIGHT)
-                    frame[27]=7+rayView;
+                if (debugView==1) frame[27]=6;
+                else if (debugView>=2 && !scaled && scene==GameScenes.FLIGHT)
+                    frame[27]=6+debugView;
             }
             CameraEvent drawStage = Stages[profile.stage];
             // Keep the legacy order for unsupported effects and as a fallback.

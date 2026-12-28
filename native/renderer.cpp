@@ -2265,7 +2265,7 @@ API void SubmitFrame(int id, const float* values) {
 // Snapshot at submission so an in-flight frame never sees a later profile reload.
 // Keep the original frame prefix and SubmitEarth ABI for existing callers.
 static float orbitDetail[16]={470,810,1590,2270,1350,1950,320,620,790,1280,470,1250,640,1410,680,1480};
-static float cumulusNoise[4]={1.f,.065f};
+static float cumulusNoise[4]={1.f,.02f};
 API int SetOrbitDetail(const float* edges,int count) {
     // Existing clients submit only orbital detail. Reset both shape controls in that case.
     if (!edges || (count!=16 && count!=18)) return false;
@@ -2276,7 +2276,7 @@ API int SetOrbitDetail(const float* edges,int count) {
     Guard lock;
     memcpy(orbitDetail,edges,sizeof orbitDetail);
     cumulusNoise[0]=count==18 ? edges[16]/.093f : 1.f;
-    cumulusNoise[1]=count==18 ? edges[17] : .065f;
+    cumulusNoise[1]=count==18 ? edges[17] : .02f;
     return true;
 }
 API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {

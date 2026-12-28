@@ -88,7 +88,7 @@ static class SettingsTests
         Check(new Profile(original,true).WarpDivisor(1000)==1,"Fallback for pre-warp settings");
         Check(new Profile(original,true).lowAltitudeOpticalDepth==.5f,"Legacy cloud haze default");
         var oldClouds=new Profile(original,false);
-        Check(oldClouds.orbitDetail[16]==.093f && oldClouds.orbitDetail[17]==.065f,
+        Check(oldClouds.orbitDetail[16]==.093f && oldClouds.orbitDetail[17]==.02f,
               "Legacy cumulus noise defaults");
         edits["CLOUDS/noiseFrequency"]="0.186";
         edits["CLOUDS/edgeWidth"]="0.12";

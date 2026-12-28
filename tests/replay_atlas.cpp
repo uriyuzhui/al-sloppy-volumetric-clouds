@@ -1730,7 +1730,7 @@ int main(int argc, char** argv) {
             edges[0]=470;
             EXPECT(SetOrbitDetail(edges,16));
             stepFrame(pPause,pauseUT,nullptr);
-            EXPECT(renderer.previous.cumulusNoise[0]==1.f && renderer.previous.cumulusNoise[1]==.065f);
+            EXPECT(renderer.previous.cumulusNoise[0]==1.f && renderer.previous.cumulusNoise[1]==.02f);
             for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.stillFrames==12);
             // Reloading either flight setting while paused must invalidate
