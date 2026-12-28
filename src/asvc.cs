@@ -183,6 +183,7 @@ namespace asvc
         int lastIndex, lastSecond;
         string title;
         bool reported;
+        internal static int Recompiled { get; private set; }
 
         void Awake()
         {
@@ -227,6 +228,10 @@ namespace asvc
             if (!done) return false;
             if (!reported && failure==null) {
                 reported=true;
+                Recompiled=compiled;
+                string report="[asvc] "+Native.Report();
+                if (compiled>0) Debug.LogWarning(report);
+                else Debug.Log(report);
                 Debug.Log("[asvc] Cloud shaders ready. Compiled "+compiled+" in "+
                     (Time.realtimeSinceStartup-started).ToString("F2")+" s.");
             }
@@ -242,12 +247,12 @@ namespace asvc
         public override string ProgressTitle()
         {
             int index=current;
-            if (index==0) return "ASVC - Loading cloud shaders";
+            if (index==0) return "ASVC - Checking cloud shaders";
             int elapsed=(int)(Time.realtimeSinceStartup-started);
             if (index!=lastIndex || elapsed!=lastSecond) {
                 lastIndex=index;
                 lastSecond=elapsed;
-                title="ASVC - Compiling shaders ("+index+"/"+total+") ("+elapsed+"s). This can take several minutes first time.";
+                title="ASVC - Precompiled shader unavailable. Recompiling ("+index+"/"+total+", "+elapsed+"s). May take several minutes.";
             }
             return title;
         }
@@ -371,6 +376,9 @@ namespace asvc
                 Camera.onPreRender += DrawMapOverlays;
                 Camera.onPostRender += FinishCamera;
                 Debug.Log(Prefix + "Ready. Color space " + QualitySettings.activeColorSpace);
+                if (ShaderLoader.Recompiled>0 && ScreenMessages.Instance!=null)
+                    ScreenMessages.PostScreenMessage("ASVC cloud shaders ready. Recompiled "+
+                        ShaderLoader.Recompiled+" locally.",6f,ScreenMessageStyle.UPPER_CENTER);
             }
             catch (Exception ex) {
                 startupError="Clouds unavailable. Check settings.cfg and the bundled ERA5 file, then restart KSP.\n"+ex.Message;

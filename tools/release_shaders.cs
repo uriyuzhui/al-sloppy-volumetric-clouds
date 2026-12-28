@@ -15,10 +15,14 @@ static class ReleaseShaders
     [DllImport("asvc64.d3d11", ExactSpelling=true)]
     static extern void Status(StringBuilder message, int length);
 
+    [DllImport("asvc64.d3d11", ExactSpelling=true)]
+    static extern void SetShaderCache([MarshalAs(UnmanagedType.LPUTF8Str)] string directory);
+
     static int Main(string[] args)
     {
         bool earth = args[0] == "Earth";
         bool verify = args[1] == "verify";
+        if (!verify) SetShaderCache(Path.GetFullPath("shader_cache"));
         var defaults = new SettingsFile(File.ReadAllText("settings.cfg.default"));
         var profile = new Profile(defaults.Values, earth);
         string source = Profile.EarthSource("asvc.hlsl", profile.replayDefines, earth);

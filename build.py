@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
@@ -118,28 +119,40 @@ def release_shaders():
     shaders = sorted((stage/'shader_cache').glob('*.dxbc'))
     if len(shaders) != 34:
         raise SystemExit(f'Expected 17 shaders per profile, found {len(shaders)} in {stage}')
-    target = DATA/'shader_cache'
-    target.mkdir(exist_ok=True)
-    paths = [target/item.name for item in shaders]
-    for src, dst in zip(shaders, paths):
-        # The runtime accepts cache hits before D3D11 creates the shader.
-        # Catch truncated bytecode here even when the cache filename matches.
-        with src.open('rb') as stream:
-            header = stream.read(32)
-        if (len(header) != 32 or header[:4] != b'DXBC' or
-                struct.unpack_from('<I', header, 24)[0] != src.stat().st_size):
+    bundle = DATA/'asvc.shaders'
+    write_shader_bundle(bundle, shaders)
+    return helper, bundle
+
+
+def write_shader_bundle(bundle, shaders):
+    # Matches native/shader_bundle.h. Independent streams keep repairs per pass.
+    if not 1 <= len(shaders) <= 64:
+        raise ValueError('Invalid shader count')
+    index = bytearray(struct.pack('<8sI', b'ASVCDX01', len(shaders)))
+    payload = bytearray()
+    keys = set()
+    for src in shaders:
+        raw = src.read_bytes()
+        if (not 32 < len(raw) < 16*1024*1024 or raw[:4] != b'DXBC' or
+                struct.unpack_from('<I', raw, 24)[0] != len(raw)):
             raise SystemExit(f'Invalid shader cache entry. Remove {src} and rebuild.')
-        shutil.copy2(src, dst)
-    for stale in set(target.glob('*.dxbc')) - set(paths):
-        stale.unlink()
-    return helper, paths
+        key = (int(src.name[:16], 16), int(src.name[16:32], 16))
+        if key in keys:
+            raise ValueError(f'Duplicate shader key in {src}')
+        keys.add(key)
+        packed = zlib.compress(raw, 9)
+        offset = 12 + 32*len(shaders) + len(payload)
+        record = struct.pack('<QQIII', *key, offset, len(packed), len(raw))
+        index.extend(record + struct.pack('<I', zlib.adler32(record) ^ zlib.adler32(packed)))
+        payload.extend(packed)
+    bundle.write_bytes(index + payload)
 
 
-def verify_shaders(package, helper, shaders):
+def verify_shaders(package, helper, bundle):
     # Launch fresh processes beside the extracted DLL, with no access to build caches.
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
         inputs = [DATA/name for name in SHADER_INPUTS]
-        for path in inputs + shaders:
+        for path in inputs + [bundle]:
             package.extract(path.relative_to(ROOT/'dist').as_posix(), tmp)
         directory = Path(tmp)/DATA.relative_to(ROOT/'dist')
         shutil.copy2(helper, directory/helper.name)
@@ -191,8 +204,8 @@ def build(args):
         dst.parent.mkdir(parents=True,exist_ok=True)
         if not dst.exists() or not filecmp.cmp(src,dst,shallow=False):
             shutil.copy2(src,dst)
-    helper, shaders = release_shaders()
-    files = list(files.values()) + shaders
+    helper, bundle = release_shaders()
+    files = list(files.values()) + [bundle]
     # Keep links usable when the README is installed outside the repository.
     url = 'https://github.com/uriyuzhui/al-sloppy-volumetric-clouds'
     readme = OUT/'README.md'
@@ -203,17 +216,17 @@ def build(args):
     name = 'asvc.zip'
     with zipfile.ZipFile(ROOT/'dist'/name,'w',zipfile.ZIP_DEFLATED) as archive:
         for path in paths:
-            archive.write(folder/path, path, compress_type=zipfile.ZIP_STORED if path.suffix=='.asvr' else zipfile.ZIP_DEFLATED)
+            archive.write(folder/path, path, compress_type=zipfile.ZIP_STORED if path.suffix in ('.asvr','.shaders') else zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(ROOT/'dist'/name) as package:
         for path in paths:
             with package.open(path.as_posix()) as packed, (folder/path).open('rb') as source:
                 if digest(packed)!=digest(source):
                     raise SystemExit(f'Package verification failed for {path}')
-        verify_shaders(package, helper, shaders)
+        verify_shaders(package, helper, bundle)
     sources = ['GameData/AlSloppyVolumetricClouds/Profile.cfg','.gitattributes','.gitignore','build.py','requirements.txt','README.md','LICENSE','NOTICE.md',
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                version_file.relative_to(ROOT).as_posix(), 'NetKAN/asvc.netkan',
-               'src/asvc.cs','src/settings.cs','tests/settings.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
+               'src/asvc.cs','src/settings.cs','tests/settings.cs','native/renderer.cpp','native/shader_bundle.h','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
                'tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
