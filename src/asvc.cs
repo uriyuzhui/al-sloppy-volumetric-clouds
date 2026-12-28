@@ -376,7 +376,7 @@ namespace asvc
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
                 Camera.onPreRender += DrawMapOverlays;
-                Camera.onPostRender += RestoreMapOverlays;
+                Camera.onPostRender += FinishCamera;
                 Debug.Log(Prefix + "Ready. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) {
@@ -1128,23 +1128,20 @@ namespace asvc
                 }
             }
             Put(4, (basis * t.right) * (tan * cam.aspect), near * units);
-            // KSP keeps Camera 00's original image orientation when a mod
-            // disables MSAA in flight. Remember it per camera, including
-            // when flipY is temporarily overridden in the settings panel.
             bool stockFlight = !rss && !scaled && scene == GameScenes.FLIGHT;
+            bool msaa = cam.allowMSAA && QualitySettings.antiAliasing > 1;
             if (stockFlight && stockCamera != cam)
             {
                 stockCamera = cam;
-                stockInverted = cam.allowMSAA && QualitySettings.antiAliasing > 1;
+                stockInverted = msaa;
             }
             if (scaled) FindMapFlare(cam);
             float flip = profile.flip;
             if (flip == 0)
             {
-                // KSC can switch MSAA on the same Camera 00. Like ScaledSpace,
-                // it follows the current target orientation on every draw.
-                bool stockInvertedNow = !rss && (stockFlight ? stockInverted :
-                    cam.allowMSAA && QualitySettings.antiAliasing > 1);
+                // Forward MSAA starts on an inverted target. Flight can keep
+                // that target even after switching back to one sample.
+                bool stockInvertedNow = !rss && (stockFlight ? stockInverted || (!moddedSky && msaa) : msaa);
                 bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
                     (cam.actualRenderingPath == RenderingPath.Forward &&
                      (stockInvertedNow || (scaled && mapHook!=null)));
@@ -1167,8 +1164,7 @@ namespace asvc
             // particle replay. At long zoom, composite over the trail so
             // foreground clouds can obscure it.
             if (stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
-                cam.actualRenderingPath==RenderingPath.Forward &&
-                cam.allowMSAA && QualitySettings.antiAliasing>1)
+                cam.actualRenderingPath==RenderingPath.Forward && msaa)
             {
                 Vessel vessel=FlightGlobals.ActiveVessel;
                 if (vessel!=null && (vessel.transform.position-t.position).sqrMagnitude<=LocalEffectRangeSq)
@@ -1395,6 +1391,19 @@ namespace asvc
             mapPassAttached=true;
         }
 
+        void FinishCamera(Camera cam)
+        {
+            // At pre-cull Unity still exposes the preceding camera's projection.
+            // Read Camera 00's own sign here for its next single-sample frame.
+            if (cam==stockCamera && cam==attached && !moddedSky && HighLogic.LoadedScene==GameScenes.FLIGHT &&
+                cam.actualRenderingPath==RenderingPath.Forward)
+            {
+                float sign=Shader.GetGlobalVector("_ProjectionParams").x;
+                if (sign==-1 || sign==1) stockInverted=sign<0;
+            }
+            RestoreMapOverlays(cam);
+        }
+
         void RestoreMapOverlays(Camera cam)
         {
             if (ReferenceEquals(suppressedCamera,null) || suppressedCamera!=cam) return;
@@ -1484,7 +1493,7 @@ namespace asvc
             if (icon!=null) Destroy(icon);
             Camera.onPreCull -= Prepare;
             Camera.onPreRender -= DrawMapOverlays;
-            Camera.onPostRender -= RestoreMapOverlays;
+            Camera.onPostRender -= FinishCamera;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
             if (flarePass!=null) flarePass.Release();
