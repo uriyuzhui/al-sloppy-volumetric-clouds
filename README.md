@@ -12,7 +12,7 @@ Supports stock, RSS and Sol installs.
 
 - Volumetric clouds with dynamic shapes and movements
 - Real global weather based on historical [ERA5 data](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview) with procedural cloud details
-- Zero dependency on other mods
+- Minimal dependency on other mods
 - Optimized for a balance between visuals and frame-rate
 
 ## Installation
@@ -38,4 +38,4 @@ The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS 
 ASVC is still under development.
 
 - v0.1.2: add ERA5 replay backend
-...
+- ...
