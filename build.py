@@ -158,7 +158,7 @@ def build(args):
                'GameData/AlSloppyVolumetricClouds/RSSVE.cfg',
                version_file.relative_to(ROOT).as_posix(), 'NetKAN/asvc.netkan',
                'src/asvc.cs','src/settings.cs','tests/settings.cs','native/renderer.cpp','native/weather.h','native/earth.h','native/asvr.h','native/inflate.h','tools/bake.py',
-               'docs/technical-note.md','tools/weather/README.md','tools/weather/requirements.txt',
+               'tools/weather/README.md','tools/weather/requirements.txt',
                'tools/weather/fetch.py','tools/weather/stations.py','tools/weather/evaluate.py',
                'tools/weather/probe.cpp','tools/weather/probe.hlsl','tests/weather.py',
                'tools/weather/local.py','tools/weather/local.hlsl',
@@ -170,7 +170,8 @@ def build(args):
                'tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
                'tests/check_advection.py','tests/check_semantics.py','tests/panels.py','tests/compare_cape.py',
                'tests/profile_cape.py','tests/morphology.py','tests/isolated_clouds.py','tests/single_cumulus.hlsl',
-               'tools/fetch_era5_year.py','tools/asvr_seam.py','tools/asvr_pack.py','docs/development.md',
+               'tools/fetch_era5_year.py','tools/asvr_seam.py','tools/asvr_pack.py',
+               'docs/wiki/0_introduction.md','docs/wiki/1_installation.md','docs/wiki/2_implementation.md','docs/wiki/weather-pipeline.svg',
                'notices/Zig.txt','notices/MinGW-w64.txt',
                'GameData/AlSloppyVolumetricClouds/PluginData/asvc.hlsl',
                'GameData/AlSloppyVolumetricClouds/PluginData/settings.cfg.default']

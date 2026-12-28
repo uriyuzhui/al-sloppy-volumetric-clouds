@@ -10,7 +10,7 @@ ASVC runs on **64-bit Windows with Direct3D 11** and has been tested on **KSP 1.
 
 If the package includes weather, you’re ready to launch.
 
-For releases with a separate weather download, place the ASVR v2 file at `GameData/AlSloppyVolumetricClouds/PluginData/earth.bin`. In that same folder, set `earthWeather = 1` in `home.cfg` for Kerbin or `rss.cfg` for Earth.
+For releases with a separate weather download, place the ASVR v2 file under `GameData/AlSloppyVolumetricClouds/PluginData/Weather/`. Set `weatherFile` under `WEATHER` in `GameData/AlSloppyVolumetricClouds/PluginData/settings.cfg`, then restart KSP.
 
 ## Check your installation
 
