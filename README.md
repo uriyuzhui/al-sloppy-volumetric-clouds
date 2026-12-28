@@ -2,9 +2,11 @@
 
 <img src="./preview.gif" alt="preview-gif" width="1024">
 
-An open-source project that adds volumetric clouds and other visual effects to Kerbal Space Program (KSP). Supports stock, RSS and Sol installs.
+An open-source project that adds volumetric clouds and other visual effects to Kerbal Space Program (KSP). 
 
-*The disclaimer is in the name, but you are more likely to be impressed when expectation is low.*
+Supports stock, RSS and Sol installs.
+
+*The disclaimer is in the name, but you are more likely to be impressed with lowered expectation.*
 
 ## Key features
 
