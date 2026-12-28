@@ -4695,12 +4695,23 @@ Result Accumulate(Raster r) {
     // Use the exact compact-grid mapping above, including partial edge tiles.
     // The density view expands the nearest current ray across its footprint.
     [branch] if (foregroundFX.y>0) {
-        float3 tint = fresh ? float3(.08,1,.65) : float3(.035,.055,.12);
         if (foregroundFX.y==2) {
-            tint = spread<.5 ? float3(.025,.045,.1) : spread<9 ? float3(.10,.38,.96) :
-                   spread<25 ? float3(.04,.82,.68) : spread<49 ? float3(1,.82,.19) :
-                   spread<97 ? float3(1,.32,.08) : float3(.97,.12,.61);
+            // Plasma in display RGB, one stop per 16 probes. Match DrawProbeScale.
+            static const float3 plasma[9] = {
+                float3(13,8,135), float3(76,2,161), float3(126,3,168),
+                float3(170,35,149), float3(204,71,120), float3(230,108,92),
+                float3(248,149,64), float3(253,196,39), float3(240,249,33)
+            };
+            float u = clamp(spread/16,0,8);
+            int i = min((int)u,7);
+            float3 rgb = lerp(plasma[i],plasma[i+1],u-i)/255;
+            // Bypass the cloud tone curve and scene blend for quantitative colors.
+            if (options.y>=.5 || target.w>=.5) rgb = pow(rgb,2.2);
+            o.light = spread<.5 ? float4(.72*display(float3(.025,.045,.1))+.28*current.rgb,.72+.28*current.a)
+                                : float4(rgb,1);
+            return o;
         }
+        float3 tint = fresh ? float3(.08,1,.65) : float3(.035,.055,.12);
         o.light = float4(.72*display(tint)+.28*current.rgb,.72+.28*current.a);
         return o;
     }

@@ -488,6 +488,7 @@ namespace asvc
         PanelRaycaster panelRaycaster;
         ApplicationLauncherButton button;
         Texture2D icon;
+        Texture2D probeScale;
         bool show, uiHidden, semanticMap;
         int rayView;
         Rect panel = new Rect(120,95,480,490);
@@ -636,6 +637,36 @@ namespace asvc
             panel=GUILayout.Window(GetInstanceID(),panel,DrawPanel,"ASVC   /   "+(rss ? "Earth" : "Kerbin"));
         }
 
+        void DrawProbeScale()
+        {
+            if (probeScale==null) {
+                // Match the 16-probe Plasma stops in asvc.hlsl.
+                int[] stops={0x0d0887,0x4c02a1,0x7e03a8,0xaa2395,0xcc4778,0xe66c5c,0xf89540,0xfdc427,0xf0f921};
+                probeScale=new Texture2D(129,1,TextureFormat.RGBA32,false);
+                probeScale.wrapMode=TextureWrapMode.Clamp;
+                Color[] colors=new Color[stops.Length];
+                for (int i=0;i<stops.Length;i++) {
+                    int c=stops[i];
+                    colors[i]=new Color32((byte)(c>>16),(byte)(c>>8),(byte)c,255);
+                }
+                for (int x=0;x<probeScale.width;x++) {
+                    int i=Math.Min(x/16,stops.Length-2);
+                    probeScale.SetPixel(x,0,Color.Lerp(colors[i],colors[i+1],x/16f-i));
+                }
+                probeScale.Apply(false,true);
+            }
+            GUILayout.Label("Flight   Camera probes per ray   Dark = zero");
+            Rect bar=GUILayoutUtility.GetRect(1,12,GUILayout.ExpandWidth(true));
+            GUI.DrawTexture(bar,probeScale);
+            Rect labels=GUILayoutUtility.GetRect(1,20,GUILayout.ExpandWidth(true));
+            for (int i=0;i<=4;i++) {
+                string label=i==4 ? "128+" : (32*i).ToString();
+                float width=GUI.skin.label.CalcSize(new GUIContent(label)).x;
+                float x=Mathf.Clamp(bar.x+bar.width*i/4-width/2,bar.x,bar.xMax-width);
+                GUI.Label(new Rect(x,labels.y,width,labels.height),label);
+            }
+        }
+
         void DrawPanel(int id)
         {
             if (startupError!=null) {
@@ -654,17 +685,14 @@ namespace asvc
                 if (!semanticMap) {
                     rayView=GUILayout.Toolbar(rayView,new[]{"Normal","Fresh rays","Probe count"});
                     if (rayView==1) GUILayout.Label("Flight   Green = traced now   Dark = reused");
-                    if (rayView==2) {
-                        GUILayout.Label("Flight   Blue 1–8   Teal 9–24   Yellow 25–48");
-                        GUILayout.Label("Orange 49–96   Pink 97+   Dark = zero");
-                    }
+                    if (rayView==2) DrawProbeScale();
                 }
             }
             if (active && semanticMap) {
                 GUILayout.Label("Dark = clear    Blue = few    Green = scattered");
                 GUILayout.Label("Orange = broken    White = overcast");
             } else if (active && rayView==0) GUILayout.Label("Divisor 1 = full resolution. Switches use 0 or 1.");
-            float reserved = 32 + (active ? (semanticMap ? 354 : rayView==2 ? 387 : 358) : 300);
+            float reserved = 32 + (active ? (semanticMap ? 354 : rayView==2 ? 397 : 358) : 300);
             scroll=GUILayout.BeginScrollView(scroll,GUILayout.Height(Mathf.Max(40,panel.height-reserved)));
             DrawSettings();
             GUILayout.EndScrollView();
@@ -1474,6 +1502,7 @@ namespace asvc
             if (button!=null && ApplicationLauncher.Instance!=null)
                 ApplicationLauncher.Instance.RemoveModApplication(button);
             if (icon!=null) Destroy(icon);
+            if (probeScale!=null) Destroy(probeScale);
             Camera.onPreCull -= Prepare;
             Camera.onPreRender -= DrawMapOverlays;
             Camera.onPostRender -= RestoreMapOverlays;
