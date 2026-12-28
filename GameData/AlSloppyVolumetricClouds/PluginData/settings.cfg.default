@@ -93,7 +93,7 @@ ASVC
     CLOUDS
     {
         noiseFrequency = 0.093  // 0.001-0.5
-        edgeWidth = 0.02        // 0.001-0.3
+        edgeWidth = 0.065       // 0.001-0.3
     }
 
     APPEARANCE

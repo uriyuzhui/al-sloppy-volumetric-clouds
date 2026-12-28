@@ -15,7 +15,7 @@ Launch `tools/cloud_lab/CloudLab.exe` directly from the checkout. Keep `CloudGpu
 Open **ASVC → CLOUD**. Move a slider or type a value, then choose **Apply (Reload)**. **Discard edits** restores the last applied settings. The CLOUD section shares pending edits with Quality, Appearance and the active planet section.
 
 - **Noise frequency** ranges from 0.001 to 0.5. The default 0.093 keeps the original spatial scale. Doubling it to 0.186 halves the spacing of the noise features without changing the placement of cloud cells.
-- **Edge width** ranges from 0.001 to 0.3. Increasing the default 0.02 softens the boundary. Distant samples still enforce a minimum width based on their footprint.
+- **Edge width** ranges from 0.001 to 0.3. Increasing the default 0.065 softens the boundary. Distant samples still enforce a minimum width based on their footprint.
 
 Both values apply to replay cumulus for Kerbin and Earth. The lab and game share those controls but use different coordinate frames and lighting. The game does not load .cloud scenes.
 

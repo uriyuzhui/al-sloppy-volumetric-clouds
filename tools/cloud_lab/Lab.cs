@@ -24,7 +24,7 @@ class Lab : Form {
         var a=new float[128];
         new float[]{ 0,10,1.95f,Flight.Steps, -50,38,6,2,
             .76f,.65f,.35f,1.3f, -.23f,.18f,.27f,.093f,
-            1,1,1,.02f, .24f,.87f,.61f,0, 0,4,0,0 }.CopyTo(a,0);
+            1,1,1,.065f, .24f,.87f,.61f,0, 0,4,0,0 }.CopyTo(a,0);
         a[SunProbes]=Flight.SunProbes;
         for(int i=32;i<128;i+=8) {
             a[i+3]=1;
