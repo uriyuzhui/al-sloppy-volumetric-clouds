@@ -3729,7 +3729,10 @@ Result Orbit(Raster r) {
         float altitudeMin = (length(tangent) - eye.w) * (6371000.0 / eye.w);
         [branch] if (closest > 0 && altitudeMin < 67000 && altitudeMin > -160000
                      && surface > closest - 1600000 && z > max(1000, closest * .38) * dot(look.xyz, d)) {
-            float eA = dot(normalize(tangent), sun.xyz);
+            // Keep the tangent for fringe width. On disk it lies inside the
+            // planet, past the visible atmosphere and possibly into sunset.
+            float3 airPoint = p + d * min(closest, groundHit);
+            float eA = dot(normalize(airPoint), sun.xyz);
             float high = smoothstep(4000, 32000, altitudeMin);
             float day = smoothstep(-.105, .02, eA + .046 * high);
             float3 low = lerp(float3(1,.24,.065) * smoothstep(-.09, .01, eA), float3(.64,.81,1), smoothstep(-.028,.23,eA));

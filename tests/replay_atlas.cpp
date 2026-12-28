@@ -2627,6 +2627,19 @@ int main(int argc, char** argv) {
             snprintf(out,sizeof out,"%s/leo_overcast_%s.rgba",outDir,tag);
             EXPECT(H.renderToFile(1280,720,lp,axes,1,out,&ms,nullptr,true));
         }
+        // RSS map camera looking toward sunset. At 287 km the visible
+        // ground is sunlit while the extended ray passes under dusk.
+        {
+            float axes[12], ed[3];
+            geoBasis(-80.65f, 28.55f, axes, ed);
+            float pitch = -17.f * 3.14159265f / 180.f;
+            float sp = sinf(pitch), cp = cosf(pitch);
+            Params p={{6371000+287280.f,0,0,6371000},{0,0,1.0264f,1200.f},{cp*.57735f,-sp*.57735f,0,6e12f},
+                      {sp,cp,0,1.f},{.37f,-.92903f,0,.88f},{1350,6900,.36f,.0017f},
+                      {1.65f,32,0,0},{1.f,0,0,12500},{.45f,.65f}};
+            snprintf(out,sizeof out,"%s/leo_sunward_%s.rgba",outDir,tag);
+            EXPECT(H.renderToFile(1280,720,p,axes,1,out,&ms,nullptr,true));
+        }
         // term_check (oblique terminator crossing e = 0 across Low/Mid/High overcast)
         {
             float axes[12], ed[3];
