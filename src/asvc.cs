@@ -376,7 +376,7 @@ namespace asvc
                 buffer = new CommandBuffer { name = "asvc / home world" };
                 Camera.onPreCull += Prepare;
                 Camera.onPreRender += DrawMapOverlays;
-                Camera.onPostRender += RestoreMapOverlays;
+                Camera.onPostRender += FinishCamera;
                 Debug.Log(Prefix + "Ready. Color space " + QualitySettings.activeColorSpace);
             }
             catch (Exception ex) {
@@ -984,6 +984,8 @@ namespace asvc
             }
         }
 
+        const float LocalEffectRangeSq = 512f*512f;
+
         // Replay only local effects, never arbitrary transparent scene meshes
         // (Scatterer sky, ocean, flare, glass or screen-space distortion).
         bool QueueEffect(Camera cam,Renderer mesh)
@@ -998,7 +1000,7 @@ namespace asvc
             if (local)
             {
                 // Without per-particle depth, distant effects may be behind a bank.
-                if (distance>512f*512f || (trail!=null && trail.positionCount<2)) return false;
+                if (distance>LocalEffectRangeSq || (trail!=null && trail.positionCount<2)) return false;
                 if (particles!=null)
                 {
                     var ps=particles.GetComponent<ParticleSystem>();
@@ -1154,23 +1156,20 @@ namespace asvc
                 }
             }
             Put(4, (basis * t.right) * (tan * cam.aspect), near * units);
-            // KSP keeps Camera 00's original image orientation when a mod
-            // disables MSAA in flight. Remember it per camera, including
-            // when flipY is temporarily overridden in the settings panel.
             bool stockFlight = !rss && !scaled && scene == GameScenes.FLIGHT;
+            bool msaa = cam.allowMSAA && QualitySettings.antiAliasing > 1;
             if (stockFlight && stockCamera != cam)
             {
                 stockCamera = cam;
-                stockInverted = cam.allowMSAA && QualitySettings.antiAliasing > 1;
+                stockInverted = msaa;
             }
             if (scaled) FindMapFlare(cam);
             float flip = profile.flip;
             if (flip == 0)
             {
-                // KSC can switch MSAA on the same Camera 00. Like ScaledSpace,
-                // it follows the current target orientation on every draw.
-                bool stockInvertedNow = !rss && (stockFlight ? stockInverted :
-                    cam.allowMSAA && QualitySettings.antiAliasing > 1);
+                // Forward MSAA starts on an inverted target. Flight can keep
+                // that target even after switching back to one sample.
+                bool stockInvertedNow = !rss && (stockFlight ? stockInverted || (!moddedSky && msaa) : msaa);
                 bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
                     (cam.actualRenderingPath == RenderingPath.Forward &&
                      (stockInvertedNow || (scaled && mapHook!=null)));
@@ -1187,13 +1186,17 @@ namespace asvc
                     frame[27]=7+rayView;
             }
             CameraEvent drawStage = Stages[profile.stage];
-            // Stock exhaust writes no depth. With MSAA the single-sample
-            // replay textures cannot share camera depth, so let Unity draw
-            // transparencies once against the original depth after clouds.
-            if (stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
-                cam.actualRenderingPath==RenderingPath.Forward &&
-                cam.allowMSAA && QualitySettings.antiAliasing>1)
-                drawStage = CameraEvent.BeforeForwardAlpha;
+            // Let Unity draw stock exhaust once, with or without MSAA.
+            // Replaying into a separate texture can mirror the plume on
+            // single-sample backbuffers. Keep distant trails behind clouds.
+            bool stockEffects = stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
+                cam.actualRenderingPath==RenderingPath.Forward;
+            if (stockEffects)
+            {
+                Vessel vessel=FlightGlobals.ActiveVessel;
+                if (vessel!=null && (vessel.transform.position-t.position).sqrMagnitude<=LocalEffectRangeSq)
+                    drawStage = CameraEvent.BeforeForwardAlpha;
+            }
             if (first || sequence == 0 || scaled != lastScaled || drawStage!=stage) Debug.Log(Prefix + "Selected " + cam.name + " altitude " + (offset.magnitude-body.Radius)
                 + " units " + units + " stage " + drawStage + " sun elevation sine " + Vector3.Dot(((Vector3)offset).normalized,
                     (Vector3)(star.position-body.position).normalized));
@@ -1222,7 +1225,7 @@ namespace asvc
             }
             SubmitWeather(time,body.GetInstanceID(),TimeWarp.fetch == null ? 0f : TimeWarp.CurrentRate);
             bool overlays=scaled && profile.stage==0;
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled && !stockEffects,drawStage,overlays);
             if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)
                 QueueAurora(cam,body.scaledBody.transform);
         }
@@ -1415,6 +1418,19 @@ namespace asvc
             mapPassAttached=true;
         }
 
+        void FinishCamera(Camera cam)
+        {
+            // At pre-cull Unity still exposes the preceding camera's projection.
+            // Read Camera 00's own sign here for its next single-sample frame.
+            if (cam==stockCamera && cam==attached && !moddedSky && HighLogic.LoadedScene==GameScenes.FLIGHT &&
+                cam.actualRenderingPath==RenderingPath.Forward)
+            {
+                float sign=Shader.GetGlobalVector("_ProjectionParams").x;
+                if (sign==-1 || sign==1) stockInverted=sign<0;
+            }
+            RestoreMapOverlays(cam);
+        }
+
         void RestoreMapOverlays(Camera cam)
         {
             if (ReferenceEquals(suppressedCamera,null) || suppressedCamera!=cam) return;
@@ -1461,11 +1477,11 @@ namespace asvc
             extinction=null;
         }
 
-        void Attach(Camera cam,bool flight,CameraEvent drawStage,bool mapFlare=false)
+        void Attach(Camera cam,bool replayEffects,CameraEvent drawStage,bool mapFlare=false)
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
-            bool afterAlpha = flight && drawStage!=CameraEvent.AfterSkybox && drawStage!=CameraEvent.BeforeForwardAlpha;
+            bool afterAlpha = replayEffects && drawStage!=CameraEvent.AfterSkybox && drawStage!=CameraEvent.BeforeForwardAlpha;
             if (afterAlpha && Diagnostics==0) PrepareFlare(cam);
             else ReleaseFlare();
             if (afterAlpha) CaptureExhaust(cam);
@@ -1505,7 +1521,7 @@ namespace asvc
             if (probeScale!=null) Destroy(probeScale);
             Camera.onPreCull -= Prepare;
             Camera.onPreRender -= DrawMapOverlays;
-            Camera.onPostRender -= RestoreMapOverlays;
+            Camera.onPostRender -= FinishCamera;
             if (attached != null) Detach(attached);
             if (buffer != null) buffer.Release();
             if (flarePass!=null) flarePass.Release();
