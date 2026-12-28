@@ -46,8 +46,7 @@ def shader():
     sampling = source[start:source.index('\n}', start) + 2]
     lab = (HERE/'lab.hlsl').read_text().replace('/* replay */', body + fade)
     settings = flight_defaults()
-    defines = ('#define SUN_PROBES {sunlightProbes}\n'
-               '#define CAMERA_CUTOFF {cameraTermination}').format(**settings)
+    defines = '#define CAMERA_CUTOFF {cameraTermination}'.format(**settings)
     return '\n'.join((defines, declarations, sampling, lab))
 
 
@@ -62,7 +61,7 @@ if __name__ == '__main__':
     subprocess.run([*build.compiler(), '-shared', '-s', HERE/'gpu.cpp', '-ld3d11',
                     '-ld3dcompiler_47', '-o', work/'CloudGpu.dll'], cwd=work, check=True)
     (work/'Flight.cs').write_text(
-        'static class Flight {{ public const int Steps={steps}, Divisor={flightDivisor}; }}'
+        'static class Flight {{ public const int Steps={steps}, SunProbes={sunlightProbes}, Divisor={flightDivisor}; }}'
         .format(**flight_defaults()))
     csc = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     subprocess.run([csc, '/nologo', '/target:winexe', '/optimize+', '/platform:x64',

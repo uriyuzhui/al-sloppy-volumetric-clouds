@@ -19,11 +19,13 @@ class Lab : Form {
         using(var reader=new BinaryReader(stream)) return reader.ReadBytes((int)stream.Length);
     }
 
+    const int SunProbes = 28; // Formerly reserved for transient render width.
     static float[] Defaults() {
         var a=new float[128];
         new float[]{ 0,10,1.95f,Flight.Steps, -50,38,6,2,
             .76f,.65f,.35f,1.3f, -.23f,.18f,.27f,.093f,
             1,1,1,.02f, .24f,.87f,.61f,0, 0,4,0,0 }.CopyTo(a,0);
+        a[SunProbes]=Flight.SunProbes;
         for(int i=32;i<128;i+=8) {
             a[i+3]=1;
             a[i+4]=a[i+5]=a[i+6]=i<64?1:.34f;
@@ -155,20 +157,20 @@ class Lab : Form {
         Slider(view,"Pitch (deg)",1,55,-90,90,0);
         Slider(view,"View span",2,94,.3f,6);
         Slider(view,"Ray steps",3,133,16,256,0);
-        Slider(view,"Sun angle",4,172,-180,180,0);
-        Slider(view,"Sun height",5,211,-90,90,0);
-        Slider(view,"Extinction",6,250,.1f,20);
-        Slider(view,"Shadow",7,289,0,10);
-        Slider(view,"Slice depth",23,340,-2,2);
-        ActionButton(view,"Front slice",10,390,148,delegate { p[0]=p[1]=p[23]=0;p[24]=3; Populate(); });
-        ActionButton(view,"Top slice",165,390,148,delegate { p[0]=p[23]=0;p[1]=90;p[24]=3; Populate(); });
+        Slider(view,"Sunlight probes",SunProbes,172,1,64,0);
+        Slider(view,"Sun angle",4,211,-180,180,0);
+        Slider(view,"Sun height",5,250,-90,90,0);
+        Slider(view,"Extinction",6,289,.1f,20);
+        Slider(view,"Shadow",7,328,0,10);
+        Slider(view,"Slice depth",23,379,-2,2);
+        ActionButton(view,"Front slice",10,429,148,delegate { p[0]=p[1]=p[23]=0;p[24]=3; Populate(); });
+        ActionButton(view,"Top slice",165,429,148,delegate { p[0]=p[23]=0;p[1]=90;p[24]=3; Populate(); });
         RefreshLobes();
     }
     static void Render(float[] scene,Bitmap bitmap,int stageIndex=3) {
         int w=bitmap.Width,h=bitmap.Height;
         var args=(float[])scene.Clone();
         for(int i=stageIndex;i<3;i++) args[16+i]=0;
-        args[28]=w; args[29]=h;
         var data=bitmap.LockBits(new Rectangle(0,0,w,h),ImageLockMode.WriteOnly,bitmap.PixelFormat);
         try { Check(Draw(w,h,args,data.Scan0)); }
         finally { bitmap.UnlockBits(data); }
@@ -210,7 +212,9 @@ class Lab : Form {
         var lines=File.ReadAllLines(path);
         if(lines.Length!=129 || lines[0]!="ASVC Cloud Lab 1") throw new FormatException("Unknown scene format.");
         var a=lines.Skip(1).Select(v=>float.Parse(v,CultureInfo.InvariantCulture)).ToArray();
-        if(a.Any(v=>!(Math.Abs(v)<=256)) || a[24]<0 || a[24]>4 || a[25]<4 || a[25]>12 ||
+        if(a[SunProbes]==0) a[SunProbes]=Flight.SunProbes; // Older scenes.
+        if(a[SunProbes]<1 || a[SunProbes]>64 || a[SunProbes]!=(int)a[SunProbes] ||
+           a.Any(v=>!(Math.Abs(v)<=256)) || a[24]<0 || a[24]>4 || a[25]<4 || a[25]>12 ||
            a[26]<0 || a[26]>=a[25] || a.Skip(24).Take(4).Any(v=>v!=(int)v))
             throw new FormatException("Invalid scene settings.");
         for(int i=32;i<128;i+=8)
@@ -312,6 +316,11 @@ class Lab : Form {
             if(form.Selected!=2) throw new Exception("Selection failed");
             form.p=Defaults();
             form.Populate();
+            form.tabs.SelectedIndex=3;
+            var probes=form.tabs.SelectedTab.Controls.OfType<NumericUpDown>().Single(v=>v.Maximum==64);
+            probes.Value=64;
+            if(form.p[SunProbes]!=64 || form.p[3]!=Flight.Steps) throw new Exception("Sunlight probes binding failed");
+            probes.Value=Flight.SunProbes;
             form.ResetMeter();
             var readings=new System.Collections.Generic.List<string>();
             form.status.TextChanged+=delegate { readings.Add(form.status.Text); };
@@ -347,6 +356,22 @@ class Lab : Form {
         var a=Defaults();
         Save(Path.Combine(folder,"default.cloud"),a);
         if(!a.SequenceEqual(LoadScene(Path.Combine(folder,"default.cloud")))) throw new Exception("Scene mismatch");
+        string probePath=Path.Combine(folder,"sun.cloud");
+        a[SunProbes]=0;
+        Save(probePath,a);
+        if(LoadScene(probePath)[SunProbes]!=Flight.SunProbes) throw new Exception("Legacy probe default failed");
+        var sun=Defaults();
+        new float[]{-106,28,1.75f,256,0,0,6,1}.CopyTo(sun,0);
+        foreach(int n in new[]{8,64}) {
+            sun[SunProbes]=n;
+            Save(probePath,sun);
+            var loaded=LoadScene(probePath);
+            if(!sun.SequenceEqual(loaded)) throw new Exception("Sunlight probe scene mismatch");
+            using(var image=new Bitmap(960,540)) {
+                Render(loaded,image,0);
+                image.Save(Path.Combine(folder,"sun"+n+".png"),ImageFormat.Png);
+            }
+        }
         // Reproduce the shallow-angle contour artifact without changing user defaults.
         var stress=Defaults();
         stress[1]=18; stress[2]=1.75f; stress[3]=24;

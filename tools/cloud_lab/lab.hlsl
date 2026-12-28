@@ -9,7 +9,7 @@ cbuffer Lab : register(b0) {
     float4 detail;  // warp, folds, fine, edge
     float4 phase;   // offset.xyz, slice
     float4 debug;   // view, active slots, selected, solo
-    float4 frame;   // width, height, pan xy
+    float4 frame;   // sunlight probes, reserved, pan xy
     Lobe lobes[12];
 };
 RWTexture2D<float4> outputImage : register(u0);
@@ -54,8 +54,10 @@ float3 direction(float2 angles) {
 }
 [numthreads(8,8,1)]
 void render(uint3 id:SV_DispatchThreadID) {
-    if(any(id.xy>=frame.xy)) return;
-    float2 uv=(float2(id.xy)+.5-frame.xy*.5)/frame.y;
+    uint width,height;
+    outputImage.GetDimensions(width,height);
+    if(any(id.xy>=uint2(width,height))) return;
+    float2 uv=(float2(id.xy)+.5-float2(width,height)*.5)/height;
     uv.y=-uv.y;
     float2 screen=uv*camera.z+frame.zw;
     float3 eye=direction(camera.xy),sun=direction(light.xy);
@@ -94,10 +96,15 @@ void render(uint3 id:SV_DispatchThreadID) {
         }
         if(mode==0 || mode==4) {
             float shadow=0;
-            [loop] for(int j=0;j<SUN_PROBES;j++) {
+            // Resample the original eight-probe curve over the same light path.
+            // Scale each weight by the interval so more probes preserve opacity.
+            int probes=(int)frame.x;
+            float stride=8.0/probes;
+            [loop] for(int j=0;j<probes;j++) {
                 int unused;
-                float dist=.025+j*(.033+j*.011);
-                shadow+=density(p+sun*dist,unused)*(.033+.022*j);
+                float u=(j+.5)*stride-.5;
+                float dist=.025+u*(.033+u*.011);
+                shadow+=density(p+sun*dist,unused)*(.033+.022*u)*stride;
             }
             float direct=exp(-light.w*shadow);
             color=mode==4 ? direct.xxx : float3(.38,.48,.62)*(.53+.47*saturate(p.z/traits.w))

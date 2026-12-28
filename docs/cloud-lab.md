@@ -21,7 +21,7 @@ Both values apply to replay cumulus for Kerbin and Earth. The lab and game share
 
 ## Live timing
 
-The build reads the active quality preset in settings.cfg.default. Balanced starts at 32 steps, 8 sunlight probes, 0.03 transmission cutoff and a flight divisor of 2 applied to the 2560 × 1440 test target. Loaded scenes retain their saved step count.
+The build reads the active quality preset in settings.cfg.default. Balanced starts at 32 steps, 8 sunlight probes, 0.03 transmission cutoff and a flight divisor of 2 applied to the 2560 × 1440 test target. Under **View & light**, **Ray steps** controls camera sampling and **Sunlight probes** controls self-shadow sampling (1 to 64). Higher probe counts smooth shadow bands and increase rendering cost in lit and shadow previews. Scenes save both values. Older scenes use the preset's sunlight probe count.
 
 The render size is the internal image. Display size is the image after scaling to fit the window. The visible preview renders fresh frames at a fixed resolution even during interaction. The half-second FPS and frame time include UI work. Draw + readback measures the synchronous render call, including CPU transfer. Compare settings at the same window size and camera. The meter pauses when minimized. Use these timings to compare viewer settings. KSP has additional rendering costs.
 
