@@ -109,8 +109,7 @@ def check(bundle_dir=None):
         next(Path(path).glob('*_Resolve_R1.dxbc')).unlink()
         assert prepare() == [cold[-1]], 'partial cache should compile only the missing pass'
         assert prepare(b'#define TEST_OPTION 1\n' + source) == cold
-        earth = b'#define ASVC_EARTH_PROFILE 1\n' + source.replace(b'Stock', b'Unused')
-        assert prepare(earth) == [(i+1,count-2) for i in range(count-2)]
+        assert not native.PrepareReplayShaders(source.replace(b'Stock', b'Unused'), callback)
         assert not native.PrepareReplayShaders(b'#error broken shader', callback)
         assert prepare() == [], 'compile failure poisoned the cache'
         native.SetShaderCache(b'')

@@ -18,4 +18,8 @@ Start a flight on Kerbin or Earth and open **SLOP** on the toolbar. Select **BAL
 
 Select **NONE** to turn clouds off. Choose any other quality preset to turn them back on. **Apply (Reload)** saves your selection.
 
+## Planet settings
+
+Kerbin and Earth share one shader bundle. In the active planet section, `undersideRelief` controls texture in shadowed low cloud banks from 0 (off) to 1 (full). `depthAwareExhaust` enables cloud attenuation for supported stock exhaust particles on compatible forward flight cameras. Both settings default to 1 on Kerbin and 0 on Earth. **Apply (Reload)** updates them without recompiling shaders.
+
 [Contents](0_introduction.md) · [Implementation →](2_implementation.md)

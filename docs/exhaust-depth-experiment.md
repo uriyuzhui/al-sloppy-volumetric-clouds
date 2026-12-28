@@ -2,7 +2,9 @@
 
 ## Stock flight prototype
 
-On this branch, `KERBIN/depthAwareExhaust = 1` selects one cloud integral per visible exhaust billboard. The Kerbin section of the in-game settings panel also exposes the key for existing installations. Set it to 0 and apply to restore the 512 m draw order. Earth profiles skip the stock shaders. The managed path also excludes Scatterer, EVE, Kopernicus, Waterfall and SmokeScreen, scaled cameras, deferred rendering, diagnostics and custom render stages.
+Both planets use the same shader set. Set `depthAwareExhaust` to 1 in the active planet section and apply to sample the cloud integral at each supported stock exhaust billboard. Kerbin defaults to 1. Setting it to 0 restores the legacy 512 m ordering. Earth defaults to 0 and keeps its after-alpha sky and flare ordering even when enabled.
+
+This path requires a local forward flight camera, the default render stage and no diagnostics. Kerbin retains the compatibility exclusions for Scatterer, EVE, Kopernicus, Waterfall and SmokeScreen. On Earth the opt-in applies only to recognized stock materials. Other effects, including Waterfall plumes, retain their original handling.
 
 The active vessel supplies camera-facing stock `fx_exhaust*` additive and `fx_smokeTrail*` alpha-blended particles. KSP keeps simulating them. Before culling, ASVC transforms the centers into camera space, filters and sorts the billboards, and submits the particles and stock textures with the camera event ID. Once accepted, ASVC hides just those renderers until the camera finishes. The native pass reuses the flight march on a compact 64-wide target and depth-tests the textured quads against the camera depth buffer. Other effects stay with Unity.
 

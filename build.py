@@ -117,8 +117,8 @@ def release_shaders():
                     ROOT/'tools/release_shaders.cs', ROOT/'src/settings.cs'], check=True)
     prepare_shaders(stage, 'build')
     shaders = sorted((stage/'shader_cache').glob('*.dxbc'))
-    if len(shaders) != 36:
-        raise SystemExit(f'Expected 19 Kerbin and 17 Earth shaders, found {len(shaders)} in {stage}')
+    if len(shaders) != 19:
+        raise SystemExit(f'Expected 19 shared replay shaders, found {len(shaders)} in {stage}')
     bundle = DATA/'asvc.shaders'
     write_shader_bundle(bundle, shaders)
     return helper, bundle

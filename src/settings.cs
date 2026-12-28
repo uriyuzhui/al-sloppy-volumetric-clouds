@@ -221,8 +221,8 @@ namespace asvc
         // Pair order matches the shader's four orbital filter registers.
         static readonly string[] OrbitPairs = { "cloud30","cloud30Far","cloud84","lighting30",
                                                "lighting84","relief","shadow","lowShadow" };
-        // The 16 orbital edges are followed by cumulus frequency and width, then global width and frequency scales.
-        internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2+4];
+        // 16 orbital edges, cumulus frequency and width, global width and frequency scales, underside relief.
+        internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2+5];
         readonly int[] warpDivisors=new int[6];
 
         internal int WarpDivisor(float rate)
@@ -247,12 +247,9 @@ namespace asvc
             }
         }
 
-        internal static string EarthSource(string path,string defines,bool earthProfile)
+        internal static string ReplaySource(string path,string defines)
         {
-            // Both planets use the Earth replay pipeline. Compile out Kerbin
-            // lighting on Earth to keep the RSS and Sol shader bytecode stable.
-            string planet=earthProfile ? "#define ASVC_EARTH_PROFILE 1\n" : "#define ASVC_KERBIN_PROFILE 1\n";
-            return "#define ASVC_EARTH 1\n"+planet+defines+File.ReadAllText(path);
+            return "#define ASVC_EARTH 1\n"+defines+File.ReadAllText(path);
         }
 
         internal Profile(Dictionary<string,string> data,bool earth)
@@ -282,7 +279,7 @@ namespace asvc
             replayHigh=Read(data,planet+"cloudHighAltitude",102,50000);
             if (!(replayLow<replayMid && replayMid<replayHigh))
                 throw new FormatException("Expected cloudLowAltitude < cloudMidAltitude < cloudHighAltitude");
-            depthAwareExhaust=!earth && Int(data,"KERBIN/depthAwareExhaust",0,1)==1;
+            depthAwareExhaust=Int(data,planet+"depthAwareExhaust",0,1)==1;
             weatherLongitude=Read(data,planet+"weatherOffsetLongitude",-180,180);
             replaySpeed=Read(data,"WEATHER/weatherSpeed",0,100);
             overcastClosure=Read(data,"APPEARANCE/overcastClosure",0,1);
@@ -305,6 +302,7 @@ namespace asvc
             orbitDetail[17]=Read(data,"CLOUDS/edgeWidth",.001f,.3f);
             orbitDetail[18]=Read(data,"CLOUDS/edgeWidthScale",0,10);
             orbitDetail[19]=Read(data,"CLOUDS/frequencyScale",0,10);
+            orbitDetail[20]=Read(data,planet+"undersideRelief",0,1);
             int sparse=Int(data,"EXPERIMENTAL/sparseCumulus",0,1);
             int sun=Int(data,"EXPERIMENTAL/distantSunProbes",0,15);
             int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,3);

@@ -73,6 +73,7 @@ struct Params {
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
     float orbitDetail[16]; // four float4s of replay filter and shadow edges, metres per pixel
     float cumulusNoise[4]; // cumulus frequency and width, global width and frequency scales
+    float flightLighting[4]; // x: underside relief, yzw reserved
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -398,7 +399,6 @@ struct ShaderCode {
 
     bool load(const char* src,bool rep,CompileProgress progress=nullptr) {
         struct Pass { const char* entry; Blob& blob; bool enabled=true; const char* profile="ps_5_0"; };
-        bool stock=rep && !strstr(src,"#define ASVC_EARTH_PROFILE 1");
         Pass passes[] = {
             {"SkyView",sky,rep}, {"RegionalMasks",masks,rep}, {"GlobalAtlas",atlas,rep},
             {"BlendReplayHi",hi,rep}, {"BlendReplayLo",lo,rep},
@@ -408,8 +408,8 @@ struct ShaderCode {
             {rep ? "MarchReplay" : "March",march}, {"MarchLocal",local,rep},
             {"BlendOrbit",blend}, {"Transmission",transmission},
             {"Accumulate",accumulate}, {"Flare",flare},
-            {"LightSlice",light}, {"StockVS",stockVS,stock,"vs_5_0"},
-            {"StockPS",stockPS,stock}, {"Resolve",resolve},
+            {"LightSlice",light}, {"StockVS",stockVS,rep,"vs_5_0"},
+            {"StockPS",stockPS,rep}, {"Resolve",resolve},
 #endif
         };
         ShaderBundle bundle;
@@ -550,8 +550,7 @@ struct Renderer {
         return true;
     }
 
-    // The active profile is known before the first frame. Build only one
-    // table, including the different curvature of Kerbin's grazing rays.
+    // The first replay frame supplies the planet radius independently of shader code.
     bool prepareSkyOptics(double radiusKm) {
         if (skyOptics.p && opticsRadiusKm==radiusKm) return true;
         // The separate flight-only depth table is only used on Earth.
@@ -610,8 +609,6 @@ struct Renderer {
         };
         Ref<ID3D11PixelShader> masks,sky;
         if (rep) {
-            const bool kerbin=strstr(src,"#define ASVC_KERBIN_PROFILE 1")!=nullptr;
-            if (!prepareSkyOptics(kerbin ? 600. : 6371.)) return false;
             CHECK(pixel(code.sky,sky));
             CHECK(pixel(code.masks,masks));
             CHECK(pixel(code.atlas,gAtlas));
@@ -771,6 +768,7 @@ struct Renderer {
             && !memcmp(p.target,q.target,sizeof p.target)
             && p.horizonSettings[0]==q.horizonSettings[0] && p.horizonSettings[2]==q.horizonSettings[2]
             && p.horizonSettings[3]==q.horizonSettings[3]
+            && p.flightLighting[0]==q.flightLighting[0]
             && !memcmp(p.cumulusNoise,q.cumulusNoise,sizeof p.cumulusNoise)
             && !memcmp(p.orbitDetail,q.orbitDetail,sizeof p.orbitDetail)
             && !memcmp(p.replayShells,q.replayShells,3*sizeof(float));
@@ -1379,6 +1377,7 @@ struct Renderer {
             // cloud boundaries. Preserve their calibration on each planet.
             // Weather supplies the actual local condensation level and depth.
             bool small=p.camera[3]<1000000.f;
+            if (!prepareSkyOptics(small ? 600. : 6371.)) return false;
             p.layer[0]=small ? 1550.f : 1350.f;
             p.layer[1]=small ? 5550.f : 6900.f;
             p.options[3]=small ? 8950.f : 12500.f;
@@ -2267,10 +2266,12 @@ API void SubmitFrame(int id, const float* values) {
 // Keep the original frame prefix and SubmitEarth ABI for existing callers.
 static float orbitDetail[16]={470,810,1590,2270,1350,1950,320,620,790,1280,470,1250,640,1410,680,1480};
 static float cumulusNoise[4]={1.f,.065f,1.f,1.f};
+static float undersideRelief=-1.f; // Legacy clients use the original Kerbin-only default.
 API int SetOrbitDetail(const float* edges,int count) {
     // Older clients omit the global scales or all cloud controls.
-    if (!edges || (count!=16 && count!=18 && count!=20)) return false;
-    if (count==20 && !(edges[18]>=0 && edges[18]<=10 && edges[19]>=0 && edges[19]<=10)) return false;
+    if (!edges || (count!=16 && count!=18 && count!=20 && count!=21)) return false;
+    if (count==21 && !(edges[20]>=0 && edges[20]<=1)) return false;
+    if (count>=20 && !(edges[18]>=0 && edges[18]<=10 && edges[19]>=0 && edges[19]<=10)) return false;
     if (count>=18 && !(edges[16]>=.001f && edges[16]<=.5f &&
                        edges[17]>=.001f && edges[17]<=.3f)) return false;
     for (int i=0;i<16;i+=2)
@@ -2279,8 +2280,9 @@ API int SetOrbitDetail(const float* edges,int count) {
     memcpy(orbitDetail,edges,sizeof orbitDetail);
     cumulusNoise[0]=count>=18 ? edges[16]/.093f : 1.f;
     cumulusNoise[1]=count>=18 ? edges[17] : .065f;
-    cumulusNoise[2]=count==20 ? edges[18] : 1.f;
-    cumulusNoise[3]=count==20 ? edges[19] : 1.f;
+    cumulusNoise[2]=count>=20 ? edges[18] : 1.f;
+    cumulusNoise[3]=count>=20 ? edges[19] : 1.f;
+    undersideRelief=count==21 ? edges[20] : -1.f;
     return true;
 }
 API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {
@@ -2290,6 +2292,7 @@ API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int bo
     memcpy(&frames[slot],values,offsetof(Params,target));
     memcpy(frames[slot].orbitDetail,orbitDetail,sizeof orbitDetail);
     memcpy(frames[slot].cumulusNoise,cumulusNoise,sizeof cumulusNoise);
+    frames[slot].flightLighting[0]=undersideRelief>=0 ? undersideRelief : (values[3]==600000.f ? 1.f : 0.f);
     EarthRequest& request=requests[slot];
     request.time=time;
     request.seed=seed;

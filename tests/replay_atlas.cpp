@@ -621,6 +621,7 @@ int main(int argc, char** argv) {
     EXPECT(!cuDrift || (cuField && kerbin && !cuClimb && !measureHolds && !stormView));
     EXPECT(!cuClimb || (kerbin && (cuField || cuReplay) && !stormView));
     EXPECT(!software || (morphology && !measureHolds && !runBench));
+    EXPECT(!kerbin || !runBench || (!capeMotion && !runAtlas)); // --kerbin --flight-bench
     H.sky=isolated || cuReplay;
     if (software) puts("CPU software rendering (WARP). Disregard frame timings.");
     long noiseSz=0, shaderSz=0, snapSz=0;
@@ -641,8 +642,7 @@ int main(int argc, char** argv) {
     }
     size_t srcLen = (size_t)shaderSz + sizeof singleDefines + 192 + (fixture ? strlen(fixture) : 0);
     char* src = (char*)malloc(srcLen);
-    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s%s%s",
-             kerbin ? "#define ASVC_KERBIN_PROFILE 1\n" : "",
+    snprintf(src, srcLen, "#define ASVC_EARTH 1\n%s%s%s%s%s%s%s",
              softMix ? "#define ASVC_SOFT_MIX 1\n" : "",
              horizonAir ? "#define ASVC_HORIZON_AIR 1\n" : "",
              horizonOverride && !horizonSampling ? "#define ASVC_FULL_HORIZON_SAMPLING 1\n" : "",
@@ -1519,7 +1519,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (kerbin && !twilight) {
+    if (kerbin && !twilight && !runBench) {
         // Fixed weather isolates orbital visibility from cloud motion. Cover
         // flight at divisor two and the single-pass scaled map separately.
         float axes[12], eyeDir[3];
@@ -1717,7 +1717,7 @@ int main(int argc, char** argv) {
             stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.previous.orbitDetail[0]==350 && !renderer.stillFrames && renderer.age==1);
             // Change just the cumulus controls, then restore the legacy setter.
-            float controls[20];
+            float controls[21];
             memcpy(controls,renderer.previous.orbitDetail,sizeof edges);
             controls[16]=.186f;
             controls[17]=.12f;
@@ -1740,9 +1740,19 @@ int main(int argc, char** argv) {
             stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.age==1 && renderer.previous.cumulusNoise[2]==0 &&
                    renderer.previous.cumulusNoise[3]==10);
+            // Keep noise unchanged to isolate the relief history reset.
+            controls[18]=0;
+            controls[19]=10;
+            controls[20]=.75f;
+            EXPECT(SetOrbitDetail(controls,21));
+            controls[20]=1.01f;
+            EXPECT(!SetOrbitDetail(controls,21));
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.previous.flightLighting[0]==.75f && renderer.age==1);
             edges[0]=470;
             EXPECT(SetOrbitDetail(edges,16));
             stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.previous.flightLighting[0]==0.f);
             EXPECT(renderer.previous.cumulusNoise[0]==1.f && renderer.previous.cumulusNoise[1]==.065f &&
                    renderer.previous.cumulusNoise[2]==1 && renderer.previous.cumulusNoise[3]==1);
             for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
@@ -1887,6 +1897,7 @@ int main(int argc, char** argv) {
             Params wp={{6371000+15000000.f,0,0,6371000},{0,0,.96f,1200.f},{0,.54f,0,6e12f},
                        {-1,0,0,1.f},{.7f,.3f,.64f,.25f},{1350,6900,.45f,.0017f},
                        {1.65f,48,0,7.f},{1.f,0,0,12500},{.45f,.65f}};
+            if (kerbin) { wp.camera[0]=2100000; wp.camera[3]=600000; wp.style[0]=1; }
             D3D11_TEXTURE2D_DESC td2={};
             td2.Width=64; td2.Height=64; td2.MipLevels=td2.ArraySize=td2.SampleDesc.Count=1;
             td2.Format=DXGI_FORMAT_R8G8B8A8_UNORM; td2.BindFlags=D3D11_BIND_RENDER_TARGET;
@@ -2586,6 +2597,7 @@ int main(int argc, char** argv) {
         for (const auto& sc : cases) {
             float axes[12], ed[3];
             geoBasis(sc.lon, sc.lat, axes, ed);
+            if (kerbin) { axes[3]=2700; axes[7]=5550; axes[11]=9150; }
             float slen = sqrtf(sc.sx*sc.sx + sc.sy*sc.sy + sc.sz*sc.sz);
             float snx = sc.sx/slen, sny = sc.sy/slen, snz = sc.sz/slen;
             auto makePose = [&](int tick, float steps, float div) -> Params {
@@ -2600,14 +2612,22 @@ int main(int argc, char** argv) {
                 float fx = sp, fy = cp * cy, fz = cp * sy;
                 float ux = cp, uy = -sp * cy, uz = -sp * sy;
                 float rx = 0.f, ry = -sy, rz = cy;
-                float posX = 6371000.f + alt;
+                float radius = kerbin ? 600000.f : 6371000.f;
+                float posX = radius + alt;
                 float posY = sc.dollyPerTick * tick * cp;
                 float posZ = sc.latPerTick * tick;
                 float rxS = rx * .96f * fov, ryS = ry * .96f * fov, rzS = rz * .96f * fov;
                 float uxS = ux * .54f * fov, uyS = uy * .54f * fov, uzS = uz * .54f * fov;
-                return Params{{posX,posY,posZ,6371000.f},{rxS,ryS,rzS,.1f},{uxS,uyS,uzS,3000000.f},
-                              {fx,fy,fz,0.f},{snx,sny,snz,sc.sunW},{1350,6900,.36f,.0017f},
-                              {1.65f,steps,0,0},{div,0,.75f,12500},{.45f,.65f}};
+                Params p={{posX,posY,posZ,radius},{rxS,ryS,rzS,.1f},{uxS,uyS,uzS,3000000.f},
+                          {fx,fy,fz,0.f},{snx,sny,snz,sc.sunW},{1350,6900,.36f,.0017f},
+                          {1.65f,steps,0,0},{div,0,.75f,12500},{.45f,.65f}};
+                if (kerbin) {
+                    p.layer[3]=.0026f;
+                    p.style[0]=1;
+                    p.options[2]=.85f;
+                    p.effects[0]=.8f;
+                }
+                return p;
             };
 
             // Cold start for this scenario
