@@ -90,6 +90,9 @@ static class SettingsTests
         var oldClouds=new Profile(original,false);
         Check(oldClouds.orbitDetail[16]==.093f && oldClouds.orbitDetail[17]==.065f,
               "Legacy cumulus noise defaults");
+        Check(oldClouds.orbitDetail[18]==1 && oldClouds.orbitDetail[19]==1,"Legacy global scale defaults");
+        edits["CLOUDS/edgeWidthScale"]="0";
+        edits["CLOUDS/frequencyScale"]="10";
         edits["CLOUDS/noiseFrequency"]="0.186";
         edits["CLOUDS/edgeWidth"]="0.12";
         const string balanced="QUALITY/BALANCED/warpDivisors";
@@ -117,6 +120,15 @@ static class SettingsTests
         var loadedClouds=new Profile(data,false);
         Check(loadedClouds.orbitDetail[16]==.186f && loadedClouds.orbitDetail[17]==.12f &&
               earth.orbitDetail[16]==.186f && earth.orbitDetail[17]==.12f,"Shared noise edits");
+        Check(loadedClouds.orbitDetail[18]==0 && loadedClouds.orbitDetail[19]==10 &&
+              earth.orbitDetail[18]==0 && earth.orbitDetail[19]==10,"Shared global scales");
+        foreach (string field in new[]{"edgeWidthScale","frequencyScale"})
+            foreach (string value in new[]{"-0.01","10.01","NaN"}) {
+                var invalid=new Dictionary<string,string>(data);
+                invalid["CLOUDS/"+field]=value;
+                try { new Profile(invalid,true); throw new Exception("Invalid scale accepted"); }
+                catch (FormatException) {}
+            }
         foreach (string field in new[]{"noiseFrequency","edgeWidth"}) {
             var invalid=new Dictionary<string,string>(data);
             invalid["CLOUDS/"+field]="0";

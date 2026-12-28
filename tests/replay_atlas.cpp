@@ -1717,7 +1717,7 @@ int main(int argc, char** argv) {
             stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.previous.orbitDetail[0]==350 && !renderer.stillFrames && renderer.age==1);
             // Change just the cumulus controls, then restore the legacy setter.
-            float controls[18];
+            float controls[20];
             memcpy(controls,renderer.previous.orbitDetail,sizeof edges);
             controls[16]=.186f;
             controls[17]=.12f;
@@ -1727,10 +1727,24 @@ int main(int argc, char** argv) {
             stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.age==1 && renderer.previous.cumulusNoise[0]==2.f &&
                    renderer.previous.cumulusNoise[1]==.12f);
+            EXPECT(renderer.previous.cumulusNoise[2]==1 && renderer.previous.cumulusNoise[3]==1);
+            controls[17]=.12f;
+            controls[18]=0;
+            controls[19]=10;
+            EXPECT(SetOrbitDetail(controls,20));
+            controls[18]=-.01f;
+            EXPECT(!SetOrbitDetail(controls,20));
+            controls[18]=1;
+            controls[19]=10.01f;
+            EXPECT(!SetOrbitDetail(controls,20) && !SetOrbitDetail(controls,19));
+            stepFrame(pPause,pauseUT,nullptr);
+            EXPECT(renderer.age==1 && renderer.previous.cumulusNoise[2]==0 &&
+                   renderer.previous.cumulusNoise[3]==10);
             edges[0]=470;
             EXPECT(SetOrbitDetail(edges,16));
             stepFrame(pPause,pauseUT,nullptr);
-            EXPECT(renderer.previous.cumulusNoise[0]==1.f && renderer.previous.cumulusNoise[1]==.065f);
+            EXPECT(renderer.previous.cumulusNoise[0]==1.f && renderer.previous.cumulusNoise[1]==.065f &&
+                   renderer.previous.cumulusNoise[2]==1 && renderer.previous.cumulusNoise[3]==1);
             for (int k=0; k<12; ++k) stepFrame(pPause,pauseUT,nullptr);
             EXPECT(renderer.stillFrames==12);
             // Reloading either flight setting while paused must invalidate

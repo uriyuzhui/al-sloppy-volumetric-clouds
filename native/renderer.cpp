@@ -72,7 +72,7 @@ struct Params {
     float horizonSettings[4]; // opacity loss, sky band weight, scattering enabled, low-altitude depth scale
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
     float orbitDetail[16]; // four float4s of replay filter and shadow edges, metres per pixel
-    float cumulusNoise[4]; // frequency multiplier, edge width, padding
+    float cumulusNoise[4]; // cumulus frequency and width, global width and frequency scales
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -160,7 +160,7 @@ struct LightState {
     float activePhase = 0, activeBlend = 0, activeSun[3] = {};
     float buildPhase = 0, buildBlend = 0, buildSun[3] = {};
     double activeWindAccum = 0, buildWindAccum = 0;
-    float cumulusNoise[2] = {};
+    float cumulusNoise[4] = {};
     float layer[4] = {}, stormTop = 0, scale = 0, radius = 0, earth = 0;
 };
 
@@ -496,7 +496,7 @@ struct Renderer {
     int dynAtlasSize=4096;
     int warpSize=0, slowFrames=0;
     bool fastStep=false;
-    float atlasKey[5]={};
+    float atlasKey[7]={};
     double windQuatLow[4]={0,0,0,1}, windQuatMid[4]={0,0,0,1};
     double lastWindUT=NAN, flightWindAccum=0.0;
     int lastWindBody=0;
@@ -1127,7 +1127,8 @@ struct Renderer {
             }
             ctx->PSSetShaderResources(10,1,&earth->detail.read.p);
         }
-        const float key[]={p.camera[3],p.style[0],p.layer[2],p.cumulusNoise[0],p.cumulusNoise[1]};
+        const float key[]={p.camera[3],p.style[0],p.layer[2],p.cumulusNoise[0],p.cumulusNoise[1],
+                           p.cumulusNoise[2],p.cumulusNoise[3]};
         if (memcmp(key,atlasKey,sizeof key)) {
             memcpy(atlasKey,key,sizeof key);
             epoch[0]=epoch[1]=epoch[2]=INT64_MIN;
@@ -2265,18 +2266,21 @@ API void SubmitFrame(int id, const float* values) {
 // Snapshot at submission so an in-flight frame never sees a later profile reload.
 // Keep the original frame prefix and SubmitEarth ABI for existing callers.
 static float orbitDetail[16]={470,810,1590,2270,1350,1950,320,620,790,1280,470,1250,640,1410,680,1480};
-static float cumulusNoise[4]={1.f,.065f};
+static float cumulusNoise[4]={1.f,.065f,1.f,1.f};
 API int SetOrbitDetail(const float* edges,int count) {
-    // Existing clients submit only orbital detail. Reset both shape controls in that case.
-    if (!edges || (count!=16 && count!=18)) return false;
-    if (count==18 && !(edges[16]>=.001f && edges[16]<=.5f &&
+    // Older clients omit the global scales or all cloud controls.
+    if (!edges || (count!=16 && count!=18 && count!=20)) return false;
+    if (count==20 && !(edges[18]>=0 && edges[18]<=10 && edges[19]>=0 && edges[19]<=10)) return false;
+    if (count>=18 && !(edges[16]>=.001f && edges[16]<=.5f &&
                        edges[17]>=.001f && edges[17]<=.3f)) return false;
     for (int i=0;i<16;i+=2)
         if (!(edges[i]>=0 && edges[i]<edges[i+1] && edges[i+1]<=100000)) return false;
     Guard lock;
     memcpy(orbitDetail,edges,sizeof orbitDetail);
-    cumulusNoise[0]=count==18 ? edges[16]/.093f : 1.f;
-    cumulusNoise[1]=count==18 ? edges[17] : .065f;
+    cumulusNoise[0]=count>=18 ? edges[16]/.093f : 1.f;
+    cumulusNoise[1]=count>=18 ? edges[17] : .065f;
+    cumulusNoise[2]=count==20 ? edges[18] : 1.f;
+    cumulusNoise[3]=count==20 ? edges[19] : 1.f;
     return true;
 }
 API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int body,const float* axes) {

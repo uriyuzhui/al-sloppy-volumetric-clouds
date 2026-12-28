@@ -92,6 +92,11 @@ ASVC
     // Larger edge widths soften the density boundary.
     CLOUDS
     {
+        // Global cloud detail multipliers (0-10). 1 keeps each model's native appearance.
+        edgeWidthScale = 1.0
+        frequencyScale = 1.0
+
+        // Cumulus base values, before global scaling.
         noiseFrequency = 0.093  // 0.001-0.5
         edgeWidth = 0.065       // 0.001-0.3
     }

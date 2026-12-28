@@ -7,7 +7,7 @@ cbuffer Frame : register(b0) {
     float4 replayShells; // configured low, middle, high shell altitudes (m)
     // Pairs of smoothstep edges in metres per pixel. See Profile.OrbitKeys.
     float4 orbitMip30, orbitMip84Light30, orbitLight84Relief, orbitShadow;
-    float4 cumulusNoise; // x spatial frequency multiplier, y density edge width
+    float4 cumulusNoise; // xy cumulus frequency and width, zw global width and frequency scales
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -55,6 +55,16 @@ float2 crossings(float3 p, float3 d, float radius) {
     float disc = radius*radius - dot(mid,mid);
     float halfChord = sqrt(max(0,disc));
     return disc > 0 ? along + float2(-halfChord,halfChord) : float2(1e10,-1e10);
+}
+
+// Scale cloud detail, never weather coordinates or the placement of storm cells.
+// Unconfigured frames from older callers have all four components zero.
+float cloudFrequency() { return cumulusNoise.x>0 ? cumulusNoise.w : 1; }
+float cloudWidth() { return cumulusNoise.x>0 ? cumulusNoise.z : 1; }
+float cloudRamp(float lo, float hi, float value) {
+    float scale=cloudWidth();
+    float expand=.5*(hi-lo)*(scale-1);
+    return lo-expand < hi+expand ? smoothstep(lo-expand,hi+expand,value) : step(.5*(lo+hi),value);
 }
 
 float4 noise3(float3 p) { return field.SampleLevel(wrapLinear,p,0); }
@@ -560,11 +570,11 @@ float4 replaySampleLEO(float3 gn, float footprint, int layerIdx) {
                 pCurKm = advectSphere(gn, -vLay, (pCur - .5) * TpLEO) * 6371.0 + replayCycleOffset(idxCur * 2.0 + (float)ph);
             }
             if (tw > .005) {
-                float3 bend = (noise3(rotA(pCurKm) * (1.0 / 240.0)).abr - .5) * 18.0;
-                float4 a0 = noise3(rotA(pCurKm) * (1.0 / 260.0));
-                float4 a1 = field.SampleLevel(wrapLinear, rotB(pCurKm + bend) * (1.0 / 84.0),
+                float3 bend = (noise3(rotA(pCurKm*cloudFrequency()) * (1.0 / 240.0)).abr - .5) * 18.0;
+                float4 a0 = noise3(rotA(pCurKm*cloudFrequency()) * (1.0 / 260.0));
+                float4 a1 = field.SampleLevel(wrapLinear, rotB(pCurKm*cloudFrequency() + bend) * (1.0 / 84.0),
                     smoothstep(orbitMip84Light30.x, orbitMip84Light30.y, footprint));
-                float4 a2 = field.SampleLevel(wrapLinear, rotC(pCurKm + bend * .50) * (1.0 / 30.0) + .14 * (a1.abr - .5),
+                float4 a2 = field.SampleLevel(wrapLinear, rotC(pCurKm*cloudFrequency() + bend * .50) * (1.0 / 30.0) + .14 * (a1.abr - .5),
                     smoothstep(orbitMip30.x, orbitMip30.y, footprint) +
                     smoothstep(orbitMip30.z, orbitMip30.w, footprint));
                 m0 += tw * (a0 - .5);
@@ -641,12 +651,12 @@ float replaySmoothHeight(float3 gn, float foot, float4 chW, int layerIdx) {
                 pCurKm = advectSphere(gn, -vLay, (pCur - .5) * TpLEO) * 6371.0 + replayCycleOffset(idxCur * 2.0 + (float)ph);
             }
             if (tw > .005) {
-                float4 a0 = noise3(rotA(pCurKm) * (1.0 / 260.0));
-                float4 a1 = field.SampleLevel(wrapLinear, rotB(pCurKm) * (1.0 / 84.0),
+                float4 a0 = noise3(rotA(pCurKm*cloudFrequency()) * (1.0 / 260.0));
+                float4 a1 = field.SampleLevel(wrapLinear, rotB(pCurKm*cloudFrequency()) * (1.0 / 84.0),
                     smoothstep(orbitLight84Relief.x, orbitLight84Relief.y, foot));
                 float4 a2 = .5;
                 [branch] if (midW > .005) {
-                    a2 = lerp(.5, field.SampleLevel(wrapLinear, rotC(pCurKm) * (1.0 / 30.0) + .12 * (a1.abr - .5),
+                    a2 = lerp(.5, field.SampleLevel(wrapLinear, rotC(pCurKm*cloudFrequency()) * (1.0 / 30.0) + .12 * (a1.abr - .5),
                         smoothstep(orbitMip84Light30.z, orbitMip84Light30.w, foot)), midW);
                 }
                 m0 += tw * (a0 - .5);
@@ -748,6 +758,7 @@ struct ReplayOct {
 };
 
 ReplayOct evalReplayOctaves(float3 pSw) {
+    pSw *= cloudFrequency();
     ReplayOct o;
     o.n0 = vnoise3(rotA(pSw) * (1.0 / 620.0));
     o.n1 = vnoise3(rotB(pSw) * (1.0 / 270.0) + .35 * (o.n0 - .5) + float3(3.1,7.4,2.8));
@@ -1039,7 +1050,7 @@ float4 bakeReplayAtlas(float3 gn) {
             ReplayOct oL = oc0;
             if (dyn) oL = evalReplayOctaves(swL * 6371.0 + oPh);
             float cZ, crC, cc, oZ, crO, cuZ, crCu, stZ, crSt, pS, crP, pR;
-            evalReplayLowDetail(swL * 6371.0 + oPh, gnL * 6371.0 + oPh, oL, windDir, crossDir, windAni, stormTangW, polarW, w0, w1, w2, w3, layLow.r, vertLow.g,
+            evalReplayLowDetail((swL * 6371.0 + oPh)*cloudFrequency(), (gnL * 6371.0 + oPh)*cloudFrequency(), oL, windDir, crossDir, windAni, stormTangW, polarW, w0, w1, w2, w3, layLow.r, vertLow.g,
                                 cZ, crC, cc, oZ, crO, cuZ, crCu, stZ, crSt, pS, crP, pR);
             closedZ += wPh * cZ;
             crownClosed += wPh * (crC - .35);
@@ -1075,7 +1086,7 @@ float4 bakeReplayAtlas(float3 gn) {
     float lowGain = lerp(2.05, 2.55, polarW);
     float lowBias = lerp(.48 + .07 * w2, .41, polarW);
     float lowCov = smoothstep(.015, .10, rLow) * saturate(lowBias + (rLow - .5) * lowGain + lowAmp * zLow);
-    lowCov *= smoothstep(.06 + .04 * w2, .22 + .05 * w2, lowCov);
+    lowCov *= cloudRamp(.06 + .04 * w2, .22 + .05 * w2, lowCov);
 
     // =================== MID LAYER (11.5 km) — Single-Loop Dual-Phase Flow-Advected ===================
     float wConv = semMid.a * (1.0 - polarW * .75);
@@ -1095,9 +1106,9 @@ float4 bakeReplayAtlas(float3 gn) {
             float3 pM = swM * 6371.0 + oPh + float3(431.0, -287.0, 193.0);
             float mR = 0;
             [branch] if (layMid.g > .02)
-                mR = flowStreak3(gnM * 6371.0 + oPh + float3(431.0, -287.0, 193.0), ribDir, crossDir, 16.0, oM.lenMod * 1.20, oM.widthMix,
+                mR = flowStreak3((gnM * 6371.0 + oPh + float3(431.0, -287.0, 193.0))*cloudFrequency(), ribDir, crossDir, 16.0, oM.lenMod * 1.20, oM.widthMix,
                                  (oM.n1.z - .5) * 1.4, (oM.n1.yzx - .5) * 58.0 + (oM.n2 - .5) * 20.0);
-            float3 mf = vnoise3(rotB(pM) * (1.0 / 12.0) + .20 * (oM.n4 - .5));
+            float3 mf = vnoise3(rotB(pM*cloudFrequency()) * (1.0 / 12.0) + .20 * (oM.n4 - .5));
             midRibbon += wPh * mR;
             midFine += wPh * ((mf.x - .5) * 1.00 + (oM.n6.z - .5) * .56 + (oM.n7.z - .5) * .30);
             convCluster += wPh * (.52 * oM.fMeso + .85 * oM.fCell + .78 * (oM.ridgeConv - .45) + .62 * (mf.y - .48) + .40 * (oM.n6.x - .5) + .22 * (oM.n7.y - .5));
@@ -1113,7 +1124,7 @@ float4 bakeReplayAtlas(float3 gn) {
     float midGain = lerp(2.05, 2.60, wFront);
     float midBias = lerp(.46, .42, wFront);
     float midCov = smoothstep(.016, .10, rMid) * saturate(midBias + (rMid - .5) * midGain + midAmp * zMid);
-    midCov *= smoothstep(.03, .24, midCov);
+    midCov *= cloudRamp(.03, .24, midCov);
 
     // =================== HIGH / CIRRUS LAYER (22.0 km) — Single-Loop Dual-Phase Flow-Advected ===================
     float wCirrus = vertHigh.a;
@@ -1134,16 +1145,16 @@ float4 bakeReplayAtlas(float3 gn) {
             [branch] if (layHigh.b > .02 || stormTangW > .03 || stormOutW > .03) {
                 float ciL = lerp(oH.lenMod * 1.30, 1.45 * lerp(.65, 1.45, oH.n1.y), saturate(stormTangW));
                 float ciMix = lerp(oH.widthMix, saturate(.25 + .75 * oH.n2.z), saturate(stormTangW));
-                cR = flowStreak3(gnH * 6371.0 + oPhH + float3(-519.0, 347.0, -409.0), windDir, crossDir, 14.5, ciL, ciMix,
+                cR = flowStreak3((gnH * 6371.0 + oPhH + float3(-519.0, 347.0, -409.0))*cloudFrequency(), windDir, crossDir, 14.5, ciL, ciMix,
                                  (oH.n0.y - .5) * 1.5, (oH.n0 - .5) * 64.0 + (oH.n2.yzx - .5) * 24.0);
                 if (stormOutW > .04) {
                     float3 outDir = normalize(lerp(windDir, normalize(stormOutTang + float3(1e-5, 0, 0)), saturate(stormOutW * 1.35)));
                     float3 outCross = normalize(cross(outDir, gn) + float3(1e-5, 0, 0));
-                    cO = flowStreak3(gnH * 6371.0 + oPhH + float3(277.0, 613.0, -181.0), outDir, outCross, 13.0, 1.65, .25,
+                    cO = flowStreak3((gnH * 6371.0 + oPhH + float3(277.0, 613.0, -181.0))*cloudFrequency(), outDir, outCross, 13.0, 1.65, .25,
                                      (oH.n1.x - .5) * 1.2, (oH.n0 - .5) * 48.0);
                 }
             }
-            float3 hf = vnoise3(rotC(pH) * (1.0 / 10.5) + .22 * (oH.n4.zxy - .5));
+            float3 hf = vnoise3(rotC(pH*cloudFrequency()) * (1.0 / 10.5) + .22 * (oH.n4.zxy - .5));
             ciRibbon += wPh * cR;
             ciOutflow += wPh * cO;
             ciFine += wPh * ((hf.x - .5) * 1.00 + ((1.0 - 2.0 * abs(hf.y - .5)) - .704) * 1.05 + (oH.n7.x - .5) * .24);
@@ -1153,7 +1164,7 @@ float4 bakeReplayAtlas(float3 gn) {
                 + wVeil * (.48 * fMesoL + .55 * convCluster + 1.48 * ciRibbon + .58 * ciFine);
     float rHigh = layHigh.b;
     float highCov = smoothstep(.018, .12, rHigh) * saturate(.40 + (rHigh - .5) * 1.65 + .95 * zHigh);
-    highCov *= smoothstep(.01, .28, highCov);
+    highCov *= cloudRamp(.01, .28, highCov);
 
     // Remap aliases for storm loop below (rotates spiral arms coherently in dynamic v2!)
     fMeso = fMesoL; fCell = fCellL; fPuff = fPuffL; fFine = fFineL;
@@ -1700,7 +1711,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_REPLAY
     wind = cell.shear;
 #endif
-    float3 uv = pL/(16900*style.x)-up*.032*sin(6*style.z);
+    float3 uv = pL/(16900*style.x)*cloudFrequency()-up*.032*sin(6*style.z);
     float4 shape = noise3(uv);
 #ifdef ASVC_REPLAY
     // Broad storms carry larger folds. The tile's footprint is stable
@@ -1811,7 +1822,7 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
 #ifdef ASVC_REPLAY
     crisp *= .93;
 #endif
-    float tower = smoothstep(lerp(-.024,.009,crisp),lerp(.069,.017,crisp),max(core,turrets));
+    float tower = cloudRamp(lerp(-.024,.009,crisp),lerp(.069,.017,crisp),max(core,turrets));
     // A broad skylight probe covers both sides of a narrow boundary.
     if (cone>0) tower = smoothstep(.012-cone,.012+cone,max(core,turrets));
     tower *= (1-mature*smoothstep(.81,.86,z))*(1-.25*column);
@@ -1851,12 +1862,12 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     // fine structure downwind and put most relief on the underside.
     float downwind = smoothstep(-.14,.18,dot(fan,wind));
     float3 streak = fan-.64*wind*dot(fan,wind);
-    float4 ice = noise3(streak*2.3 + seed.bra + up*z*.74);
+    float4 ice = noise3(streak*(2.3*cloudFrequency()) + seed.bra + up*z*(.74*cloudFrequency()));
     // Fray the outflow along the wind. Thin wisps modulate opacity
     // much more than the height of the anvil top.
     float fiber = (detail.a-.5)*.45 + (shape.g-.48)*.16;
     if (fine>0 && z>.53) {
-        float4 strands = noise3(streak*10.3+seed.bra+up*z*2.9+ice.abr*.32);
+        float4 strands = noise3(streak*(10.3*cloudFrequency())+seed.bra+up*z*(2.9*cloudFrequency())+ice.abr*.32);
         fiber += fine*smoothstep(.53,.68,z)*(strands.r-.5+.31*(strands.g-.48));
     }
     float feather = ice.r-.5+.38*(ice.g-.48)+.37*fiber;
@@ -1873,9 +1884,9 @@ float convection(float3 p, float h, float fine, inout Cell cell, float cone) {
     base -= .021*mature*(1-smoothstep(.18,.74,rim));
 #endif
     float fringeWidth = .044+.106*downwind;
-    float edgeIce = 1-smoothstep(.76-fringeWidth,1+fringeWidth,fringe);
+    float edgeIce = 1-cloudRamp(.76-fringeWidth,1+fringeWidth,fringe);
     float fade = .011+.013*downwind+.012*smoothstep(.44,1,fringe);
-    float slab = smoothstep(base-2*fade,base+fade,z)*(1-smoothstep(lid-fade,lid+.66*fade,z));
+    float slab = cloudRamp(base-2*fade,base+fade,z)*(1-cloudRamp(lid-fade,lid+.66*fade,z));
     float anvil = edgeIce*slab*lerp(1.15,.265,downwind)*saturate(.74+.81*feather+.56*fiber);
 #ifdef ASVC_REPLAY
     // Hold the ice fan back until the rising core actually reaches it.
@@ -1946,7 +1957,7 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     // Broad folds shape all lobes. Only erode the outer edge at
     // high frequency to avoid scattering detached tufts around it.
     // Scale spatial detail independently of the phase and cell placement.
-    float frequency=cumulusNoise.x>0 ? cumulusNoise.x : 1;
+    float frequency=cumulusNoise.x>0 ? cumulusNoise.x*cumulusNoise.w : 1;
     float3 uv=(low/(16900*style.x)*frequency+offset)*1.28;
     float4 n=noise3(uv);
     float4 m=noise3(uv*2.63+.067*n.bra);
@@ -1977,7 +1988,7 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
         float4 skin=noise3(uv*14.5+.10*l.bra);
         mass+=fine*(.19*(skin.g-.49)+.1*(skin.r-.50)-.015);
     }
-    float edge=max(cumulusNoise.y>0 ? cumulusNoise.y : .065,cone*2);
+    float edge=max(cumulusNoise.y>0 ? cumulusNoise.y*cumulusNoise.z : .065,cone*2);
     // Reuse the lobe depth and folds as a relief proxy for the orbital shell.
     float3 localSun=geographic(flightAdvectLow(sun.xyz));
     float2 lightDir=float2(dot(localSun,along),dot(localSun,cross(normal,along)));
@@ -1989,7 +2000,7 @@ float replayCumulus(float3 low, float3 offset, float z, float supply, float fine
     // Fade before crossing any square or diagonal cell face.
     float3 dist=abs(cell);
     float border=max(max(dist.x,max(dist.y,dist.z)),dot(dist,float3(2,2,2))/3);
-    return smoothstep(-edge,edge,mass)*smoothstep(.015,.12,z+.065*(n.a-.5))*
+    return (edge>0 ? smoothstep(-edge,edge,mass) : step(0,mass))*smoothstep(.015,.12,z+.065*(n.a-.5))*
         (1-smoothstep(.94,1.13,t))*(1-smoothstep(.409,.50,border))*(1.3+1.6*vigor);
 }
 
@@ -2052,7 +2063,7 @@ float organizedDensity(float3 low, float3 offset, float4 rows, float z, float su
     [branch] if (rows.z>0)
         support=lerp(support,openRim(normal,offset)-.35*(1-smoothstep(.04,.35,supply)),
                      rows.z/(rows.z+rows.w));
-    float3 uv=low/(29300*style.x)+offset;
+    float3 uv=low/(29300*style.x)*cloudFrequency()+offset;
     float4 n=noise3(uv);
     float4 m=noise3(uv*2.65+.065*n.abr);
     float mass=support+.61*(n.a-.5)+.68*(n.r-.5)+.65*(m.g-.48)
@@ -2063,8 +2074,8 @@ float organizedDensity(float3 low, float3 offset, float4 rows, float z, float su
     [branch] if (fine>0 && abs(mass)<.20)
         mass+=fine*.18*(noise3(uv*14.5+.10*l.bra).g-.49);
     relief=saturate(.21+.85*mass+.66*(m.b-.5)+.50*(l.g-.5));
-    float edge=max(.085,cone*2);
-    return smoothstep(-edge,edge,mass)*smoothstep(.02,.12,z+.07*(n.a-.5))
+    float edge=max(.085*cloudWidth(),cone*2);
+    return (edge>0 ? smoothstep(-edge,edge,mass) : step(0,mass))*smoothstep(.02,.12,z+.07*(n.a-.5))
          *(1-smoothstep(.80,1.05,z))*1.95;
 }
 
@@ -2155,7 +2166,7 @@ float bankCrown(float3 q, float3 pL, FlightWeather parcel, float4 n, float4 grou
         // Anchor the whole column at one radius. The eight primary cells
         // per noise tile give ~10 km spacing at Earth scale. Keep the
         // frequency fixed so weather transitions don't move the pattern.
-        float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x));
+        float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x)*cloudFrequency());
         float4 peaks = noise3(anchor*.35);
         // Lift the interior on a longer scale than the rolls. Fade out
         // before the exposed edge, preserving the original base and rim.
@@ -2230,7 +2241,7 @@ float3 bankEdge(float3 q, float3 pL, FlightWeather parcel, inout float4 n, float
     // exposed tops recede into the bank independently of base density.
     float edge = sheet*smoothstep(.32,.73,w.y)*(1-smoothstep(.52,.94,w.x));
     [branch] if (edge>0) {
-        float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x));
+        float3 anchor = q-normalize(pL)*((length(pL)-eye.w)/(16900*style.x)*cloudFrequency());
         float4 tufts = noise3(anchor*4.7+.18*(n.abr-.5));
         float folds = .72*(tufts.g-.5)+.47*(tufts.r-.48)+.30*(tufts.a-.5);
         float notch = 1-smoothstep(.12,.61,folds+.31);
@@ -2299,9 +2310,9 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #ifdef ASVC_EARTH
     if (hasWeather()) offset = earthOffset(up);
 #endif
-    float3 q = pL / (16900*style.x) + offset;
+    float3 q = pL / (16900*style.x) * cloudFrequency() + offset;
     if (hasMid) {
-        float3 qM = pM / (16900*style.x);
+        float3 qM = pM / (16900*style.x) * cloudFrequency();
 #ifdef ASVC_EARTH
         if (hasWeather()) qM += earthOffset(up);
 #endif
@@ -2337,8 +2348,8 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
 #endif
             wet += fine*((ripples.g-.48)*.14+(ripples.r-.5)*.085);
         }
-        tower = max(tower,.66*smoothstep(.54,.7,w.w)*smoothstep(0,.2,wet-.2*depth*depth)
-                    *(1-smoothstep(.55,1,depth))*smoothstep(.65,.79,h));
+        tower = max(tower,.66*smoothstep(.54,.7,w.w)*cloudRamp(0,.2,wet-.2*depth*depth)
+                    *(1-cloudRamp(.55,1,depth))*smoothstep(.65,.79,h));
     }
     if (!hasLow) return tower;
     h = hLow;
@@ -2433,7 +2444,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // Retreat progressively up the sides instead of clipping the bank
     // at a common horizontal contour. Keep the bottom quarter connected.
     float upperCut = bankScale.z*smoothstep(.18,.93,u);
-    float slab = (1-.79*upperCut)*smoothstep(0,.14,u)*(1-smoothstep(.64,1,u))*(.72+.48*group.a);
+    float slab = (1-.79*upperCut)*cloudRamp(0,.14,u)*(1-cloudRamp(.64,1,u))*(.72+.48*group.a);
     [branch] if (solid>=1) return max(tower,slab*bankWeight);
 #endif
     float taper = smoothstep(bottom,bottom+.083,h)*(1-smoothstep(crown*lerp(.33,.68,w.y),crown,h));
@@ -2527,7 +2538,7 @@ float sampleDensity(float3 p, float h, FlightWeather parcel, float fine, inout C
     // keeping humid overcast decks soft, completely independent of camera distance.
     float dryAir = 1-smoothstep(.76,.92,w.x);
     float edgeSharpness = max(crisp,.68*rim);
-    float bank = smoothstep(lerp(lerp(.018,.038,dryAir),.063,edgeSharpness),
+    float bank = cloudRamp(lerp(lerp(.018,.038,dryAir),.063,edgeSharpness),
                             lerp(lerp(.145,.112,dryAir),.082,edgeSharpness),mass);
     if (cone>0) bank = smoothstep(.075-3*cone,.075+3*cone,mass);
     float cloudMass = bank*(.035+.965*support)*(1+.28*dryAir*(1-crisp*crisp)+5.3*crisp*crisp)*taper*saturate(w.x*3);
@@ -2964,7 +2975,7 @@ float3 lighting(float3 p, float h, FlightWeather w, float mu, float distance, fl
     // condensation surface and the smaller billows underneath it.
     [branch] if (eye.w==600000 && hasWeather() && h<.24 && tau>1 && elev>.045 && geomDist<32000) {
         float3 low=flightAdvectLow(p);
-        float3 q=low/(16900*style.x)+earthOffset(normalize(p));
+        float3 q=low/(16900*style.x)*cloudFrequency()+earthOffset(normalize(p));
         float4 n,group;
         float stem,organized,quiet;
         bankFields(q,low,h-w[0].z,w[0],n,group,stem,organized,quiet);
@@ -3019,15 +3030,15 @@ float iceMask(float3 n, float3 curled) {
         return ice;
     }
 #endif
-    float3 q = curled*(eye.w/(380000*weatherScale()));
+    float3 q = curled*(eye.w/(380000*weatherScale()))*cloudFrequency();
     float4 curl = noise3(q+.12);
     q += (curl.rba-.5)*.12;
-    float mask = smoothstep(.49,.83,noise3(q).b);
+    float mask = cloudRamp(.49,.83,noise3(q).b);
     // Break up latitude-aligned streaks and fade the nearly edge-on sheet.
-    q += .065*(noise3(n*(eye.w/(91000*style.x))).arb-.5);
+    q += .065*(noise3(n*(eye.w/(91000*style.x))*cloudFrequency()).arb-.5);
     q.y *= 1.9;
     float streak = noise3(q*3.1).a*.68 + noise3(q*9.7).r*.32;
-    return mask*smoothstep(.31,.79,streak)*.42;
+    return mask*cloudRamp(.31,.79,streak)*.42;
 }
 
 // Thin ice veil above the liquid layer. Elongate across lines of latitude.
@@ -3163,9 +3174,9 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
 #endif
     float3 a = normalize(cross(n,abs(n.y)<.9 ? float3(0,1,0) : float3(1,0,0)));
     float3 b = cross(n,a);
-    float3 q = fronts(n)*(eye.w/(88000*weatherScale()));
+    float3 q = fronts(n)*(eye.w/(88000*weatherScale()))*cloudFrequency();
     // Break up stretched bands with detail in the unwarped body frame.
-    float4 broken = noise3(n*(eye.w/(72000*style.x)));
+    float4 broken = noise3(n*(eye.w/(72000*style.x))*cloudFrequency());
     q += (broken.abr-.5)*.09;
     float gaps = (broken.r-.5)*.45 + (broken.g-.5)*.40;
     float4 w = weather(p)[0];
@@ -3175,7 +3186,7 @@ float4 distantDeck(float3 p,float3 d,float footprint) {
         float4 fold = noise3(x);
         float grain = noise3(x*3.75 + fold.bga*.19).r;
         float fieldValue = w.x + .10*w.y*smoothstep(.16,.55,w.x) + gaps + .43*(fold.b-.5) + .23*(fold.r-.5) + .25*(grain-.5);
-        sum += smoothstep(.235,.85,fieldValue);
+        sum += cloudRamp(.235,.85,fieldValue);
     }
     float coverage = sum/9;
     float tau = coverage*coverage*layer.w*(layer.y-layer.x)*.34;
@@ -3297,15 +3308,15 @@ float4 BakeWeather(Raster r) : SV_Target {
 #endif
     float3 curled = frontsAt(n,orbit.z);
     float4 w = weatherAt(n,curled,orbit.z);
-    float3 q = curled*(eye.w/(88000*weatherScale()));
-    float4 broken = noise3(n*(eye.w/(72000*style.x)));
+    float3 q = curled*(eye.w/(88000*weatherScale()))*cloudFrequency();
+    float4 broken = noise3(n*(eye.w/(72000*style.x))*cloudFrequency());
     q += (broken.abr-.5)*.09;
     float4 fold = noise3(q);
     float grain = noise3(q*3.75+fold.bga*.19).r;
     float mass = w.x+.10*w.y*smoothstep(.16,.55,w.x)
                + dot(broken.rg-.5,float2(.45,.40))
                + dot(fold.br-.5,float2(.43,.23))+.25*(grain-.5);
-    return float4(w.xy,smoothstep(.235,.85,mass),iceMask(n,curled));
+    return float4(w.xy,cloudRamp(.235,.85,mass),iceMask(n,curled));
 }
 
 float4 hemisphere(float3 n,float pole,float mip) {
@@ -3336,7 +3347,8 @@ float4 atlas(float3 n,float footprint) {
 float4 earthTile(float3 p,float3 weights,float pitch) {
     // Reject sub-cell fragments in the masks before opacity and
     // lighting. Keep the same spatial filter for sun and camera rays.
-    float mip = max(.35,log2(max(.001,pitch*512)));
+    p *= cloudFrequency();
+    float mip = max(.35,log2(max(.001,pitch*cloudFrequency()*512)));
     float2 aspect = float2(.5,1);
     return orbitalDetail.SampleLevel(wrapLinear,p.yz*aspect,mip)*weights.x
          + orbitalDetail.SampleLevel(wrapLinear,p.zx*aspect,mip)*weights.y
@@ -3364,7 +3376,7 @@ float2 earthBank(float3 n,float4 w,float footprint,float farWeight,float mid) {
     float pattern = lerp(mask.r,mask.g,mid);
     float contrast = .075*base+1.97*base*(1-base);
     float mass = base+contrast*pattern;
-    float nearCover = smoothstep(.17,.85,mass);
+    float nearCover = cloudRamp(.17,.85,mass);
     float coverage = lerp(nearCover,saturate(mass),farWeight);
     // Suppress faint detached flecks without widening dense edges.
     coverage *= smoothstep(.025,.21,coverage);
@@ -3384,7 +3396,7 @@ float2 bankProfile(float3 n,float footprint,float farWeight,float mid) {
 #endif
     [branch] if (farWeight>=1) return w.bb;
     float3 flow = float3(sin(style.z*5),cos(style.z*5),sin(style.z*3));
-    float3 q = n*((eye.w+lerp(layer.x,layer.y,.33))/(16900*style.x)-.028*w.x)+.019*flow;
+    float3 q = n*((eye.w+lerp(layer.x,layer.y,.33))/(16900*style.x)*cloudFrequency()-.028*w.x)+.019*flow;
     // Break the repeating 3D tile on the broad, nearly planar centre
     // of the globe. Keep the low-orbit camera aligned with flight.
     float regional = smoothstep(450,1900,footprint/style.x);
@@ -3401,7 +3413,7 @@ float2 bankProfile(float3 n,float footprint,float farWeight,float mid) {
                + w.y*(.14+.18*(.5-detail.r))*smoothstep(.16,.55,w.x);
     float4 fold = noise3((q+(group.abr-.5)*.039+(lobe.abr-.5)*.019)*2.15);
     mass += .21*(fold.g-.49)*(1-smoothstep(260,1250,footprint/style.x));
-    float coverage = smoothstep(-.12,.22,mass)*smoothstep(.04,.28,w.x);
+    float coverage = cloudRamp(-.12,.22,mass)*smoothstep(.04,.28,w.x);
     return lerp(coverage,w.b,lerp(.32*regional,1,farWeight)).xx;
 }
 
@@ -3472,14 +3484,14 @@ float3 orbitalLow(float3 n, float3 dir, float shell, float footprint, float deta
     [branch] if (deck>0) {
         // The sheet lives in the body frame. Use the flight slab in
         // humid interiors and the erodible bank along its dry margins.
-        float3 q = advected/(16900*style.x)+offset;
+        float3 q = advected/(16900*style.x)*cloudFrequency()+offset;
         float4 lobe, group;
         float stem, organized, quiet;
         bankFields(q,advected,.32*w[1].x,w[0],lobe,group,stem,organized,quiet);
         float3 bankScale = bankEdge(q,advected,w,lobe,group,organized,quiet);
         float solid = bankClosure(w,lobe,group);
         float mass = bankMass(w[0],lobe,group,organized,quiet);
-        float column = lerp(smoothstep(.06,.25,mass),.72+.48*group.a,solid);
+        float column = lerp(cloudRamp(.06,.25,mass),.72+.48*group.a,solid);
         float height = bankCrown(q,advected,w,lobe,group)/max(.001,w[1].x);
         // Use the same narrowing of the stable sheet as the march
         // (.18 from below and .57 from above).

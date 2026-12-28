@@ -42,7 +42,7 @@ float density(float3 p,out int owner) {
     float3 rnd=randoms.xyz;
     float vigor=traits.x,width=traits.y;
     float4 pick=float4(0,0,traits.z/21.7,0);
-    float4 cumulusNoise=float4(randoms.w/.093,detail.w,0,0);
+    float4 cumulusNoise=float4(randoms.w/.093,detail.w,1,1);
     float3 low=p*16900*.093/1.28, offset=phase.xyz/1.28;
     float4 style=1;
     float warp=detail.x,folds=detail.y,fine=detail.z,cone=0;

@@ -14,6 +14,13 @@ Launch `tools/cloud_lab/CloudLab.exe` directly from the checkout. Keep `CloudGpu
 
 Open **ASVC → CLOUD**. Move a slider or type a value, then choose **Apply (Reload)**. **Discard edits** restores the last applied settings. The CLOUD section shares pending edits with Quality, Appearance and the active planet section.
 
+The first two sliders apply to all cloud types on both planets. Both accept 0 to 10 and default to 1.0. Apply reloads them during flight.
+
+- **Edge width scale** (`edgeWidthScale`) multiplies each density transition's width around its original midpoint. Zero gives a hard threshold where sampling filters permit it. Values above 1 soften edges.
+- **Frequency scale** (`frequencyScale`) multiplies the spatial frequency of cloud detail. At 2 the features are half as wide. Zero removes spatial variation from the scaled noise coordinates. Weather and cell placement remain independent.
+
+The next two sliders set replay cumulus values before scaling.
+
 - **Noise frequency** ranges from 0.001 to 0.5. The default 0.093 keeps the original spatial scale. Doubling it to 0.186 halves the spacing of the noise features without changing the placement of cloud cells.
 - **Edge width** ranges from 0.001 to 0.3. Increasing the default 0.065 softens the boundary. Distant samples still enforce a minimum width based on their footprint.
 

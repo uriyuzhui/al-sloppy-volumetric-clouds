@@ -26,8 +26,8 @@ def shader():
     # random traits explicitly, keeping the game's crown and erosion math.
     body = source[source.index('    float3 a=float3(xy,t);', start):
                   source.index('    // Reuse the lobe depth', start)]
-    fade = source[source.index('    return smoothstep(-edge,edge,mass)', start):
-                  source.index('\n}', source.index('    return smoothstep(-edge,edge,mass)', start))]
+    end = source.index('\n}', start)
+    fade = source[source.rindex('    return ', start, end):end]
     edits = [
         ('a+=float3', 'a+=warp*(float3'),
         ('.11*(m.gbr-.5);', '.11*(m.gbr-.5));'),

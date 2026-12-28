@@ -576,6 +576,9 @@ namespace asvc
         void DrawClouds()
         {
             string planet=rss ? "EARTH/" : "KERBIN/";
+            GUILayout.Label("All cloud types   /   All planets");
+            CloudControl("Edge width scale","CLOUDS/edgeWidthScale",0,10,"0.00");
+            CloudControl("Frequency scale","CLOUDS/frequencyScale",0,10,"0.00");
             GUILayout.Label("Cumulus noise   /   All planets");
             CloudControl("Noise frequency","CLOUDS/noiseFrequency",.001f,.5f,"0.000");
             CloudControl("Edge width","CLOUDS/edgeWidth",.001f,.3f,"0.000");

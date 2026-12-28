@@ -218,11 +218,11 @@ namespace asvc
         internal readonly bool reducePausedRendering, menuClouds, horizonScattering, depthAwareExhaust;
         internal readonly int stage, sunlightProbes;
 
-        // Pair order matches the final four registers of the shader's Frame buffer.
+        // Pair order matches the shader's four orbital filter registers.
         static readonly string[] OrbitPairs = { "cloud30","cloud30Far","cloud84","lighting30",
                                                "lighting84","relief","shadow","lowShadow" };
-        // The optional last pair follows the 16 legacy orbital filter edges.
-        internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2+2];
+        // The 16 orbital edges are followed by cumulus frequency and width, then global width and frequency scales.
+        internal readonly float[] orbitDetail=new float[OrbitPairs.Length*2+4];
         readonly int[] warpDivisors=new int[6];
 
         internal int WarpDivisor(float rate)
@@ -303,6 +303,8 @@ namespace asvc
             }
             orbitDetail[16]=Read(data,"CLOUDS/noiseFrequency",.001f,.5f);
             orbitDetail[17]=Read(data,"CLOUDS/edgeWidth",.001f,.3f);
+            orbitDetail[18]=Read(data,"CLOUDS/edgeWidthScale",0,10);
+            orbitDetail[19]=Read(data,"CLOUDS/frequencyScale",0,10);
             int sparse=Int(data,"EXPERIMENTAL/sparseCumulus",0,1);
             int sun=Int(data,"EXPERIMENTAL/distantSunProbes",0,15);
             int cutoff=Int(data,"EXPERIMENTAL/weakLayerCut",0,3);
