@@ -27,6 +27,10 @@ shader_cache/
 *.dxbc
 /GameData/AlSloppyVolumetricClouds/PluginData/asvc.shaders
 
+# Prebuilt Cloud Lab
+!/tools/cloud_lab/CloudLab.exe
+!/tools/cloud_lab/CloudGpu.dll
+
 # Installable ASVC release files only
 !/GameData/AlSloppyVolumetricClouds/Plugins/asvc.dll
 !/GameData/AlSloppyVolumetricClouds/PluginData/asvc64.d3d11

@@ -11,8 +11,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 import build
 
-OUT = HERE.parent / 'CloudLab'
-
 
 def flight_defaults():
     cfg = (build.SOURCE/'settings.cfg.default').read_text()
@@ -55,7 +53,7 @@ def shader():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=Path, default=OUT, help='alternate output while Cloud Lab is open')
+    parser.add_argument('--out', type=Path, default=HERE, help='alternate output while Cloud Lab is open')
     OUT = parser.parse_args().out
     OUT.mkdir(parents=True, exist_ok=True)
     work = build.CACHE / 'cloud-lab-build'

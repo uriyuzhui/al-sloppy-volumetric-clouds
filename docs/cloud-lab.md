@@ -1,6 +1,6 @@
 # Cloud Lab
 
-Run `python tools/cloud_lab/build_lab.py` from the repo with the same Zig setup as build.py. Launch `tools/CloudLab/CloudLab.exe` with CloudGpu.dll beside it. The executable embeds the generated shader and the shipped noise volume. Rebuild after editing either. Use `--out .build/cloud-lab-next` for a side-by-side build if the current executable is in use. The tool uses Windows x64, .NET Framework and D3D11 feature level 11. It falls back to WARP if hardware creation fails.
+Launch `tools/cloud_lab/CloudLab.exe` directly from the checkout. Keep `CloudGpu.dll` beside it. Both binaries are included in the repo. The executable embeds the generated shader and the shipped noise volume. After editing either, rebuild in place with `python tools/cloud_lab/build_lab.py` using the same Zig setup as build.py. Use `--out .build/cloud-lab-next` for a side-by-side build if the current executable is in use. The tool uses Windows x64, .NET Framework and D3D11 feature level 11. It falls back to WARP if hardware creation fails.
 
 ## Inspect a shape
 
@@ -12,10 +12,10 @@ Run `python tools/cloud_lab/build_lab.py` from the repo with the same Zig setup 
 
 ## In-game controls
 
-Open **ASVC → Clouds**. Move a slider or type a value, then choose **Apply (Reload)**. **Discard edits** restores the last applied settings. The Clouds section shares pending edits with Quality, Appearance and the active planet section.
+Open **ASVC → CLOUD**. Move a slider or type a value, then choose **Apply (Reload)**. **Discard edits** restores the last applied settings. The CLOUD section shares pending edits with Quality, Appearance and the active planet section.
 
 - **Noise frequency** ranges from 0.001 to 0.5. The default 0.093 keeps the original spatial scale. Doubling it to 0.186 halves the spacing of the noise features without changing the placement of cloud cells.
-- **Edge width** ranges from 0.001 to 0.3. Increasing the default 0.065 softens the boundary. Distant samples still enforce a minimum width based on their footprint.
+- **Edge width** ranges from 0.001 to 0.3. Increasing the default 0.02 softens the boundary. Distant samples still enforce a minimum width based on their footprint.
 
 Both values apply to replay cumulus for Kerbin and Earth. The lab and game share those controls but use different coordinate frames and lighting. The game does not load .cloud scenes.
 
@@ -29,7 +29,7 @@ The render size is the internal image. Display size is the image after scaling t
 
 The builder extracts the inner replayCumulus calculation and noise3 from asvc.hlsl. It inserts lobe transforms and adjustable amplitudes in the extracted copy. The viewer supplies synthetic cell traits, normalized coordinates, a fixed noise frame and zero cell border distance. It omits weather, cell selection, neighboring cells, temporal reconstruction and atmosphere. The orthographic preview uses a separate direct light march. Compare morphology here and validate lighting and performance in the full renderer.
 
-Run `tools/CloudLab/CloudLab.exe --test .build/runs/cloud-lab/check | Out-Null` in PowerShell to wait for the two-size window smoke test and the rendering fixtures. Append --warp before the pipe to force software rendering. Check the exit code and inspect the PNGs. A failure writes a sibling .log. Times include CPU readback.
+Run `tools/cloud_lab/CloudLab.exe --test .build/runs/cloud-lab/check | Out-Null` in PowerShell to wait for the two-size window smoke test and the rendering fixtures. Append --warp before the pipe to force software rendering. Check the exit code and inspect the PNGs. A failure writes a sibling .log. Times include CPU readback.
 
 ## Camera sampling
 
