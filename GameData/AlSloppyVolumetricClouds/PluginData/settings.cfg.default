@@ -112,6 +112,10 @@ ASVC
         // Weather offset in degrees east (-180 to 180).
         weatherOffsetLongitude = 174
 
+        // Stock Kerbin forward flight only. Sample clouds at each supported
+        // exhaust particle (1) or use the legacy 512 m draw order (0).
+        depthAwareExhaust = 1
+
         // Cloud size (0.1-10) and light absorption (0-0.02).
         cloudScale = 1
         extinction = 0.0026

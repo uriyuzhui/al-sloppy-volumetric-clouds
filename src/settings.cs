@@ -215,7 +215,7 @@ namespace asvc
         internal readonly float divisor, mapDivisor, steps, cameraTermination, extinction, shadows, scale, flip, diagnostics;
         internal readonly float haze, shafts, shine, replayLow, replayMid, replayHigh, weatherLongitude, replaySpeed;
         internal readonly float horizonFade, lowAltitudeOpticalDepth, overcastClosure;
-        internal readonly bool reducePausedRendering, menuClouds, horizonScattering;
+        internal readonly bool reducePausedRendering, menuClouds, horizonScattering, depthAwareExhaust;
         internal readonly int stage, sunlightProbes;
 
         // Pair order matches the final four registers of the shader's Frame buffer.
@@ -281,6 +281,7 @@ namespace asvc
             replayHigh=Read(data,planet+"cloudHighAltitude",102,50000);
             if (!(replayLow<replayMid && replayMid<replayHigh))
                 throw new FormatException("Expected cloudLowAltitude < cloudMidAltitude < cloudHighAltitude");
+            depthAwareExhaust=!earth && Int(data,"KERBIN/depthAwareExhaust",0,1)==1;
             weatherLongitude=Read(data,planet+"weatherOffsetLongitude",-180,180);
             replaySpeed=Read(data,"WEATHER/weatherSpeed",0,100);
             overcastClosure=Read(data,"APPEARANCE/overcastClosure",0,1);
