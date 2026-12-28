@@ -1502,9 +1502,14 @@ struct Renderer {
                 bool gentle=turn2<.0004f;
                 stride=age>=6 && p.orbit[0]==0 && travel2<three*three && gentle ? 3 : 2;
             }
-            // Keep the full 16-frame cycle for settled shots only.
-            if (stride==3 && !paused && age>=12 && rw>=1280 && rh>=720 &&
-                travel2<2.25f && turn2<.000004f) stride=4;
+            // A settled Kerbin handoff draws both volume and shells on the
+            // same grid. Refresh it in nine phases, keeping the 16-phase
+            // cycle exclusive to settled volume views.
+            if (age>=12 && rw>=1280 && rh>=720 && travel2<2.25f && turn2<.000004f) {
+                if (stride==3 && !paused) stride=4;
+                else if (stride==2 && p.orbit[0]>0 && fixedLens && p.style[1]<=32 &&
+                         request && earth->replayV2 && eye[3]==600000.f) stride=3;
+            }
         }
         // The cost of tracing every ray during a spin can itself enlarge
         // the next camera step. Decouple the sampling grid from history
