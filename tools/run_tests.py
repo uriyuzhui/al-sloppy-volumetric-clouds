@@ -379,7 +379,7 @@ def main() -> int:
         regression('foreground-trails', closed)
         if annual:
             regression('pad-stripes', snap)
-            for case in ('low-map', 'zoom-continuity', 'zoom-grain', 'horizon-gaps',
+            for case in ('low-map', 'zoom-continuity', 'zoom-pullback', 'zoom-grain', 'horizon-gaps',
                          'horizon-descent', 'bank-shadow'):
                 regression(case, snap)
             # Preserve all three acceleration and recovery tests at full mask resolution.

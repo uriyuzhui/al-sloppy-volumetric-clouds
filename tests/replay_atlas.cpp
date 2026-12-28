@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
     bool zoomGrain = false, bankShadow = false, padStripes = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
-    bool zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
+    bool zoomPullback = false, zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
     bool singleCu = false, cuField = false, cuReplay = false, cuClimb = false, cuDrift = false, software = false;
     uint32_t cuSeed=0;
@@ -455,6 +455,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--pad-stripes")) { morphology = kerbin = padStripes = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--foreground-trails")) { morphology = foregroundTrails = true; }
+        else if (!strcmp(argv[ai], "--zoom-pullback")) { morphology = zoomPullback = true; }
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
         else if (!strcmp(argv[ai], "--zoom-grain")) { morphology = zoomGrain = true; }
         else if (!strcmp(argv[ai], "--bank-shadow")) { morphology = bankShadow = true; }
@@ -1123,6 +1124,51 @@ int main(int argc, char** argv) {
             free(src); free(snap); free(shader); free(noise);
             // A flat or excessively blurred bank must not pass on stability alone.
             EXPECT(bright>count/10 && texture>4.0 && rms<2.1);
+            return 0;
+        }
+        if (zoomPullback) {
+            // Cape sunrise, fixed 60 degree lens. Crop the sky at 1440p
+            // pixel pitch and reverse direction every eight frames.
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=2560, h=512, rows=16, cols=196, area=12*4;
+            const float bg[]={.96f,.82f,.53f,1};
+            ut=391457;
+            y=.57735027f*h/1440; x=y*w/h;
+            int prev[rows][cols]={}, last[rows][cols]={};
+            double flicker=0, detail=0;
+            snprintf(out,sizeof out,"%s/pullback.rgba",outDir);
+            for (int i=-1;i<32;i++) {
+                float dist=i<0 ? 0 : 300.f*(8-abs(i%16-8));
+                Params p=pose(420+.028f*dist,7,103);
+                p.camera[1]=-dist*cosf(103*.017453293f);
+                p.camera[2]=-dist*sinf(103*.017453293f);
+                p.style[1]=32; p.options[0]=2;
+                p.effects[2]=8; p.effects[3]=.03f;
+                p.style[2]=-10.61f; p.layer[2]=-1.6f;
+                p.sun[0]=.067f; p.sun[1]=-.47f; p.sun[2]=.8801f;
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,i<0 ? 80 : 0,out,&ms,bg));
+                if (i<0) continue;
+                if (i>0) EXPECT(renderer.previous.orbit[2]==2 && renderer.age>1);
+                auto pixels=(unsigned char*)loadFile(out);
+                // Pool red over three compact cells. Compare the middle
+                // frame to its neighbours and guard against blurring away
+                // the bank by checking vertical contrast at the same scale.
+                for (int v=0;v<rows;v++) for (int u=0;u<cols;u++) {
+                    int red=0;
+                    for (int j=0;j<4;j++) for (int k=0;k<12;k++)
+                        red+=pixels[4*((344+4*v+j)*w+104+12*u+k)];
+                    if (i>=2) flicker+=abs(2*last[v][u]-prev[v][u]-red);
+                    if (v) detail+=abs(red-last[v-1][u]);
+                    prev[v][u]=last[v][u];
+                    last[v][u]=red;
+                }
+                free(pixels);
+            }
+            flicker/=2*area*30*cols*rows;
+            detail/=area*32*cols*(rows-1);
+            printf("Cape pullback flicker %.3f, vertical contrast %.3f / 255\n",flicker,detail);
+            free(src); free(snap); free(shader); free(noise);
+            EXPECT(flicker<1.1 && detail>8);
             return 0;
         }
         if (zoomContinuity) {
