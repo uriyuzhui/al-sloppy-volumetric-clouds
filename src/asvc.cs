@@ -1141,12 +1141,13 @@ namespace asvc
             float flip = profile.flip;
             if (flip == 0)
             {
-                // Stock forward maps also render into an inverted MSAA target.
-                // ScaledSpace has its own AA state, independent of Camera 00.
-                bool stockMapMSAA = scaled && !rss && cam.allowMSAA && QualitySettings.antiAliasing > 1;
+                // KSC can switch MSAA on the same Camera 00. Like ScaledSpace,
+                // it follows the current target orientation on every draw.
+                bool stockInvertedNow = !rss && (stockFlight ? stockInverted :
+                    cam.allowMSAA && QualitySettings.antiAliasing > 1);
                 bool inverted = cam.actualRenderingPath == RenderingPath.DeferredShading ||
                     (cam.actualRenderingPath == RenderingPath.Forward &&
-                     ((stockFlight && stockInverted) || stockMapMSAA || (scaled && mapHook!=null)));
+                     (stockInvertedNow || (scaled && mapHook!=null)));
                 flip = inverted ? -1 : 1;
             }
             Put(8, (basis * t.up) * (tan * flip), far * units);
