@@ -378,6 +378,7 @@ def main() -> int:
         closed = write_scene('closed', CASES['closed'], output_dir=out_dir)
         regression('foreground-trails', closed)
         if annual:
+            regression('pad-stripes', snap)
             for case in ('low-map', 'zoom-continuity', 'zoom-grain', 'horizon-gaps',
                          'horizon-descent', 'bank-shadow'):
                 regression(case, snap)

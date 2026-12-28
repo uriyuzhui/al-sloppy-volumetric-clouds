@@ -114,6 +114,7 @@ and `suite_status.txt`. Use `--keep-captures` for the original frames.
 | Case | What it checks |
 |---|---|
 | foreground-trails | Moving foreground objects against a synthetic closed cloud deck |
+| pad-stripes | Kerbin launchpad wisp, zoom and approach at 32 steps against 256-step opacity |
 | low-map | Sky and underground leaks, with cloud and shadow controls |
 | zoom-continuity, horizon-gaps | Low flight at 32 steps against matched 160-step strips |
 | zoom-grain | Shimmer and retained detail at the same pose |
