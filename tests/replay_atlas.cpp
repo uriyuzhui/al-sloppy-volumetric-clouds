@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
-    bool zoomGrain = false, bankShadow = false;
+    bool zoomGrain = false, bankShadow = false, padStripes = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
     bool zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
@@ -452,6 +452,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[ai], "--atlas-only")) { atlasOnly = true; }
         else if (!strcmp(argv[ai], "--soft-mix")) { softMix = true; }
         else if (!strcmp(argv[ai], "--kerbin")) { kerbin = true; }
+        else if (!strcmp(argv[ai], "--pad-stripes")) { morphology = kerbin = padStripes = true; }
         else if (!strcmp(argv[ai], "--morphology")) { morphology = true; }
         else if (!strcmp(argv[ai], "--foreground-trails")) { morphology = foregroundTrails = true; }
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
@@ -754,6 +755,68 @@ int main(int argc, char** argv) {
             }
             return p;
         };
+        if (padStripes) {
+            // Kerbin Y1D1. Inspect the same thin wisp at two focal lengths
+            // and after approaching it from the KSC pad. Use raw opacity
+            // so neither history nor a dim light can conceal missed rays.
+            constexpr int w=224, h=112;
+            struct View { float alt, yaw, pitch, back, focal; int left, top, width, height; };
+            const View views[]={
+                {125,52,9,60,1680,128,22,48,43},
+                {125,53.34f,9.5f,60,4000,64,10,96,80},
+                {1005,52,9,-5550,640,136,1,60,39}
+            };
+            // No orbital compositing or atlas updates inside the pad fixture.
+            profilePass=ProfilePass::FlightOnly;
+            for (const auto& v:views) {
+                x=.5f*w/v.focal; y=.5f*h/v.focal;
+                Params p=pose(v.alt,v.pitch,v.yaw);
+                p.options[0]=1; p.style[3]=1; p.layer[2]=-1;
+                p.effects[2]=8; p.effects[3]=.03f; p.style[2]=-12.61f;
+                geoBasis(-74.55763f,-.09724f,axes,eyeDir);
+                for (int j=1;j<3;j++) p.camera[j]-=v.back*p.forward[j];
+                float* vectors[]={p.camera,p.forward,p.right,p.up,p.sun};
+                for (auto a:vectors) {
+                    float b[3]={};
+                    for (int i=0;i<3;i++) for (int j=0;j<3;j++) b[i]+=a[j]*axes[i*4+j];
+                    memcpy(a,b,sizeof b);
+                }
+                geoBasis(174,0,axes,eyeDir);
+                unsigned char* frames[2];
+                for (int j=0;j<2;j++) {
+                    p.style[1]=j ? 256.f : 32.f;
+                    renderer.resetHistory();
+                    snprintf(out,sizeof out,"%s/pad_%d_%d.rgba",outDir,int(v.focal),int(p.style[1]));
+                    EXPECT(H.renderToFileAt(w,h,p,axes,0,0,out));
+                    frames[j]=(unsigned char*)loadFile(out);
+                }
+                // Compare four-row changes averaged across twelve columns.
+                // Require a visible reference and limit individual errors too
+                // so removing the wisp or replacing bars with noise fails.
+                double band=0, error=0, ref=0;
+                for (int j=v.top;j<v.top+v.height;j++) for (int i=v.left;i<v.left+v.width;i+=12) {
+                    int delta=0;
+                    for (int k=4*(w*j+i);k<4*(w*j+i+12);k+=4) {
+                        int diff=frames[0][k]-frames[1][k];
+                        ref+=frames[1][k];
+                        error+=abs(diff);
+                        if (j+4<v.top+v.height) {
+                            int next=k+4*w*4;
+                            delta+=diff-(frames[0][next]-frames[1][next]);
+                        }
+                    }
+                    band+=delta*delta;
+                }
+                free(frames[0]); free(frames[1]);
+                band=sqrt(band/(12*v.width*(v.height-4)));
+                ref/=v.width*v.height;
+                error/=v.width*v.height;
+                printf("Pad %.0f px opacity %.2f, MAE %.2f, stripe RMS %.2f / 255\n",v.focal,ref,error,band);
+                EXPECT(ref>90 && ref<225 && error<35 && band<22);
+            }
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
         if (bankShadow) {
             // Cape, screenshot 445. A weak bank above the water has a separate
             // footprint from the dense shadow to its right. Keep both controls.
