@@ -4844,10 +4844,26 @@ Result Accumulate(Raster r) {
             o.guide.z=t;
         }
     }
+    bool reuseRange = sparse;
+#ifdef ASVC_REPLAY
+    // Low RSS chase-camera zooms move the eye along the view axis.
+    // A thin bank can miss a whole phase of the 2x2 grid. Retain its
+    // range for reprojection, without relaxing the scene depth tests.
+    float bankMotion = 0;
+    if (orbit.z==2 && eye.w>6300000 && height<2000 && style.y<64 && guide.x>30000) {
+        float3 travel = eye.xyz-oldEye.xyz;
+        float axial = abs(dot(travel,look.xyz));
+        float slope = abs(dot(normalize(eye.xyz),rayAt(r.uv)));
+        bankMotion = smoothstep(30,100,axial)*smoothstep(.94,.99,axial/max(1,length(travel)))
+                   * (1-smoothstep(1000,2000,height))*(1-smoothstep(32,64,style.y))
+                   * (1-smoothstep(.06,.14,slope))*(1-smoothstep(4,28,flightDelta.w));
+        reuseRange = reuseRange || bankMotion>0;
+    }
+#endif
     // For a sparse sky ray with no nearby cloud, fall back to the
     // previous range as a reprojection estimate.
     if (guide.z<=0) {
-        if (sparse && (nearest>=1e10 || nearest*dot(rayAt(r.uv),look.xyz)>guide.x)) {
+        if (reuseRange && (nearest>=1e10 || nearest*dot(rayAt(r.uv),look.xyz)>guide.x)) {
             float last = ranges.Load(int3(pixel,0)).z;
             if (last<=0) return o;
             nearest = last;
@@ -4926,6 +4942,7 @@ Result Accumulate(Raster r) {
     // Keep light damping on pure rotation so cubic sharpening cannot ring.
     float trust = orbit.z>=2 ? (1-smoothstep(.25,2.5,parallax))*(1-.15*smoothstep(.05,.5,motion)) : 0;
 #ifdef ASVC_REPLAY
+    trust = max(trust,bankMotion*smoothstep(20000,50000,guide.z)*confidence);
     if (flightDelta.w>2.0)
         trust *= 1-smoothstep(4.0, 28.0, flightDelta.w);
 #endif
@@ -4953,10 +4970,15 @@ Result Accumulate(Raster r) {
     // Translation along a ray preserves its projection. Estimate
     // how many trace pixels a depth error could move it sideways instead.
     // Keep the original range update so old depth cannot reinforce itself.
-    if (smoothing>0 && distant) {
+    if ((smoothing>0 || bankMotion>0) && distant) {
         float3 ray = rayAt(r.uv);
         float transverse = length(cross(ray,shift))*size.y/max(1,2*forward*length(oldDy.xyz));
         float uncertainty = transverse*max(spread,mismatch);
+        // Axial travel can be large even when the projected bank
+        // barely moves. Prefer history only for well-aligned distant hits.
+        float stable = bankMotion*smoothstep(8000,25000,guide.z)
+                     * (1-smoothstep(.75,3.5,uncertainty));
+        weight = max(weight,stable*(fresh ? .85 : .93));
         float4 change = abs(current-prior);
         float disagreement = max(max(change.r,change.g),max(change.b,change.a));
         // Avoid increasing history weight for conflicting colours or
