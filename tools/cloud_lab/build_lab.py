@@ -3,6 +3,7 @@ from pathlib import Path
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -10,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 import build
 
-OUT = build.CACHE / 'cloud-lab'
+OUT = HERE.parent / 'CloudLab'
 
 
 def flight_defaults():
@@ -21,7 +22,7 @@ def flight_defaults():
 
 
 def shader():
-    source = (build.SOURCE / 'asvc.hlsl').read_text()
+    source = (build.SOURCE / 'asvc.hlsl').read_text(encoding='utf-8')
     start = source.index('float replayCumulus(')
     # Start inside one occupied cell. Supply normalized coordinates and the
     # random traits explicitly, keeping the game's crown and erosion math.
@@ -42,8 +43,9 @@ def shader():
             raise ValueError('Review replayCumulus instrumentation at ' + old)
         body = body.replace(old, new)
     declarations = '\n'.join(line for line in source.splitlines() if line.startswith(
-        ('Texture3D<float4> field ', 'SamplerState wrapLinear ', 'float4 noise3(')))
-    sampling = (HERE/'sampling.hlsli').read_text()
+        ('Texture3D<float4> field ', 'Texture2D<float2> blueNoise ', 'SamplerState wrapLinear ', 'float4 noise3(')))
+    start = source.index('float cameraPhase(')
+    sampling = source[start:source.index('\n}', start) + 2]
     lab = (HERE/'lab.hlsl').read_text().replace('/* replay */', body + fade)
     settings = flight_defaults()
     defines = ('#define SUN_PROBES {sunlightProbes}\n'
@@ -56,14 +58,18 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, default=OUT, help='alternate output while Cloud Lab is open')
     OUT = parser.parse_args().out
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT/'density.hlsl').write_text(shader(), encoding='utf-8')
+    work = build.CACHE / 'cloud-lab-build'
+    work.mkdir(exist_ok=True)
+    (work/'density.hlsl').write_text(shader(), encoding='utf-8')
     subprocess.run([*build.compiler(), '-shared', '-s', HERE/'gpu.cpp', '-ld3d11',
-                    '-ld3dcompiler_47', '-o', OUT/'CloudGpu.dll'], check=True)
-    (OUT/'Flight.cs').write_text(
+                    '-ld3dcompiler_47', '-o', work/'CloudGpu.dll'], cwd=work, check=True)
+    (work/'Flight.cs').write_text(
         'static class Flight {{ public const int Steps={steps}, Divisor={flightDivisor}; }}'
         .format(**flight_defaults()))
     csc = Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     subprocess.run([csc, '/nologo', '/target:winexe', '/optimize+', '/platform:x64',
                     '/resource:' + str(build.SOURCE/'billow.raw') + ',billow',
-                    '/resource:' + str(OUT/'density.hlsl') + ',shader',
-                    '/out:' + str(OUT/'CloudLab.exe'), HERE/'Lab.cs', OUT/'Flight.cs'], check=True)
+                    '/resource:' + str(work/'density.hlsl') + ',shader',
+                    '/out:' + str(work/'CloudLab.exe'), HERE/'Lab.cs', work/'Flight.cs'], check=True)
+    for name in ('CloudGpu.dll', 'CloudLab.exe'):
+        shutil.copy2(work/name, OUT/name)

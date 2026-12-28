@@ -236,6 +236,8 @@ def build(args):
                'tests/render.cpp','tests/earth.cpp','tests/check.py','tests/check_earth.py','tests/check_sequence.py',
                'tests/check_sampling.py','tests/replay_atlas.cpp','native/flight_atmosphere.h','native/bluenoise.h',
                'tests/check_consistency.py','tests/check_shader_loading.py',
+               'docs/cloud-lab.md','tools/cloud_lab/build_lab.py','tools/cloud_lab/Lab.cs',
+               'tools/cloud_lab/gpu.cpp','tools/cloud_lab/lab.hlsl',
                'tools/release_shaders.cs','tools/run_tests.py','tools/qa_inspect.py','tests/check_flight.py',
                'tests/check_advection.py','tests/check_semantics.py','tests/panels.py','tests/compare_cape.py',
                'tests/profile_cape.py','tests/morphology.py','tests/isolated_clouds.py','tests/single_cumulus.hlsl',

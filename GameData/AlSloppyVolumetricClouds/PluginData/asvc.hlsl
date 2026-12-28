@@ -4033,6 +4033,12 @@ FlightWeather intervalWeather(FlightWeather a, FlightWeather b, FlightWeather cu
     return lerp(a,b,u) + curve*(1-abs(2*u-1));
 }
 
+// Shared with Cloud Lab. A positive depth advances toward the camera.
+// Wrap each uniform segment onto the camera grid without moving its bounds.
+float cameraPhase(float entryDepth, float spacing, float noise01) {
+    return frac(entryDepth / max(spacing, 1e-6) + noise01);
+}
+
 Result VolumeTo(Raster r,float z) {
     Result o;
     uint cameraProbes = 0;
@@ -4124,7 +4130,8 @@ Result VolumeTo(Raster r,float z) {
     // Vary the quadrature offsets independently, keeping the camera ray
     // fixed. Reduce displacement where the lower deck is thin.
     float jitter = frac(bn.x + temporal.y*.75487767);
-    float phase = frac(bn.y + temporal.y*.56984029);
+    float cameraNoise = frac(bn.y + temporal.y*.56984029);
+    float phase = cameraNoise;
     // Once the camera is above the entire shell, the endpoints already
     // bracket the layer. Randomly moving the interval grid also moves
     // its weather anchors by kilometres during a zoom without history.
@@ -4409,14 +4416,9 @@ Result VolumeTo(Raster r,float z) {
         }
 #endif
         float ds = stride/samples;
-        float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
-        offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
-        // Restore full jitter on coarse low-cloud crossings. Keep the same
-        // offset for clear intervals and for the cloud entry bracket.
-        // Thin wisps can show regular bands even at shorter probe spacing.
-        float dephase = max(cuCrossing*smoothstep(70,150,ds/style.x),
-                            thinCrossing*smoothstep(45,115,ds/style.x));
-        offset = lerp(offset,phase,dephase);
+        // Flight t increases away from the camera. Empty cells and entry
+        // refinement must use the same phase as the primary density probes.
+        float offset = cameraPhase(-t,ds,cameraNoise);
 #ifdef ASVC_REPLAY
         // The midpoint correction is nonnegative in weight. Bound it separately
         // so the clear test covers every subprobe, including the far end.
@@ -4449,7 +4451,7 @@ Result VolumeTo(Raster r,float z) {
             int count = 0;
             [loop] for (int k=-1;k<count;k++) {
                 bool first = k<0;
-                float pos = first ? sampleT : segStart+(k+(.25+.5*offset))*sub;
+                float pos = first ? sampleT : segStart+(k+cameraPhase(-segStart,sub,cameraNoise))*sub;
                 float3 x = p+d*pos;
                 // Entry probes span the previous empty point. Interior
                 // refinement uses the original weather sample throughout.

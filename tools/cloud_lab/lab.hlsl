@@ -61,7 +61,7 @@ void render(uint3 id:SV_DispatchThreadID) {
     float3 eye=direction(camera.xy),sun=direction(light.xy);
     float3 right=direction(float2(camera.x+90,0));
     float3 origin=float3(0,0,.52*traits.w)+screen.x*right+screen.y*cross(eye,right);
-    int mode=(int)debug.x & 7;
+    int mode=(int)debug.x;
     float3 bg=lerp(float3(.64,.8,.93),float3(.12,.37,.68),saturate(.52+uv.y));
     float3 col=0;
     float trans=1;
@@ -73,8 +73,8 @@ void render(uint3 id:SV_DispatchThreadID) {
     float nearT=min(hi.x,min(hi.y,hi.z));
     float farT=max(lo.x,max(lo.y,lo.z));
     float stepSize=max(0,nearT-farT)/camera.w;
-    float noise=frac(52.982*frac(dot(id.xy,float2(.06711,.005837))));
-    float jitter=debug.x>=8 ? cameraPhase(nearT,stepSize,noise) : .34+.32*noise;
+    float noise=frac(blueNoise.Load(int3(id.xy & 63u,0)).y);
+    float jitter=cameraPhase(nearT,stepSize,noise);
     [loop] for(int i=0;i<(int)camera.w;i++) {
         float3 p=origin+eye*(nearT-(i+jitter)*stepSize);
         if(mode==3) p=origin+eye*phase.w;

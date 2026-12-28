@@ -2,6 +2,7 @@
 #include <d3dcompiler.h>
 #include <stdio.h>
 #include <string.h>
+#include "../../native/bluenoise.h"
 
 // One device for the lifetime of the viewer. Reuse both textures between edits.
 static ID3D11Device *device;
@@ -40,6 +41,16 @@ extern "C" __declspec(dllexport) const char* Init(const char* src, int size, con
     ctx->CSSetShaderResources(0,1,&view);
     view->Release();
     volume->Release();
+    // Match the flight shader's t20 blue-noise lookup at temporal frame zero.
+    D3D11_TEXTURE2D_DESC bn={64,64,1,1,DXGI_FORMAT_R8G8_UNORM,{1,0},
+                             D3D11_USAGE_IMMUTABLE,D3D11_BIND_SHADER_RESOURCE};
+    D3D11_SUBRESOURCE_DATA bnData={blueNoise64,64*2,0};
+    ID3D11Texture2D *tile;
+    TRY(device->CreateTexture2D(&bn,&bnData,&tile));
+    TRY(device->CreateShaderResourceView(tile,nullptr,&view));
+    ctx->CSSetShaderResources(20,1,&view);
+    view->Release();
+    tile->Release();
     D3D11_SAMPLER_DESC sample={D3D11_FILTER_MIN_MAG_MIP_LINEAR,D3D11_TEXTURE_ADDRESS_WRAP,
         D3D11_TEXTURE_ADDRESS_WRAP,D3D11_TEXTURE_ADDRESS_WRAP,0,1,D3D11_COMPARISON_NEVER};
     ID3D11SamplerState *sampler;

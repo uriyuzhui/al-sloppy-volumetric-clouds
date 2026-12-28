@@ -1,6 +1,6 @@
 # Cloud Lab
 
-Run `python tools/cloud_lab/build_lab.py` from the repo with the same Zig setup as build.py. Launch `.build/cloud-lab/CloudLab.exe` with CloudGpu.dll beside it. The executable embeds the generated shader and the shipped noise volume. Rebuild after editing either. Use `--out .build/cloud-lab-next` for a side-by-side build if the current executable is in use. The tool uses Windows x64, .NET Framework and D3D11 feature level 11. It falls back to WARP if hardware creation fails.
+Run `python tools/cloud_lab/build_lab.py` from the repo with the same Zig setup as build.py. Launch `tools/CloudLab/CloudLab.exe` with CloudGpu.dll beside it. The executable embeds the generated shader and the shipped noise volume. Rebuild after editing either. Use `--out .build/cloud-lab-next` for a side-by-side build if the current executable is in use. The tool uses Windows x64, .NET Framework and D3D11 feature level 11. It falls back to WARP if hardware creation fails.
 
 ## Inspect a shape
 
@@ -17,7 +17,7 @@ Open **ASVC → Clouds**. Move a slider or type a value, then choose **Apply (Re
 - **Noise frequency** ranges from 0.001 to 0.5. The default 0.093 keeps the original spatial scale. Doubling it to 0.186 halves the spacing of the noise features without changing the placement of cloud cells.
 - **Edge width** ranges from 0.001 to 0.3. Increasing the default 0.065 softens the boundary. Distant samples still enforce a minimum width based on their footprint.
 
-Both values apply to replay cumulus for Kerbin and Earth. The lab and game share those controls but use different coordinate frames and lighting. The game does not load .cloud scenes or use the experimental camera sampler.
+Both values apply to replay cumulus for Kerbin and Earth. The lab and game share those controls but use different coordinate frames and lighting. The game does not load .cloud scenes.
 
 ## Live timing
 
@@ -29,10 +29,10 @@ The render size is the internal image. Display size is the image after scaling t
 
 The builder extracts the inner replayCumulus calculation and noise3 from asvc.hlsl. It inserts lobe transforms and adjustable amplitudes in the extracted copy. The viewer supplies synthetic cell traits, normalized coordinates, a fixed noise frame and zero cell border distance. It omits weather, cell selection, neighboring cells, temporal reconstruction and atmosphere. The orthographic preview uses a separate direct light march. Compare morphology here and validate lighting and performance in the full renderer.
 
-Run `.build/cloud-lab/CloudLab.exe --test .build/cloud-lab/check | Out-Null` in PowerShell to wait for the two-size window smoke test and eight captures. Append --warp before the pipe to force software rendering. Check the exit code and inspect the PNGs. A failure writes a sibling .log. Times include CPU readback.
+Run `tools/CloudLab/CloudLab.exe --test .build/runs/cloud-lab/check | Out-Null` in PowerShell to wait for the two-size window smoke test and the rendering fixtures. Append --warp before the pipe to force software rendering. Check the exit code and inspect the PNGs. A failure writes a sibling .log. Times include CPU readback.
 
-## Sampling prototype
+## Camera sampling
 
-Camera sampling starts enabled. Clear the checkbox to compare with the original box-aligned march. It affects preview and PNG export, stays independent of .cloud files and leaves the density slice unchanged. Open the smoke test's check/banding.cloud for a deliberately harsh 18 degree, 24 step comparison. Low step counts can still show stippling.
+The game and Cloud Lab use the same `cameraPhase` function from `asvc.hlsl` and the same 64 × 64 blue-noise tile. Each sample stays inside its interval. The lab uses the first temporal phase for a stable preview and PNG export. The density slice reads the requested plane directly. The smoke test saves `banding.cloud` and `banding.png` at 18 degrees and 24 steps to make layering and grain easier to spot.
 
-The build embeds tools/cloud_lab/sampling.hlsli. To swap the sampling rule, replace cameraPhase and rebuild Cloud Lab. The function takes signed entry depth in a shared camera frame, positive step length in the same units and a per-pixel value in [0,1). It returns a fractional offset within the first step. The lab marches toward decreasing depth. For a uniform segment marching toward increasing depth, pass the negated entry depth. Keep the existing interval weights and step count. Re-evaluate the phase for each uniform segment. Adaptive steps, temporal history and perspective motion require separate flight validation before adoption.
+Flight measures distance away from the camera, so it passes negative entry distance. The orthographic lab marches toward decreasing depth and passes the signed near coordinate. The game recalculates the offset for each adaptive interval and whenever it subdivides a cloud edge. Empty intervals use the same offset when tracking the last clear probe. Lighting, weather and temporal reconstruction remain specific to the game.

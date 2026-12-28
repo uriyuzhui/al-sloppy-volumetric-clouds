@@ -42,7 +42,6 @@ class Lab : Form {
     readonly Label status=new Label { Dock=DockStyle.Bottom, Height=32,TextAlign=ContentAlignment.MiddleCenter };
     readonly TabControl tabs=new TabControl { Dock=DockStyle.Right,Width=364 };
     readonly ComboBox mode=Combo(), stage=Combo();
-    readonly CheckBox sampling=new CheckBox {Text="Camera sampling",Checked=true};
     readonly Bitmap preview=new Bitmap(2560/Flight.Divisor,1440/Flight.Divisor,PixelFormat.Format32bppArgb);
     readonly Stopwatch interval=new Stopwatch();
     long drawTicks;
@@ -165,12 +164,10 @@ class Lab : Form {
         ActionButton(view,"Top slice",165,390,148,delegate { p[0]=p[23]=0;p[1]=90;p[24]=3; Populate(); });
         RefreshLobes();
     }
-    static void Render(float[] scene,Bitmap bitmap,int stageIndex=3,bool cameraSampling=true) {
+    static void Render(float[] scene,Bitmap bitmap,int stageIndex=3) {
         int w=bitmap.Width,h=bitmap.Height;
         var args=(float[])scene.Clone();
         for(int i=stageIndex;i<3;i++) args[16+i]=0;
-        // View bits 0..2, transient sampling flag in bit 3. Keep scene files unchanged.
-        if(cameraSampling) args[24]+=8;
         args[28]=w; args[29]=h;
         var data=bitmap.LockBits(new Rectangle(0,0,w,h),ImageLockMode.WriteOnly,bitmap.PixelFormat);
         try { Check(Draw(w,h,args,data.Scan0)); }
@@ -179,7 +176,7 @@ class Lab : Form {
     void PaintScene() {
         if(!interval.IsRunning) interval.Start();
         long start=Stopwatch.GetTimestamp();
-        Render(p,preview,stage.SelectedIndex,sampling.Checked);
+        Render(p,preview,stage.SelectedIndex);
         drawTicks+=Stopwatch.GetTimestamp()-start;
         canvas.Refresh();
         frames++;
@@ -230,7 +227,7 @@ class Lab : Form {
                 if(action==0) { p=LoadScene(dlg.FileName); stage.SelectedIndex=3; Populate(); }
                 if(action==1) Save(dlg.FileName,p);
                 if(action==2) using(var b=new Bitmap(1920,1080)) {
-                    Render(p,b,stage.SelectedIndex,sampling.Checked);
+                    Render(p,b,stage.SelectedIndex);
                     b.Save(dlg.FileName,ImageFormat.Png);
                 }
             } catch(Exception e) { p=old; Populate(); MessageBox.Show(e.Message); }
@@ -266,7 +263,6 @@ class Lab : Form {
         Put(top,stage,640,12,173);
         stage.Items.AddRange(new[]{"1    Base lobes","2    + Domain warp","3    + Broad folds","4    + Fine erosion (all)"});
         stage.SelectedIndex=3;
-        Put(top,sampling,821,10,140);
         Point last=Point.Empty;
         canvas.MouseDown+=delegate(object sender,MouseEventArgs e) { last=e.Location; canvas.Focus(); };
         canvas.MouseMove+=delegate(object sender,MouseEventArgs e) {
@@ -297,9 +293,6 @@ class Lab : Form {
         Application.EnableVisualStyles();
         using(var form=new Lab()) {
             form.Show();
-            form.sampling.Checked=false;
-            form.PaintScene();
-            form.sampling.Checked=true;
             for(int i=0;i<4;i++) {
                 form.stage.SelectedIndex=i;
                 form.PaintScene();
@@ -361,6 +354,10 @@ class Lab : Form {
         string path=Path.Combine(folder,"banding.cloud");
         Save(path,stress);
         if(!stress.SequenceEqual(LoadScene(path))) throw new Exception("Sampling fixture mismatch");
+        using(var image=new Bitmap(960,540)) {
+            Render(LoadScene(path),image);
+            image.Save(Path.Combine(folder,"banding.png"),ImageFormat.Png);
+        }
         var results=new System.Text.StringBuilder();
         for(int i=0;i<8;i++) {
             a[24]=i<5?i:0;
