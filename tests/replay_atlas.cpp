@@ -833,17 +833,20 @@ int main(int argc, char** argv) {
             p.options[0]=1; p.style[1]=32; p.style[3]=1;
             p.effects[2]=8; p.effects[3]=.03f;
             p.sun[0]=.27f; p.sun[1]=-.57f; p.sun[2]=-.7768f;
-            // Use body coordinates as in flight, with 172 s of wind history.
-            float* vectors[]={p.camera,p.forward,p.right,p.up,p.sun};
-            for (auto v:vectors) {
-                float a[3]={};
-                for(int i=0;i<3;i++) for(int j=0;j<3;j++) a[i]+=v[j]*axes[i*4+j];
-                memcpy(v,a,sizeof a);
-            }
-            for(int i=0;i<3;i++) for(int j=0;j<3;j++) axes[i*4+j]=float(i==j);
-            snprintf(out,sizeof out,"%s/warm.rgba",outDir);
-            EXPECT(H.renderToFileAt(32,18,p,axes,ut-172,78,out));
-            EXPECT(H.renderToFileAt(32,18,p,axes,ut,70,out));
+            auto warmBank=[&]() -> bool {
+                // Use body coordinates as in flight, with 172 s of wind history.
+                float* vectors[]={p.camera,p.forward,p.right,p.up,p.sun};
+                for (auto v:vectors) {
+                    float a[3]={};
+                    for(int i=0;i<3;i++) for(int j=0;j<3;j++) a[i]+=v[j]*axes[i*4+j];
+                    memcpy(v,a,sizeof a);
+                }
+                for(int i=0;i<3;i++) for(int j=0;j<3;j++) axes[i*4+j]=float(i==j);
+                snprintf(out,sizeof out,"%s/warm.rgba",outDir);
+                if (!H.renderToFileAt(32,18,p,axes,ut-172,78,out)) return false;
+                return H.renderToFileAt(32,18,p,axes,ut,70,out);
+            };
+            EXPECT(warmBank());
             for(int mode=1;mode<=3;mode+=2) {
                 p.style[3]=float(mode);
                 renderer.age=0;
@@ -863,9 +866,34 @@ int main(int argc, char** argv) {
                 if (mode==1) EXPECT(softMix ? weak<2 : weak>8 && weak<16);
                 else {
                     EXPECT(softMix ? weak<.5 : weak>2 && weak<7);
-                    EXPECT(dense>25 && dense<38);
+                    // A 192-probe sunlight trace gives 58.2 here. The
+                    // old 31/255 baseline missed most of the low deck.
+                    EXPECT(dense>48 && dense<64);
                 }
             }
+            // Screenshot 455. The Cape low deck is about 315 m thick.
+            // A coarse sun ray used to miss the entire central footprint.
+            ut=418138;
+            geoBasis(-80.65593f,28.54889f,axes,eyeDir);
+            p=pose(5550,-16.6f,80);
+            p.options[0]=1; p.style[3]=3;
+            p.effects[2]=12; p.effects[3]=.02f;
+            p.sun[0]=.427f; p.sun[1]=-.665f; p.sun[2]=-.613f;
+            EXPECT(warmBank());
+            double shadow[2]={};
+            for(int i=0;i<2;i++) {
+                p.style[1]=i ? 160 : 64;
+                renderer.age=0;
+                snprintf(out,sizeof out,"%s/shallow_%d.rgba",outDir,int(p.style[1]));
+                EXPECT(H.renderToFileAt(w,h,p,axes,ut,0,out));
+                auto pixels=(unsigned char*)loadFile(out);
+                for(int y=300;y<334;y++) for(int x=480;x<580;x++)
+                    shadow[i]+=pixels[4*(w*y+x)];
+                shadow[i]/=3400;
+                free(pixels);
+            }
+            printf("Shallow shadow %.2f, reference %.2f / 255\n",shadow[0],shadow[1]);
+            EXPECT(shadow[1]>15 && fabs(shadow[0]-shadow[1])<5);
             free(src); free(snap); free(shader); free(noise);
             return 0;
         }

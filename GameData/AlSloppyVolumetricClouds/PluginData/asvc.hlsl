@@ -2749,15 +2749,51 @@ float shadowAt(float3 p) {
 #endif
     float tb = ta;
     FlightWeather wa = weather(p+sun.xyz*ta), wb = wa;
+#ifdef ASVC_REPLAY
+    // The replay low deck can be only 220 m deep. Insert probes over
+    // its height range instead of increasing the entire column budget.
+    float base = layer.x + wa[0].z*span;
+    float deckDepth = wa[1].x*span;
+    float start = clamp(sunShellExit(along,rMid,base),tBot,tTop);
+    float end = clamp(sunShellExit(along,rMid,base+1.6*deckDepth),start,tTop);
+    float width = (end-start)/dsLow;
+    // Insert one whole weather group so later anchors stay in phase.
+    // Collapse the extra intervals at the ray origin when the deck
+    // is already well sampled or the receiver is above it.
+    int extra = width>0 && width<5 ? 4 : 0;
+    float first = (start-tBot)/dsLow;
+    float focus = smoothstep(0,.25,width)*(1-smoothstep(3,5,width));
+    first *= focus;
+    width *= focus;
+    float scale = extra/max(.001,width+extra);
+    lowN += extra;
+    totalN += extra;
+    float left = tBot;
+#endif
     float tau = 0;
     [loop] for (int i=0;i<totalN;i++) {
         bool inLow = i < lowN;
         float ds = inLow ? dsLow : dsHi;
         float dist = inLow ? (tBot + (i+.5)*dsLow) : (tTop + (i-lowN+.5)*dsHi);
+#ifdef ASVC_REPLAY
+        if (extra>0 && inLow) {
+            // Compress the interval edges within the deck. Outside it
+            // the original step length and phase are unchanged.
+            float edge = i+1-clamp((i+1-first)*scale,0.0,(float)extra);
+            float right = tBot+edge*dsLow;
+            ds = max(0,right-left);
+            dist = .5*(left+right);
+            left = right;
+        }
+#endif
         if ((i&3)==0) {
             float nextI = min(i+4, totalN);
 #ifdef ASVC_SOFT_MIX
             nextI -= .5;
+#endif
+#ifdef ASVC_REPLAY
+            if (extra>0 && nextI<=lowN)
+                nextI -= clamp((nextI-first)*scale,0.0,(float)extra);
 #endif
             float nextT = nextI<=lowN ? (tBot + nextI*dsLow) : (tTop + (nextI-lowN)*dsHi);
             // Above both decks only convection remains. It samples weather
