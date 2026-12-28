@@ -1158,13 +1158,12 @@ namespace asvc
                     frame[27]=7+rayView;
             }
             CameraEvent drawStage = Stages[profile.stage];
-            // Stock exhaust writes no depth. With MSAA the single-sample
-            // replay textures cannot share camera depth. Use the vessel as
-            // a proxy for plume distance and keep the same local range as
-            // particle replay. At long zoom, composite over the trail so
-            // foreground clouds can obscure it.
-            if (stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
-                cam.actualRenderingPath==RenderingPath.Forward && msaa)
+            // Let Unity draw stock exhaust once, with or without MSAA.
+            // Replaying into a separate texture can mirror the plume on
+            // single-sample backbuffers. Keep distant trails behind clouds.
+            bool stockEffects = stockFlight && !moddedSky && profile.stage==0 && frame[27]==0 &&
+                cam.actualRenderingPath==RenderingPath.Forward;
+            if (stockEffects)
             {
                 Vessel vessel=FlightGlobals.ActiveVessel;
                 if (vessel!=null && (vessel.transform.position-t.position).sqrMagnitude<=LocalEffectRangeSq)
@@ -1198,7 +1197,7 @@ namespace asvc
             }
             SubmitWeather(time,body.GetInstanceID(),TimeWarp.fetch == null ? 0f : TimeWarp.CurrentRate);
             bool overlays=scaled && profile.stage==0;
-            Attach(cam,scene==GameScenes.FLIGHT && !scaled,drawStage,overlays);
+            Attach(cam,scene==GameScenes.FLIGHT && !scaled && !stockEffects,drawStage,overlays);
             if (overlays && offset.magnitude-body.Radius>auroraAltitude && body.scaledBody!=null)
                 QueueAurora(cam,body.scaledBody.transform);
         }
@@ -1450,11 +1449,11 @@ namespace asvc
             extinction=null;
         }
 
-        void Attach(Camera cam,bool flight,CameraEvent drawStage,bool mapFlare=false)
+        void Attach(Camera cam,bool replayEffects,CameraEvent drawStage,bool mapFlare=false)
         {
             if (attached != null) Detach(attached);
             buffer.Clear();
-            bool afterAlpha = flight && drawStage!=CameraEvent.AfterSkybox && drawStage!=CameraEvent.BeforeForwardAlpha;
+            bool afterAlpha = replayEffects && drawStage!=CameraEvent.AfterSkybox && drawStage!=CameraEvent.BeforeForwardAlpha;
             if (afterAlpha && Diagnostics==0) PrepareFlare(cam);
             else ReleaseFlare();
             if (afterAlpha) CaptureExhaust(cam);
