@@ -1331,35 +1331,6 @@ float4 replayPOM(float3 gn, float3 n, float3 d, float foot, float dispKm, float4
     return replaySampleLEO(gnOut, foot, layerIdx);
 }
 
-// Physically exact spherical-shell Chapman + Rayleigh + weak Chappuis Ozone + Aerosol transmittance!
-// Altitude density exp(-h/H_R) (H_R = 8.4 km), exact C0-continuous two-way grazing tangent height
-// zMin = h - 0.5*R_earth*e^2 for e < 0, and boundary-layer aerosol extinction (H_a = 2.2 km).
-// Guarantees T_R >= T_G >= T_B everywhere (pure white -> warm ivory -> subtle peach-coral -> deep crimson;
-// NEVER purple/lavender or neon pumpkin-orange!), with exact altitude-stratified ~3-5 deg sunset width.
-float3 rayleighTrans(float hKm, float e, out float earthVis) {
-    float M_R, M_a;
-    if (e >= 0.0) {
-        float am = 1.0 / (e + .029 * exp(-11.0 * e));
-        M_R = exp(-hKm * (1.0 / 8.4)) * am;
-        M_a = exp(-hKm * (1.0 / 2.2)) * min(am, 18.0);
-        earthVis = 1.0;
-    } else {
-        float zMin = hKm - (eye.w / 2000.0) * e * e; // tangent altitude in body kilometres
-        // Keep the effective horizon below the low deck on smaller bodies.
-        earthVis = smoothstep(min(.4, .2*hKm), min(2.6, hKm), zMin);
-        float zC = max(0.4, zMin);
-        M_R = max(0.0, 2.0 * exp(-zC * (1.0 / 8.4)) - exp(-hKm * (1.0 / 8.4))) * 34.5;
-        M_a = max(0.0, 2.0 * exp(-zC * (1.0 / 2.2)) - exp(-hKm * (1.0 / 2.2))) * 18.0;
-    }
-    // White-balanced excess optical path: overhead & normal daytime (M_R <= 3.4) stays pure crisp white (1,1,1)
-    float dR = max(0.0, M_R - 3.4);
-    float dA = max(0.0, M_a - 1.4);
-    // Rayleigh lambda^-4 + realistic 300 DU Chappuis O3 coupling (~580nm subtly warms G without ever exceeding B)
-    float3 tau = float3(.034, .096, .220) * dR
-               + float3(.052, .064, .080) * dA;
-    return exp(-tau) * earthVis;
-}
-
 // View-direction-aware aerial perspective haze: clean blue daylight air transitioning smoothly into night,
 // with a very subtle directional sunset horizon blush (stronger looking toward sun, restrained from GEO!).
 float3 replayHazeCol(float e, float mu) {
@@ -3062,6 +3033,19 @@ float horizonCos(float radius, float r) {
     return -sqrt(saturate((r-radius)*(r+radius)/(r*r)));
 }
 
+// Sample the two grids prepared by FlightAtmosphere for this planet.
+// Direct transmission includes the visible fraction of the solar disc
+// exactly once. Diffuse skylight persists after the disc sets.
+void skyIrradiance(float hKm, float e, float tangent, out float3 direct, out float3 ambient) {
+    float a = sqrt(saturate(hKm/80));
+    float b = sqrt(saturate((e-tangent)/(1-tangent)));
+    float visible = smoothstep(-.004675,.004675,e-tangent);
+    direct = visible*skyOptics.SampleLevel(wrapLinear,
+        (float2(128*b,64*a)+.5)/float2(129,90),0).rgb;
+    ambient = skyOptics.SampleLevel(wrapLinear,
+        (float2(24*(1+sign(e)*sqrt(saturate(abs(e)))),65+24*a)+.5)/float2(129,90),0).rgb;
+}
+
 float4 SkyView(Raster pixel) : SV_Target {
     float2 uv = (pixel.pos.xy-.5)/skySteps;
     float R = eye.w*.001, origin = length(eye.xyz)*.001;
@@ -3087,14 +3071,8 @@ float4 SkyView(Raster pixel) : SV_Target {
         float r = sqrt(miss2+(t-closest)*(t-closest));
         float h = max(0,r-R);
         float e = clamp((origin*sunUp+t*cosine)/r,-1,1);
-        float tangent = horizonCos(R,r);
-        float a = sqrt(saturate(h/80));
-        float b = sqrt(saturate((e-tangent)/(1-tangent)));
-        float visible = smoothstep(-.004675,.004675,e-tangent);
-        float3 direct = visible*skyOptics.SampleLevel(wrapLinear,
-            (float2(128*b,64*a)+.5)/float2(129,90),0).rgb;
-        float3 ambient = skyOptics.SampleLevel(wrapLinear,
-            (float2(24*(1+sign(e)*sqrt(abs(e))),65+24*a)+.5)/float2(129,90),0).rgb;
+        float3 direct, ambient;
+        skyIrradiance(h,e,horizonCos(R,r),direct,ambient);
         float3 gas = exp(-h/8)*rayleigh;
         float dust = exp(-h/1.2)*(.005328/1.2);
         float3 extinction = gas+dust+saturate(1-abs(h-25)/15)*ozone;
@@ -3520,11 +3498,10 @@ Result Orbit(Raster r) {
 #ifdef ASVC_EARTH
     if (hasWeather()) decks = 2;
 #endif
-    // Composite back to front across 3 cinematic physical cloud shells (Low 3.0 km, Mid 11.5 km,
-    // High/Hurricane CDO 22.0 km) with smooth 4-step POM height displacement, 5-step grazing-sun
-    // heightfield shadows, inter-layer parallax shadows, and physical Rayleigh-red terminator lighting!
-#ifdef ASVC_EARTH
-    [branch] if (hasWeather() && isReplay()) {
+    // Composite the three replay shells back to front with parallax,
+    // heightfield shadows, inter-layer shadows and altitude-dependent sunlight.
+#ifdef ASVC_REPLAY
+    [branch] if (hasWeather()) {
         // Fade across the whole frame as the planet recedes. A cutoff
         // based solely on local pixel size carves a circle out of the atlas.
         float detail = smoothstep(1.45,3.55,diameter);
@@ -3538,8 +3515,9 @@ Result Orbit(Raster r) {
         float3 sunGeo = geographic(sun.xyz);
         float muRay = dot(d, sun.xyz);
 
-        // Single looped shell pass (Low 3.0 km -> Mid 11.5 km -> High 22.0 km) keeps FXC compile time
-        // fast inside March() while preserving exact per-shell POM, parallax shadows, and Chapman twilight.
+        // The three geometric shells and their lighting share the same
+        // configured altitudes. Keep relief within each layer's neighbours.
+        float lowGap = hMid-hLow, highGap = hHigh-hMid;
         [loop] for (int sh = 0; sh < 3; sh++) {
             float hShell = sh == 0 ? hLow : (sh == 1 ? hMid : hHigh);
             float2 hitS = crossings(p, d, eye.w + hShell);
@@ -3580,16 +3558,6 @@ Result Orbit(Raster r) {
                     aS = saturate(rawA * lerp(1.0, .86, grazingS)) * limbFade;
                 }
                 if (aS > .003) {
-                    float hKmBase = sh == 0 ? 2.8 : (sh == 1 ? 9.5 : 16.0);
-                    float hKmSpan = sh == 0 ? 1.0 : 2.5;
-                    float hKm = (hKmBase + hKmSpan * sS.a) * deckScale;
-                    float earthVis;
-                    float3 sunCol = rayleighTrans(hKm, eS, earthVis);
-                    float skyVisLo = sh == 0 ? -.045 : (sh == 1 ? -.060 : -.072);
-                    float skyVisHi = sh == 0 ?  .070 : (sh == 1 ?  .065 :  .055);
-                    float skyVis = smoothstep(skyVisLo, skyVisHi, eS);
-                    float dayS = max(earthVis, skyVis);
-
                     float reliefW = sh == 2 ? smoothstep(.14, .62, sS.a) : 1.0-resolved;
                     float edgeLo = sh == 0 ? .18 : .22;
                     float edgeHi = sh == 0 ? .62 : .68;
@@ -3597,7 +3565,24 @@ Result Orbit(Raster r) {
                     float slopeS = 0, selfSh = 0;
                     // The atlas relief belongs to a different cloud footprint.
                     float h0 = lerp(dot(sS, chW),lowRelief,resolved);
-                    if (earthVis > .01 && reliefW > .02) {
+                    float gap = sh==0 ? lowGap : sh==1 ? min(lowGap,highGap) : highGap;
+                    float relief = min(.12*hShell,.25*gap)*(2*saturate(h0)-1);
+                    float hKm = (hShell+relief)*.001;
+                    float dayBright = smoothstep(.08,.34,eS);
+                    float3 sunCol = 1, skyFill = float3(.28,.39,.55);
+                    [branch] if (eS<.30) {
+                        float3 direct, ambient;
+                        float tangent = horizonCos(eye.w,eye.w+hShell+relief);
+                        skyIrradiance(hKm,eS,tangent,direct,ambient);
+                        // Preserve the renderer's white daylight at about
+                        // 3.4 air masses. Balance at the same cloud altitude.
+                        float3 white, unused;
+                        skyIrradiance(hKm,.30,tangent,white,unused);
+                        sunCol = saturate(direct/max(white,1e-4));
+                        // Convert mean sky radiance to diffuse irradiance.
+                        skyFill = lerp(3.141593*ambient,skyFill,smoothstep(0,.30,eS));
+                    }
+                    if (sunCol.r > .001 && reliefW > .02) {
                         float relLo = sh == 0 ? 3400.0 : (sh == 1 ? 4800.0 : 6800.0);
                         float relHi = sh == 0 ? 5200.0 : (sh == 1 ? 8000.0 : 10800.0);
                         float footHi = sh == 0 ? 3200.0 : (sh == 1 ? 3400.0 : 3600.0);
@@ -3608,7 +3593,7 @@ Result Orbit(Raster r) {
                     }
                     // Smoothly faded true parallax shadows cast by higher shells onto lower shells
                     float overheadShadow = 0;
-                    if (sh < 2 && earthVis > .01) {
+                    if (sh < 2 && sunCol.r > .001) {
                         float shGuard = sh == 0 ? -.06 : -.08;
                         if (eS > shGuard) {
                             float shFade = sh == 0 ? smoothstep(-.05, .01, eS) : smoothstep(-.07, -.01, eS);
@@ -3628,15 +3613,14 @@ Result Orbit(Raster r) {
                         }
                     }
 
-                    float dayBright = smoothstep(.08, .34, eS);
                     float twi = 1.0 - smoothstep(.02, .22, eS);
                     float diskMix = smoothstep(4500.0, 12000.0, footS);
                     float cosIncHCoef = sh == 0 ? .032 : (sh == 1 ? .038 : .044);
-                    float cosInc = saturate(eS + twi * (.46 * max(0.0, slopeS) + cosIncHCoef * h0 * earthVis));
+                    float cosInc = saturate(eS + twi * (.46 * max(0.0, slopeS) + cosIncHCoef * h0));
                     float sunBase = sh == 2 ? .14 : .13;
                     float sunLo = sh == 0 ? .60 : (sh == 1 ? .62 : .64);
                     float sunHi = sh == 0 ? .66 : (sh == 1 ? .67 : .68);
-                    float sunIrr = (sunBase + lerp(sunLo, sunHi, diskMix) * pow(cosInc, .54)) * earthVis;
+                    float sunIrr = sunBase + lerp(sunLo, sunHi, diskMix) * pow(cosInc, .54);
                     float mieFwd = 1.0 + .36 * pow(saturate(muRay), 3.0) * twi;
                     float selfDay = lerp(sh == 0 ? .52 : .54, sh == 0 ? .48 : .50, diskMix);
                     float overDay = lerp(sh == 0 ? .55 : .56, sh == 0 ? .52 : .54, diskMix);
@@ -3646,8 +3630,7 @@ Result Orbit(Raster r) {
                     float opMask = smoothstep(.20, .70, aS);
                     float reliefTone = lerp(lerp(.90, .58 + .52 * h0, opMask), .68 + .34 * h0, diskMix);
                     float directVis = saturate((.94 + lerp(1.42, lerp(1.18, 1.02, diskMix), dayBright) * slopeS) * (1.0 - totalSh * lerp(.90, lerp(.53, .52, diskMix), dayBright)));
-                    float3 skyNight = sh == 0 ? float3(.032, .066, .195) : (sh == 1 ? float3(.034, .070, .205) : float3(.036, .074, .215));
-                    float3 skyFill = lerp(skyNight, float3(.28, .39, .55), dayBright) * skyVis * lerp(.88, .66 + .34 * h0, opMask);
+                    skyFill *= lerp(.88,.66+.34*h0,opMask);
                     float3 cS = skyFill * (.36 + .34 * (1.0 - directVis))
                               + sunCol * sunIrr * mieFwd * reliefTone * lerp(.12, 1.24, directVis);
                     cS = lerp(skyFill * .42 + sunCol * sunIrr * float3(.84, .90, .97), cS, smoothstep(.05, .44, aS));
@@ -3658,7 +3641,7 @@ Result Orbit(Raster r) {
                     float hazeW = hazeMax * smoothstep(1.0, 5.0, pathS) * smoothstep(hazeLo, .18, eS);
                     cS = lerp(cS, replayHazeCol(eS, muRay), hazeW);
                     float ambFloor = sh == 2 ? .0005 : .00035;
-                    float4 layerOut = float4(display(cS * dayS + ambFloor) * aS, aS);
+                    float4 layerOut = float4(display(cS + ambFloor) * aS, aS);
                     if (sh == 0) {
                         o.light = layerOut;
                         o.guide.z = tS;
@@ -3670,7 +3653,7 @@ Result Orbit(Raster r) {
             }
         }
 
-        // ---- EXACT 3-LAYER GROUND / OCEAN SHADOWS (3 km / 11.5 km / 22 km offset parallax shadows!) ----
+        // Ground and ocean shadows use the same configured shells.
         // Fade refined bank edges and low cumulus shadows independently as ground pixels widen.
         if (sun.w > 0 && receiver && o.light.a < .97) {
             float3 ground = p + d * surface;

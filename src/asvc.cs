@@ -173,7 +173,7 @@ namespace asvc
         {
             // Both planets use the Earth replay pipeline. Compile out Kerbin
             // lighting on Earth to keep the RSS and Sol shader bytecode stable.
-            string planet=earthProfile ? "#define ASVC_EARTH_PROFILE 1\n" : "";
+            string planet=earthProfile ? "#define ASVC_EARTH_PROFILE 1\n" : "#define ASVC_KERBIN_PROFILE 1\n";
             return "#define ASVC_EARTH 1\n"+planet+defines+File.ReadAllText(path);
         }
     }
