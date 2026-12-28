@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
     const char* tag = argc>2 ? argv[2] : "720";
     bool atlasOnly = false;
     bool twilight = false, leoOnly = false, kerbin = false, morphology = false, perturbProfile = false;
-    bool zoomGrain = false, bankShadow = false, padStripes = false;
+    bool zoomGrain = false, bankShadow = false, padStripes = false, taaJitter = false;
     bool stormView = false, towerDeck = false, horizonGaps = false, lowMap = false;
     bool zoomPullback = false, zoomContinuity = false, foregroundTrails = false, horizonDescent = false;
     bool measureHolds = false, isolated = false, towersOnly = false;
@@ -459,6 +459,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[ai], "--zoom-continuity")) { morphology = zoomContinuity = true; }
         else if (!strcmp(argv[ai], "--zoom-grain")) { morphology = zoomGrain = true; }
         else if (!strcmp(argv[ai], "--bank-shadow")) { morphology = bankShadow = true; }
+        else if (!strcmp(argv[ai], "--taa-jitter")) { morphology = taaJitter = true; }
         else if (!strcmp(argv[ai], "--horizon-gaps")) { morphology = horizonGaps = true; }
         else if (!strcmp(argv[ai], "--horizon-descent")) { morphology = horizonDescent = true; }
         else if (!strcmp(argv[ai], "--low-map")) { morphology = lowMap = true; }
@@ -897,6 +898,424 @@ int main(int argc, char** argv) {
             }
             printf("Shallow shadow %.2f, reference %.2f / 255\n",shadow[0],shadow[1]);
             EXPECT(shadow[1]>15 && fabs(shadow[0]-shadow[1])<5);
+            free(src); free(snap); free(shader); free(noise);
+            return 0;
+        }
+        if (taaJitter) {
+            // Reproduces sub-pixel projection jitter (e.g. TAA) against a
+            // grazing RSS Cape ocean/shadow scene. Tests both cold stride=1
+            // shadow maps (style.w=3) and genuine settled temporal composites
+            // (style.w=0, history active, stride 3/4).
+            EXPECT(!kerbin && !isolated);
+            constexpr int w=1280, h=720, phases=8;
+            constexpr float nearZ=0.21f, farZ=750000.f, spread=0.8f;
+            experiment=1;
+            ut=681646;
+            y=.57735027f; x=y*w/h;
+            float range=(4180-33)/tanf(10.15f*.01745329252f);
+            range+=range*range/(2*radius*tanf(10.15f*.01745329252f));
+            geoBasis(-80.655929-range*sin(111*.01745329252f)/97700,
+                     28.549077-range*cos(111*.01745329252f)/111195,axes,eyeDir);
+            Params p=pose(3500,-10.15f,111);
+            p.right[3]=nearZ; p.up[3]=farZ;
+            p.options[0]=2; p.style[1]=32; p.style[3]=3;
+            p.effects[2]=8; p.effects[3]=.03f;
+            p.sun[0]=.27f; p.sun[1]=-.57f; p.sun[2]=-.7768f;
+            float* vectors[]={p.camera,p.forward,p.right,p.up,p.sun};
+            for (auto v:vectors) {
+                float a[3]={};
+                for(int i=0;i<3;i++) for(int j=0;j<3;j++) a[i]+=v[j]*axes[i*4+j];
+                memcpy(v,a,sizeof a);
+            }
+            for(int i=0;i<3;i++) for(int j=0;j<3;j++) axes[i*4+j]=float(i==j);
+
+            auto halton=[](int idx, int base) {
+                double f=1.0, r=0.0;
+                for (int i=idx;i>0;i/=base) { f/=base; r+=f*(i%base); }
+                return r;
+            };
+            float jxNdc[phases], jyNdc[phases], jxPx[phases], jyPx[phases];
+            for (int ph=0;ph<phases;ph++) {
+                jxPx[ph]=float((halton(ph+1,2)-0.5)*spread);
+                jyPx[ph]=float((halton(ph+1,3)-0.5)*spread);
+                jxNdc[ph]=2.f*jxPx[ph]/w;
+                jyNdc[ph]=2.f*jyPx[ph]/h;
+            }
+
+            D3D11_TEXTURE2D_DESC cdesc={};
+            cdesc.Width=w; cdesc.Height=h;
+            cdesc.MipLevels=cdesc.ArraySize=cdesc.SampleDesc.Count=1;
+            cdesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+            cdesc.BindFlags=D3D11_BIND_RENDER_TARGET;
+            Ref<ID3D11Texture2D> screen, read, depth, planetBg;
+            Ref<ID3D11RenderTargetView> rtv;
+            Ref<ID3D11DepthStencilView> dsv;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&cdesc,nullptr,&screen.p)));
+            EXPECT(SUCCEEDED(H.device->CreateRenderTargetView(screen.p,nullptr,&rtv.p)));
+            cdesc.BindFlags=0; cdesc.Usage=D3D11_USAGE_STAGING; cdesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&cdesc,nullptr,&read.p)));
+            D3D11_TEXTURE2D_DESC ddesc={};
+            ddesc.Width=w; ddesc.Height=h;
+            ddesc.MipLevels=ddesc.ArraySize=ddesc.SampleDesc.Count=1;
+            ddesc.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;
+            ddesc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&ddesc,nullptr,&depth.p)));
+            EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(depth.p,nullptr,&dsv.p)));
+            H.makePlanetBg(w,h,p,&planetBg.p);
+            H.ctx->OMSetRenderTargets(1,&rtv.p,dsv.p);
+
+            // Precompute the 8 jittered planet-sphere depth buffers once.
+            Ref<ID3D11Texture2D> depthPhases[phases];
+            {
+                double ex=p.camera[0], ey=p.camera[1], ez=p.camera[2], R=p.camera[3];
+                double c=ex*ex+ey*ey+ez*ez-R*R;
+                unsigned* buf=(unsigned*)malloc(size_t(w)*h*sizeof(unsigned));
+                EXPECT(buf!=nullptr);
+                for (int ph=0;ph<phases;ph++) {
+                    memset(buf,0,size_t(w)*h*sizeof(unsigned));
+                    for (int row=0;row<h;row++) {
+                        double v=(row+0.5)/h;
+                        double ry=1.0-2.0*v+jyNdc[ph];
+                        for (int col=0;col<w;col++) {
+                            double u=(col+0.5)/w;
+                            double rx=2.0*u-1.0+jxNdc[ph];
+                            double dx=p.forward[0]+rx*p.right[0]+ry*p.up[0];
+                            double dy=p.forward[1]+rx*p.right[1]+ry*p.up[1];
+                            double dz=p.forward[2]+rx*p.right[2]+ry*p.up[2];
+                            double inv=1.0/sqrt(dx*dx+dy*dy+dz*dz);
+                            dx*=inv; dy*=inv; dz*=inv;
+                            double b=ex*dx+ey*dy+ez*dz;
+                            double disc=b*b-c;
+                            if (disc<=0.0) continue;
+                            double t=-b-sqrt(disc);
+                            if (t<=nearZ) continue;
+                            double dist=t*(dx*p.forward[0]+dy*p.forward[1]+dz*p.forward[2]);
+                            if (dist<=nearZ || dist>=farZ) continue;
+                            double z=(double(nearZ)*(double(farZ)-dist))/(dist*(double(farZ)-double(nearZ)));
+                            buf[size_t(row)*w+col]=(unsigned)fmax(0.0,fmin(16777215.0,z*16777215.0+0.5));
+                        }
+                    }
+                    D3D11_SUBRESOURCE_DATA init={buf,UINT(w*4),0};
+                    EXPECT(SUCCEEDED(H.device->CreateTexture2D(&ddesc,&init,&depthPhases[ph].p)));
+                }
+                free(buf);
+            }
+
+            const size_t imgBytes=size_t(w)*h*4;
+            auto captureRaw=[&](int ph, bool useJitter, bool composite, uint8_t* outRgba) -> bool {
+                if (composite) H.ctx->CopyResource(screen.p,planetBg.p);
+                else { const float zero[]={0,0,0,0}; H.ctx->ClearRenderTargetView(rtv.p,zero); }
+                H.ctx->CopyResource(depth.p,depthPhases[ph].p);
+                ++H.frameId;
+                Params view=p;
+                view.style[3]=composite ? 0.f : 3.f;
+                SubmitEarth(H.frameId,(float*)&view,ut,73129,17,axes);
+                SubmitJitter(H.frameId,useJitter ? jxNdc[ph] : 0.f,useJitter ? jyNdc[ph] : 0.f);
+                drawEvent(H.frameId);
+                H.ctx->CopyResource(read.p,screen.p);
+                D3D11_MAPPED_SUBRESOURCE pix={};
+                if (FAILED(H.ctx->Map(read.p,0,D3D11_MAP_READ,0,&pix))) return false;
+                for (int row=0;row<h;row++)
+                    memcpy(outRgba+size_t(row)*w*4,(uint8_t*)pix.pData+row*pix.RowPitch,w*4);
+                H.ctx->Unmap(read.p,0);
+                return true;
+            };
+            auto unjitterFrame=[&](const uint8_t* srcImg, int ph, uint8_t* dstImg) {
+                float sxOff=-jxPx[ph], syOff=jyPx[ph];
+                for (int row=0;row<h;row++) {
+                    float sy=fmaxf(0.f,fminf(float(h-1),row+syOff));
+                    int y0=(int)floorf(sy), y1=y0+1<h ? y0+1 : h-1;
+                    float fy=sy-y0;
+                    for (int col=0;col<w;col++) {
+                        float sx=fmaxf(0.f,fminf(float(w-1),col+sxOff));
+                        int x0=(int)floorf(sx), x1=x0+1<w ? x0+1 : w-1;
+                        float fx=sx-x0;
+                        for (int c=0;c<4;c++) {
+                            float v00=srcImg[(size_t(y0)*w+x0)*4+c];
+                            float v10=srcImg[(size_t(y0)*w+x1)*4+c];
+                            float v01=srcImg[(size_t(y1)*w+x0)*4+c];
+                            float v11=srcImg[(size_t(y1)*w+x1)*4+c];
+                            float v=(v00*(1-fx)+v10*fx)*(1-fy)+(v01*(1-fx)+v11*fx)*fy;
+                            dstImg[(size_t(row)*w+col)*4+c]=(uint8_t)fmaxf(0.f,fminf(255.f,v+0.5f));
+                        }
+                    }
+                }
+            };
+            auto saveRaw=[&](const char* name, const uint8_t* buf) -> bool {
+                snprintf(out,sizeof out,"%s/%s.rgba",outDir,name);
+                FILE* f=fopen(out,"wb");
+                return f && fwrite(buf,1,imgBytes,f)==imgBytes && fclose(f)==0;
+            };
+            auto histP99=[&](const uint64_t hist[256], uint64_t total) {
+                if (!total) return 0.0;
+                uint64_t target=uint64_t(0.99*double(total)), acc=0;
+                for (int i=0;i<256;i++) {
+                    acc+=hist[i];
+                    if (acc>target) return double(i);
+                }
+                return 255.0;
+            };
+            auto measureFlicker=[&](uint8_t* const seq[phases], bool rgbMax, double& outMean, double& outP99, double& outMax, double& outFgP99, const char* label) {
+                uint64_t hist[256]={}, edgeHist[256]={};
+                uint64_t zHist[3][256]={};
+                uint64_t count=0, edgeCount=0, zCount[3]={};
+                double sum=0.0, edgeSum=0.0, zSum[3]={};
+                int mx=0, zMx[3]={};
+                for (int row=270;row<h-2;row++) {
+                    int zIdx=row<350 ? 0 : row<450 ? 1 : 2;
+                    for (int col=2;col<w-2;col++) {
+                        size_t off=(size_t(row)*w+col)*4;
+                        int hi=0;
+                        if (!rgbMax) {
+                            for (int ph=0;ph<phases;ph++) {
+                                int v=seq[ph][off];
+                                if (v>hi) hi=v;
+                            }
+                        }
+                        for (int ph=0;ph<phases;ph++) {
+                            size_t nextOff=off;
+                            int d=0;
+                            if (rgbMax) {
+                                for (int c=0;c<3;c++) {
+                                    int dc=abs(int(seq[ph][off+c])-int(seq[(ph+1)%phases][nextOff+c]));
+                                    if (dc>d) d=dc;
+                                }
+                            } else {
+                                d=abs(int(seq[ph][off])-int(seq[(ph+1)%phases][nextOff]));
+                            }
+                            ++hist[d]; sum+=d; ++count;
+                            if (d>mx) mx=d;
+                            ++zHist[zIdx][d]; zSum[zIdx]+=d; ++zCount[zIdx];
+                            if (d>zMx[zIdx]) zMx[zIdx]=d;
+                            if (!rgbMax && hi>0) { ++edgeHist[d]; edgeSum+=d; ++edgeCount; }
+                        }
+                    }
+                }
+                outMean=count ? sum/double(count) : 0.0;
+                outP99=histP99(hist,count);
+                outMax=double(mx);
+                outFgP99=histP99(zHist[2],zCount[2]);
+                double eMean=edgeCount ? edgeSum/double(edgeCount) : 0.0;
+                double eP99=histP99(edgeHist,edgeCount);
+                if (rgbMax) {
+                    printf("TAA %-10s  all(270-718): mean %.3f p99 %.1f max %.1f\n",label,outMean,outP99,outMax);
+                } else {
+                    printf("TAA %-10s  all(270-718): mean %.3f p99 %.1f max %.1f | shadow: mean %.3f p99 %.1f (n=%llu)\n",
+                           label,outMean,outP99,outMax,eMean,eP99,(unsigned long long)(edgeCount/phases));
+                }
+                const char* zNames[3]={"horizon(270-350)","mid(350-450)","fg(450-718)"};
+                for (int zi=0;zi<3;zi++) {
+                    printf("  %-18s: mean %.3f p99 %.1f max %d\n",zNames[zi],
+                           zCount[zi] ? zSum[zi]/double(zCount[zi]) : 0.0,
+                           histP99(zHist[zi],zCount[zi]),zMx[zi]);
+                }
+                fflush(stdout);
+                return rgbMax ? outMean : eMean;
+            };
+
+            uint8_t* tmp=(uint8_t*)malloc(imgBytes);
+            uint8_t* seqA[phases]={};
+            uint8_t* seqB[phases]={};
+            EXPECT(tmp!=nullptr);
+            for (int ph=0;ph<phases;ph++) {
+                seqA[ph]=(uint8_t*)malloc(imgBytes);
+                seqB[ph]=(uint8_t*)malloc(imgBytes);
+                EXPECT(seqA[ph] && seqB[ph]);
+            }
+
+            // Warm the atlas once with wind history, matching bankShadow.
+            EXPECT(captureRaw(0,false,false,tmp));
+            {
+                const float zero[]={0,0,0,0};
+                H.ctx->ClearRenderTargetView(rtv.p,zero);
+                H.ctx->CopyResource(depth.p,depthPhases[0].p);
+                for (int k=0;k<78;k++) {
+                    ++H.frameId;
+                    SubmitEarth(H.frameId,(float*)&p,ut-172,73129,17,axes);
+                    drawEvent(H.frameId);
+                }
+                for (int k=0;k<70;k++) {
+                    ++H.frameId;
+                    SubmitEarth(H.frameId,(float*)&p,ut,73129,17,axes);
+                    drawEvent(H.frameId);
+                }
+            }
+
+            // 1) Stride=1 shadow test (style.w=3): isolates rayAt vs sceneZ mismatch.
+            double meanA=0,p99A=0,maxA=0,fgP99A=0,meanB=0,p99B=0,maxB=0,fgP99B=0;
+            for (int mode=0;mode<2;mode++) {
+                bool useJitter=(mode==1);
+                for (int ph=0;ph<phases;ph++) {
+                    renderer.age=0;
+                    EXPECT(captureRaw(ph,useJitter,false,tmp));
+                    unjitterFrame(tmp,ph,useJitter ? seqB[ph] : seqA[ph]);
+                    if (ph==0 || ph==1 || ph==2 || ph==5) {
+                        char name[64];
+                        snprintf(name,sizeof name,"taa_s1_%s_f%d",useJitter?"B":"A",ph);
+                        EXPECT(saveRaw(name,useJitter ? seqB[ph] : seqA[ph]));
+                    }
+                }
+            }
+            double eMeans1A=measureFlicker(seqA,false,meanA,p99A,maxA,fgP99A,"s1_modeA");
+            double eMeans1B=measureFlicker(seqB,false,meanB,p99B,maxB,fgP99B,"s1_modeB");
+
+            // 2) Settled temporal composite test (style.w=0, history active, stride 3/4).
+            double meanStA=0,p99StA=0,maxStA=0,fgP99StA=0,meanStB=0,p99StB=0,maxStB=0,fgP99StB=0;
+            for (int mode=0;mode<2;mode++) {
+                bool useJitter=(mode==1);
+                renderer.age=0;
+                for (int k=0;k<24;k++) EXPECT(captureRaw(k%phases,useJitter,true,tmp));
+                printf("TAA settled mode %s status: %s\n",useJitter?"B":"A",message);
+                EXPECT(strstr(message,"history active")!=nullptr);
+                EXPECT(strstr(message,"stride 3")!=nullptr || strstr(message,"stride 4")!=nullptr);
+                for (int ph=0;ph<phases;ph++) {
+                    EXPECT(captureRaw(ph,useJitter,true,tmp));
+                    unjitterFrame(tmp,ph,useJitter ? seqB[ph] : seqA[ph]);
+                    if (ph==0 || ph==1 || ph==2 || ph==5) {
+                        char name[64];
+                        snprintf(name,sizeof name,"taa_st_%s_f%d",useJitter?"B":"A",ph);
+                        EXPECT(saveRaw(name,useJitter ? seqB[ph] : seqA[ph]));
+                    }
+                }
+            }
+            double stMeanA=measureFlicker(seqA,true,meanStA,p99StA,maxStA,fgP99StA,"st_modeA");
+            double stMeanB=measureFlicker(seqB,true,meanStB,p99StB,maxStB,fgP99StB,"st_modeB");
+
+            for (int ph=0;ph<phases;ph++) { free(seqA[ph]); free(seqB[ph]); }
+            free(tmp);
+            printf("TAA summary: s1 shadow mean %.3f -> %.3f (fg p99 %.1f -> %.1f) | settled RGB mean %.3f -> %.3f (p99 %.1f -> %.1f)\n",
+                   eMeans1A,eMeans1B,fgP99A,fgP99B,stMeanA,stMeanB,p99StA,p99StB);
+            EXPECT(eMeans1A > 0.0 && eMeans1B < eMeans1A && fgP99B < fgP99A);
+            EXPECT(stMeanA > 0.0 && stMeanB < stMeanA && p99StB < p99StA);
+
+            // 3) GPU frame-time impact benchmark (no readback inside timed loop).
+            auto buildSphereDepthFor=[&](int tw, int th, const Params& baseP, float jx, float jy, Ref<ID3D11Texture2D>& outTex) {
+                D3D11_TEXTURE2D_DESC td=ddesc;
+                td.Width=tw; td.Height=th;
+                unsigned* buf=(unsigned*)calloc(size_t(tw)*th,sizeof(unsigned));
+                if (!buf) return false;
+                double ex=baseP.camera[0], ey=baseP.camera[1], ez=baseP.camera[2], R=baseP.camera[3];
+                double c=ex*ex+ey*ey+ez*ez-R*R;
+                for (int row=0;row<th;row++) {
+                    double v=(row+0.5)/th;
+                    double ry=1.0-2.0*v+jy;
+                    for (int col=0;col<tw;col++) {
+                        double u=(col+0.5)/tw;
+                        double rx=2.0*u-1.0+jx;
+                        double dx=baseP.forward[0]+rx*baseP.right[0]+ry*baseP.up[0];
+                        double dy=baseP.forward[1]+rx*baseP.right[1]+ry*baseP.up[1];
+                        double dz=baseP.forward[2]+rx*baseP.right[2]+ry*baseP.up[2];
+                        double inv=1.0/sqrt(dx*dx+dy*dy+dz*dz);
+                        dx*=inv; dy*=inv; dz*=inv;
+                        double b=ex*dx+ey*dy+ez*dz;
+                        double disc=b*b-c;
+                        if (disc<=0.0) continue;
+                        double t=-b-sqrt(disc);
+                        if (t<=nearZ) continue;
+                        double dist=t*(dx*baseP.forward[0]+dy*baseP.forward[1]+dz*baseP.forward[2]);
+                        if (dist<=nearZ || dist>=farZ) continue;
+                        double z=(double(nearZ)*(double(farZ)-dist))/(dist*(double(farZ)-double(nearZ)));
+                        buf[size_t(row)*tw+col]=(unsigned)fmax(0.0,fmin(16777215.0,z*16777215.0+0.5));
+                    }
+                }
+                D3D11_SUBRESOURCE_DATA init={buf,UINT(tw*4),0};
+                HRESULT hr=H.device->CreateTexture2D(&td,&init,&outTex.p);
+                free(buf);
+                return SUCCEEDED(hr);
+            };
+            auto rotateAroundRadial=[&](const Params& baseP, float angle, Params& outP) {
+                outP=baseP;
+                float rLen=sqrtf(baseP.camera[0]*baseP.camera[0]+baseP.camera[1]*baseP.camera[1]+baseP.camera[2]*baseP.camera[2]);
+                float ax=baseP.camera[0]/rLen, ay=baseP.camera[1]/rLen, az=baseP.camera[2]/rLen;
+                float ca=cosf(angle), sa=sinf(angle);
+                float* vecs[]={outP.forward,outP.right,outP.up};
+                const float* srcVecs[]={baseP.forward,baseP.right,baseP.up};
+                for (int vi=0;vi<3;vi++) {
+                    const float* s=srcVecs[vi];
+                    float* d=vecs[vi];
+                    float dotV=ax*s[0]+ay*s[1]+az*s[2];
+                    float cx=ay*s[2]-az*s[1], cy=az*s[0]-ax*s[2], cz=ax*s[1]-ay*s[0];
+                    d[0]=s[0]*ca+cx*sa+ax*dotV*(1.f-ca);
+                    d[1]=s[1]*ca+cy*sa+ay*dotV*(1.f-ca);
+                    d[2]=s[2]*ca+cz*sa+az*dotV*(1.f-ca);
+                }
+            };
+            auto benchRegime=[&](const char* label, ID3D11RenderTargetView* bRtv, ID3D11Texture2D* bScreen,
+                                 ID3D11DepthStencilView* bDsv, ID3D11Texture2D* bDepth, ID3D11Texture2D* bBg,
+                                 Ref<ID3D11Texture2D> bDepths[phases], int tw, int th,
+                                 float dYaw, bool useJitter, double& outMs, char statusOut[256]) -> bool {
+                H.ctx->OMSetRenderTargets(1,&bRtv,bDsv);
+                Params bp=p;
+                bp.style[3]=0.f;
+                renderer.age=0;
+                const int warmN=24, timedN=32;
+                for (int k=0;k<warmN+timedN;k++) {
+                    if (k==warmN) { H.ctx->Begin(H.disjoint.p); H.ctx->End(H.tBegin.p); }
+                    int ph=k%phases;
+                    float jx=2.f*jxPx[ph]/tw, jy=2.f*jyPx[ph]/th;
+                    H.ctx->CopyResource(bScreen,bBg);
+                    H.ctx->CopyResource(bDepth,bDepths[ph].p);
+                    Params view;
+                    rotateAroundRadial(bp,dYaw*float(k),view);
+                    ++H.frameId;
+                    SubmitEarth(H.frameId,(float*)&view,ut,73129,17,axes);
+                    SubmitJitter(H.frameId,useJitter ? jx : 0.f,useJitter ? jy : 0.f);
+                    drawEvent(H.frameId);
+                }
+                H.ctx->End(H.tEnd.p);
+                H.ctx->End(H.disjoint.p);
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT freq={};
+                UINT64 t0=0, t1=0;
+                while (H.ctx->GetData(H.disjoint.p,&freq,sizeof freq,0)==S_FALSE) Sleep(1);
+                while (H.ctx->GetData(H.tBegin.p,&t0,sizeof t0,0)==S_FALSE) Sleep(1);
+                while (H.ctx->GetData(H.tEnd.p,&t1,sizeof t1,0)==S_FALSE) Sleep(1);
+                outMs=(!freq.Disjoint && freq.Frequency) ? 1000.0*double(t1-t0)/double(freq.Frequency)/timedN : -1.0;
+                snprintf(statusOut,256,"%s",message);
+                (void)label;
+                return outMs>0.0;
+            };
+
+            constexpr int bw=2560, bh=1440;
+            D3D11_TEXTURE2D_DESC bcd=cdesc;
+            bcd.Width=bw; bcd.Height=bh; bcd.Usage=D3D11_USAGE_DEFAULT; bcd.CPUAccessFlags=0; bcd.BindFlags=D3D11_BIND_RENDER_TARGET;
+            Ref<ID3D11Texture2D> bScreen, bDepth, bBg;
+            Ref<ID3D11RenderTargetView> bRtv;
+            Ref<ID3D11DepthStencilView> bDsv;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&bcd,nullptr,&bScreen.p)));
+            EXPECT(SUCCEEDED(H.device->CreateRenderTargetView(bScreen.p,nullptr,&bRtv.p)));
+            D3D11_TEXTURE2D_DESC bdd=ddesc; bdd.Width=bw; bdd.Height=bh;
+            EXPECT(SUCCEEDED(H.device->CreateTexture2D(&bdd,nullptr,&bDepth.p)));
+            EXPECT(SUCCEEDED(H.device->CreateDepthStencilView(bDepth.p,nullptr,&bDsv.p)));
+            H.makePlanetBg(bw,bh,p,&bBg.p);
+            Ref<ID3D11Texture2D> bDepthPhases[phases];
+            for (int ph=0;ph<phases;ph++) {
+                EXPECT(buildSphereDepthFor(bw,bh,p,2.f*jxPx[ph]/bw,2.f*jyPx[ph]/bh,bDepthPhases[ph]));
+            }
+
+            printf("\nTAA GPU frame-time benchmark (32 frames after 24 warmup, divisor=2, steps=32, probes=8):\n");
+            struct BenchCase { const char* name; int tw, th; float dYaw; bool hiRes; };
+            const BenchCase cases[]={
+                {"2560x1440 settled static", bw, bh, 0.0f, true},
+                {"2560x1440 gentle pan",     bw, bh, 0.030f, true},
+                {"2560x1440 fast pan",       bw, bh, 0.062f, true},
+                {"1280x720  settled static", w,  h,  0.0f, false},
+            };
+            for (const auto& bc:cases) {
+                double msA=0, msB=0;
+                char stA[256]={}, stB[256]={};
+                if (bc.hiRes) {
+                    EXPECT(benchRegime(bc.name,bRtv.p,bScreen.p,bDsv.p,bDepth.p,bBg.p,bDepthPhases,bc.tw,bc.th,bc.dYaw,false,msA,stA));
+                    EXPECT(benchRegime(bc.name,bRtv.p,bScreen.p,bDsv.p,bDepth.p,bBg.p,bDepthPhases,bc.tw,bc.th,bc.dYaw,true,msB,stB));
+                } else {
+                    EXPECT(benchRegime(bc.name,rtv.p,screen.p,dsv.p,depth.p,planetBg.p,depthPhases,bc.tw,bc.th,bc.dYaw,false,msA,stA));
+                    EXPECT(benchRegime(bc.name,rtv.p,screen.p,dsv.p,depth.p,planetBg.p,depthPhases,bc.tw,bc.th,bc.dYaw,true,msB,stB));
+                }
+                double dMs=msB-msA, dPct=msA>0 ? 100.0*dMs/msA : 0.0;
+                printf("  %-26s  A=%6.3f ms  B=%6.3f ms  delta=%+6.3f ms (%+5.2f%%)\n    A: %s\n    B: %s\n",
+                       bc.name,msA,msB,dMs,dPct,stA,stB);
+                fflush(stdout);
+            }
+
             free(src); free(snap); free(shader); free(noise);
             return 0;
         }

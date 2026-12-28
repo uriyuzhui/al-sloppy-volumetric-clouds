@@ -44,10 +44,12 @@ namespace asvc
         internal delegate int OrbitDetailProc(float[] edges, int count);
         internal static OrbitDetailProc SetOrbitDetail;
         internal delegate void SubmitEarthProc(int id, float[] values, double time, ulong seed, int body, float[] axes);
+        internal delegate void SubmitJitterProc(int id, float jx, float jy);
         internal delegate void StatusProc(StringBuilder result, int length);
         internal static ReloadProc Reload;
         internal static SetupEarthFileProc SetupEarthFile;
         internal static SubmitEarthProc SubmitEarth;
+        internal static SubmitJitterProc SubmitJitter;
         internal static StatusProc Status;
 
         static T Bind<T>(IntPtr dll, string name) where T : class
@@ -69,6 +71,7 @@ namespace asvc
             SetupEarthFile = Bind<SetupEarthFileProc>(dll,"SetupEarthFile");
             SetOrbitDetail = Bind<OrbitDetailProc>(dll,"SetOrbitDetail");
             SubmitEarth = Bind<SubmitEarthProc>(dll,"SubmitEarth");
+            SubmitJitter = Bind<SubmitJitterProc>(dll,"SubmitJitter");
             Status = Bind<StatusProc>(dll,"Status");
         }
 
@@ -318,6 +321,8 @@ namespace asvc
         int screenshotRender = -1;
         bool screenshot;
         bool lastScaled;
+        float lastFlip = 1f;
+        bool jitterLogged;
         Camera stockCamera;
         bool stockInverted;
         bool moddedSky;
@@ -1375,6 +1380,7 @@ namespace asvc
                      (stockInvertedNow || (scaled && mapHook!=null)));
                 flip = inverted ? -1 : 1;
             }
+            lastFlip = flip;
             Put(8, (basis * t.up) * (tan * flip), far * units);
             Put(12, basis * t.forward, scaled ? 1 : 0);
             Put(16, basis * (Vector3)(star.position-body.position).normalized, profile.shadows);
@@ -1590,6 +1596,22 @@ namespace asvc
         // native cloud buffer is already attached at this same camera event.
         void DrawMapOverlays(Camera cam)
         {
+            // Camera hooks that apply sub-pixel projection jitter run after
+            // onPreCull, so read the final projection matrix here before draw.
+            if (cam == attached && !lastScaled && Native.SubmitJitter != null)
+            {
+                Matrix4x4 proj = cam.projectionMatrix;
+                float jx = proj.m02;
+                float jy = lastFlip * proj.m12;
+                if (float.IsNaN(jx) || float.IsInfinity(jx) || Mathf.Abs(jx) > .05f) jx = 0f;
+                if (float.IsNaN(jy) || float.IsInfinity(jy) || Mathf.Abs(jy) > .05f) jy = 0f;
+                Native.SubmitJitter(sequence, jx, jy);
+                if (!jitterLogged && (jx != 0f || jy != 0f))
+                {
+                    Debug.Log(Prefix + "Camera projection jitter detected (" + jx.ToString("F5") + ", " + jy.ToString("F5") + ")");
+                    jitterLogged = true;
+                }
+            }
             if (suppressedCamera!=cam || mapPassAttached) return;
             if (mapPass==null) mapPass=new CommandBuffer { name="ASVC / scaled aurora and Sun flare" };
             mapPass.Clear();

@@ -8,6 +8,7 @@ cbuffer Frame : register(b0) {
     // Pairs of smoothstep edges in metres per pixel. See Profile.OrbitKeys.
     float4 orbitMip30, orbitMip84Light30, orbitLight84Relief, orbitShadow;
     float4 cumulusNoise; // xy cumulus frequency and width, zw global width and frequency scales
+    float4 jitter; // xy current and zw previous projection offset in NDC
 };
 Texture3D<float4> field : register(t0);
 Texture2D<float> depth : register(t1);
@@ -45,7 +46,7 @@ float3 rayAt(float2 uv) {
     // target with inverted Y. Flip only the camera ray, never scene depth.
     // Local flight and single-sample scaled cameras retain their own basis.
     if (look.w==2 && target.z>1) uv.y=1-uv.y;
-    return normalize(look.xyz + (2*uv.x-1)*dx.xyz + (1-2*uv.y)*dy.xyz);
+    return normalize(look.xyz + (2*uv.x-1+jitter.x)*dx.xyz + (1-2*uv.y+jitter.y)*dy.xyz);
 }
 
 // Closest approach formulation remains usable in scaled space.
@@ -4647,7 +4648,7 @@ StockVertex StockVS(uint id : SV_VertexID, uint i : SV_InstanceID) {
     float2 a = p.axes.xy;
     float2 offset = float2(dot(q,a),dot(q,float2(-a.y,a.x))*p.axes.z);
     float z = p.center.z;
-    v.pos = float4((p.center.xy+p.center.w*offset)/stockScale(),dx.w*((dy.w-z)/(dy.w-dx.w)),z);
+    v.pos = float4((p.center.xy+p.center.w*offset)/stockScale()-jitter.xy*z,dx.w*((dy.w-z)/(dy.w-dx.w)),z);
     v.tint = p.color;
     v.additive = p.axes.w;
     v.front = stockFront.Load(int3(i%64,i/64,0));
@@ -4672,7 +4673,7 @@ Result March(Raster r) {
         if (i>=-foregroundFX.x) discard;
         float3 c = stockParticles[i].center.xyz;
         endpoint = c.z;
-        r.uv = saturate(.5 + float2(.5,-.5)*c.xy/(c.z*stockScale()));
+        r.uv = saturate(.5 + float2(.5,-.5)*(c.xy/(c.z*stockScale())-jitter.xy));
         r.pos.xy = r.uv*target.xy;
     } else
 #endif
@@ -4742,6 +4743,26 @@ float4 sampleHistory(float2 uv,float2 size) {
     return max(0,sum/(m.x+m.y-m.x*m.y));
 }
 
+// Separable 5-tap Catmull-Rom reconstruction for the shadow history channel
+// (ranges.y) when sub-pixel projection jitter shifts the reprojection UV.
+float sampleShadowHistory(float2 uv,float2 size) {
+    float2 p=uv*size-.5;
+    float2 b=floor(p);
+    float2 f=p-b;
+    float2 a=-.5*f*(1-f)*(1-f);
+    float2 c=-.5*f*f*(1-f);
+    float2 m=1-a-c;
+    float2 u=(b+.5+f*(.5+f*(2-1.5*f))/m)/size;
+    float2 l=max(.5,b-.5)/size;
+    float2 h=min(size-.5,b+2.5)/size;
+    float sum=ranges.SampleLevel(wrapLinear,u,0).y*(m.x*m.y);
+    sum+=ranges.SampleLevel(wrapLinear,float2(l.x,u.y),0).y*(a.x*m.y);
+    sum+=ranges.SampleLevel(wrapLinear,float2(h.x,u.y),0).y*(c.x*m.y);
+    sum+=ranges.SampleLevel(wrapLinear,float2(u.x,l.y),0).y*(a.y*m.x);
+    sum+=ranges.SampleLevel(wrapLinear,float2(u.x,h.y),0).y*(c.y*m.x);
+    return saturate(sum/(m.x+m.y-m.x*m.y));
+}
+
 // The ground and the cloud above it have different parallax. Keep the
 // last measured shadow between sparse updates, even under clear sky.
 float previousShadow(float2 uv, float2 size, float depthZ, float fallback) {
@@ -4752,14 +4773,17 @@ float previousShadow(float2 uv, float2 size, float depthZ, float fallback) {
     float forward = dot(v,oldLook.xyz);
     if (forward<=0) return fallback;
     float2 ndc = float2(dot(v,oldDx.xyz)/dot(oldDx.xyz,oldDx.xyz),
-                        dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward;
+                        dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward - jitter.zw;
     if (any(abs(ndc)>1-1/size)) return fallback;
     float2 sUV = ndc*float2(.5,-.5)+.5;
     float oldDepth = ranges.Load(int3(clamp(int2(sUV*size),0,int2(size)-1),0)).x;
     float oldShade = ranges.SampleLevel(wrapLinear,sUV,0).y;
     // A missing depth sample still receives shadows on the planet sphere.
     float expected = depthZ>=1e8 ? depthZ : forward;
-    return abs(oldDepth-expected)<.08*expected ? oldShade : fallback;
+    if (abs(oldDepth-expected)>=.08*expected) return fallback;
+    if (any(jitter.xy!=jitter.zw) && length((sUV-uv)*size)>.005)
+        oldShade = saturate(oldShade + clamp(sampleShadowHistory(sUV,size)-oldShade,-.025,.025));
+    return oldShade;
 }
 
 // Fractional stride tags retain the same integer 2x2 trace lattice.
@@ -4994,7 +5018,7 @@ Result Accumulate(Raster r) {
     float forward = dot(v,oldLook.xyz);
     if (forward<=0) return o;
     float2 ndc = float2(dot(v,oldDx.xyz)/dot(oldDx.xyz,oldDx.xyz),
-                        dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward;
+                        dot(v,oldDy.xyz)/dot(oldDy.xyz,oldDy.xyz))/forward - jitter.zw;
     float2 uv = ndc*float2(.5,-.5)+.5;
     // A stationary outer texel reprojects onto the half-texel cutoff.
     // Allow .001 texel of roundoff, then clamp so wrapLinear cannot
@@ -5028,7 +5052,7 @@ Result Accumulate(Raster r) {
     // The centre passed the depth check, but filtering can still pull a
     // tower or vessel into the sky. Test the full cubic footprint, including
     // its outer lobes. At an edge reuse only the validated centre texel.
-    bool cubic = orbit.z>=2 && motion>.005 && (old.w>=1.25 || smoothZoom) && (old.z<.8*old.x || distant);
+    bool cubic = (orbit.z>=2 || any(jitter.xy!=jitter.zw)) && motion>.005 && (old.w>=1.25 || smoothZoom) && (old.z<.8*old.x || distant);
     bool edge = false;
     [branch] if (motion>.005 && orbit.x==0) {
         float4 z;
@@ -5411,7 +5435,7 @@ float4 Flare(Raster r) : SV_Target {
     float facing = dot(sun.xyz,look.xyz);
     if (facing<=0) return 0;
     float2 scale = float2(dot(dx.xyz,dx.xyz),dot(dy.xyz,dy.xyz));
-    float2 center = float2(dot(sun.xyz,dx.xyz),dot(sun.xyz,dy.xyz))/(scale*facing);
+    float2 center = float2(dot(sun.xyz,dx.xyz),dot(sun.xyz,dy.xyz))/(scale*facing) - jitter.xy;
     float2 uv = .5 + center*float2(.5,-.5);
     if (any(uv<0) || any(uv>1)) return 0;
     float2 edge = .5*options.x/target.xy;

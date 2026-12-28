@@ -73,6 +73,7 @@ struct Params {
     float replayShells[4]; // xyz deck altitudes in metres, w local mask span in radii (render-only)
     float orbitDetail[16]; // four float4s of replay filter and shadow edges, metres per pixel
     float cumulusNoise[4]; // cumulus frequency and width, global width and frequency scales
+    float jitter[4]; // xy current and zw previous projection offset in NDC (render-only)
 };
 static float distanceSquared(const float* a,const float* b) {
     float x=a[0]-b[0], y=a[1]-b[1], z=a[2]-b[2];
@@ -1601,6 +1602,8 @@ struct Renderer {
             p.temporal[0]=(float)(age>9 ? 9 : age);
             p.temporal[1]=(float)(age%1008u); // whole 2x2, 3x3 and 4x4 cycles
         }
+        p.jitter[2]=age ? previous.jitter[0] : p.jitter[0];
+        p.jitter[3]=age ? previous.jitter[1] : p.jitter[1];
         if (p.orbit[0]>0 && !prepareWeather(p,request,step)) {
             if (!request) return false;
             p.orbit[3]=0; // resource pressure: use the condition maps without an orbital bake
@@ -1714,6 +1717,7 @@ struct Renderer {
         bool still=paused && filter && age && (!request || !earth->replayV2 || nxtMix==1.f) &&
             !memcmp(&p,&previous,offsetof(Params,oldCamera)) &&
             !memcmp(p.horizonSettings,previous.horizonSettings,sizeof p.horizonSettings) &&
+            p.jitter[0]==previous.jitter[0] && p.jitter[1]==previous.jitter[1] &&
             (!request || (!previewEarth && request->time==earth->schedule.previous &&
                           (earth->replayMode || p.orbit[1]==previous.orbit[1]) && flightDeltaMag==0.f));
         stillFrames=still ? (stillFrames<12 ? stillFrames+1 : 12) : 0;
@@ -2117,6 +2121,7 @@ struct Renderer {
 
 static Renderer renderer;
 static Params frames[32];
+static float frameJitter[32][2];
 static EarthRequest requests[32];
 static bool earthFrames[32];
 static int ids[32];
@@ -2130,7 +2135,11 @@ static void __stdcall drawEvent(int id) {
         return;
     }
     int slot=id&31;
-    if (ready && ids[slot]==id && !renderer.draw(frames[slot],(UINT)id,earthFrames[slot] ? &requests[slot] : nullptr)) {
+    if (ready && ids[slot]==id) {
+        Params p=frames[slot];
+        p.jitter[0]=frameJitter[slot][0];
+        p.jitter[1]=frameJitter[slot][1];
+        if (!renderer.draw(p,(UINT)id,earthFrames[slot] ? &requests[slot] : nullptr)) {
         // A recording can fail after writing a strip. Discard all pending
         // commands and never publish a partly updated schedule or atlas.
         Ref<ID3D11CommandList> discard;
@@ -2143,6 +2152,7 @@ static void __stdcall drawEvent(int id) {
         }
         renderer.epoch[0]=renderer.epoch[1]=renderer.epoch[2]=INT64_MIN;
         renderer.age=0;
+        }
     }
     if (ids[slot]==id) {
         renderer.plume.ids[slot]=renderer.backdrop.ids[slot]=0;
@@ -2258,10 +2268,12 @@ API int SubmitStockParticles(int id,const Renderer::StockBatch::Particle* data,U
 }
 API void SubmitFrame(int id, const float* values) {
     Guard lock;
-    renderer.batches[id&31].reset();
-    memcpy(&frames[id&31],values,offsetof(Params,target));
-    earthFrames[id&31]=false;
-    ids[id&31]=id;
+    int slot=id&31;
+    renderer.batches[slot].reset();
+    memcpy(&frames[slot],values,offsetof(Params,target));
+    frameJitter[slot][0]=frameJitter[slot][1]=0.f;
+    earthFrames[slot]=false;
+    ids[slot]=id;
 }
 // Snapshot at submission so an in-flight frame never sees a later profile reload.
 // Keep the original frame prefix and SubmitEarth ABI for existing callers.
@@ -2295,8 +2307,16 @@ API void SubmitEarth(int id,const float* values,double time,uint64_t seed,int bo
     request.seed=seed;
     request.body=body;
     memcpy(request.axes,axes,sizeof request.axes);
+    frameJitter[slot][0]=frameJitter[slot][1]=0.f;
     earthFrames[slot]=true;
     ids[slot]=id;
+}
+API void SubmitJitter(int id, float jx, float jy) {
+    Guard lock;
+    int slot=id&31;
+    if (id<=0 || ids[slot]!=id) return;
+    frameJitter[slot][0]=isfinite(jx) ? jx : 0.f;
+    frameJitter[slot][1]=isfinite(jy) ? jy : 0.f;
 }
 API void Status(char* dst, int capacity) {
     Guard lock;
