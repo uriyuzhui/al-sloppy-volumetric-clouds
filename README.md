@@ -2,16 +2,18 @@
 
 <img src="./preview.gif" alt="preview-gif" width="1024">
 
-An open-source project that adds volumetric clouds and other visual effects to Kerbal Space Program (KSP). Supports both stock and RO/RP-1 installs.
+An open-source project that adds volumetric clouds and other visual effects to Kerbal Space Program (KSP). 
 
-*The disclaimer is in the name, but you are more likely to be impressed when expectation is low.*
+Supports stock, RSS and Sol installs.
+
+*The disclaimer is in the name, but you are more likely to be impressed with lowered expectation.*
 
 ## Key features
 
 - Volumetric clouds with dynamic shapes and movements
 - Real global weather based on historical [ERA5 data](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview) with procedural cloud details
-- Zero dependency on other mods
-- Optimized for a balance of visuals and frame-rate
+- Minimal dependency on other mods
+- Optimized for a balance between visuals and frame-rate
 
 ## Installation
 
@@ -36,3 +38,4 @@ The stock installation works without EVE, Scatterer, Kopernicus, or RSS. On RSS 
 ASVC is still under development.
 
 - v0.1.2: add ERA5 replay backend
+- ...
