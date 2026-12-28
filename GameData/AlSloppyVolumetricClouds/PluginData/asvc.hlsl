@@ -4258,7 +4258,7 @@ Result Volume(Raster r) {
         FlightWeather curve = 0;
         [branch] if (weatherBlend>0)
             curve = weatherBlend*(weather(p+d*(.5*(ta+tb))) - .5*(wa+wb));
-        float cuCrossing = 0;
+        float cuCrossing = 0, thinCrossing = 0;
 #if defined(ASVC_REPLAY) && !defined(ASVC_SINGLE_CUMULUS) && !defined(ASVC_TOWER_FIXTURE)
         // A rising ray can miss the entire base of a nearby thermal.
         // Subdivide only across the low layer. Fade out toward the
@@ -4277,7 +4277,6 @@ Result Volume(Raster r) {
         // Nearby wisps can fall between probes before entry refinement
         // sees a hit. At low step budgets use the existing blue-noise
         // phase and keep more probes through shallow rising crossings.
-        float thinCrossing = 0;
         if (hasWeather() && mayLow && !aboveLow && slope>0 && height<layer.x && t<12000*style.x) {
             float coarse = 1-smoothstep(32,64,style.y);
             float crossing = smoothstep(0,.12-.04*coarse,slope)*(1-smoothstep(8500,12000,t/style.x))
@@ -4293,7 +4292,6 @@ Result Volume(Raster r) {
             float probes = max(rise*16,stride/(250*style.x));
             samples = max(samples,min(6,(int)ceil(cuCrossing*probes)));
         }
-        cuCrossing = max(cuCrossing,thinCrossing);
 #endif
 #if defined(ASVC_REPLAY) && !defined(ASVC_FULL_HORIZON_SAMPLING)
         // Thin only heavily subdivided grazing intervals.
@@ -4321,7 +4319,10 @@ Result Volume(Raster r) {
         offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
         // Restore full jitter on coarse low-cloud crossings. Keep the same
         // offset for clear intervals and for the cloud entry bracket.
-        offset = lerp(offset,phase,cuCrossing*smoothstep(70,150,ds/style.x));
+        // Thin wisps can show regular bands even at shorter probe spacing.
+        float dephase = max(cuCrossing*smoothstep(70,150,ds/style.x),
+                            thinCrossing*smoothstep(45,115,ds/style.x));
+        offset = lerp(offset,phase,dephase);
 #ifdef ASVC_REPLAY
         // The midpoint correction is nonnegative in weight. Bound it separately
         // so the clear test covers every subprobe, including the far end.
@@ -4375,7 +4376,11 @@ Result Volume(Raster r) {
                     }
                     entered = prevEmpty && transmission>.25 && ds>75*style.x;
                     prevEmpty = false;
-                    bool midRefine = transmission>.25 && ds>100*style.x && local*ds*layer.w>.105;
+                    // A finely subdivided rising crossing already samples the
+                    // interior densely. Keep the entry search and reserve
+                    // repeat probes for longer cells once inside the cloud.
+                    float interiorStep = (100+115*thinCrossing)*style.x;
+                    bool midRefine = transmission>.25 && ds>interiorStep && local*ds*layer.w>.105;
                     if (entered || midRefine) {
                         segStart = entered ? max(start, max(prevT, sampleT - 1.5*ds)) : t+j*ds;
                         float segSpan = entered ? max(ds, cellEnd - segStart) : ds;
