@@ -1533,18 +1533,28 @@ struct Renderer {
             halfWidth=true;
         }
 #endif
-        // 2.5 selects alternating columns. Tag moderate and fast axial travel
-        // above the procedural deck without changing the 2x2 ray budget.
-        p.orbit[2]=halfWidth ? 2.5f : stride>1 ? float(stride) : 0.f;
-        if (!request && !(earth && earth->replayMode) && p.orbit[2]==2 && age && slow &&
+        // Fast travel can exceed the history cut for several consecutive
+        // frames. Still reject history, but trace alternate columns on these
+        // steps to keep vertical detail without paying for a full grid.
+        const bool dollyReset=historyReset && same && stride==1 && !(experiment & 4) &&
+            previous.orbit[0]==0 && travel2<4000.f*4000.f;
+        float gridTag=0;
+        if (!request && !(earth && earth->replayMode) && (dollyReset || (stride==2 && !halfWidth && age)) && slow &&
             fixedLens && p.orbit[0]==0 && altitude>p.layer[1] &&
             travel2>100.f*100.f &&
             distanceSquared(p.forward,previous.forward)<.0004f) {
             float delta[3];
             for (int i=0;i<3;++i) delta[i]=p.camera[i]-previous.camera[i];
-            if (fabsf(directionDot(delta,p.forward))>.95f)
-                p.orbit[2]=travel2<1000.f*1000.f ? 2.25f : 2.75f;
+            if (fabsf(directionDot(delta,p.forward))>.95f) {
+                if (dollyReset) {
+                    stride=2;
+                    halfWidth=true;
+                } else gridTag=travel2<1000.f*1000.f ? .25f : .75f;
+            }
         }
+        // 2.5 selects alternating columns. The other fractional tags
+        // distinguish moderate and fast axial travel on the same 2x2 grid.
+        p.orbit[2]=halfWidth ? 2.5f : stride>1 ? float(stride)+gridTag : 0.f;
         // Pause still renders the game and its UI. Reuse a converged
         // cloud image only for an unchanged local view and weather.
         // Re-read scene depth and resolve every frame for foreground FX.
