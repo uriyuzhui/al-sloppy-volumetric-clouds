@@ -4274,13 +4274,17 @@ Result Volume(Raster r) {
         float spacing = downBank*baseWeight*rangeWeight*(hMax-hMin);
         if (mayLow && samples<5 && spacing>.004*samples)
             samples++;
-        // A shallow view from below can pass between probes through
-        // an entire wisp, before the entry refinement sees any density.
-        // Keep the lighting grid and refine only the nearby low deck.
+        // Nearby wisps can fall between probes before entry refinement
+        // sees a hit. At low step budgets use the existing blue-noise
+        // phase and keep more probes through shallow rising crossings.
+        float thinCrossing = 0;
         if (hasWeather() && mayLow && !aboveLow && slope>0 && height<layer.x && t<12000*style.x) {
-            float crossing = smoothstep(0,.12,slope)*(1-smoothstep(8500,12000,t/style.x))
-                           * (1-smoothstep(.5*layer.x,layer.x,height));
-            samples = max(samples,min(6,(int)ceil(crossing*grid*stride/(110*style.x))));
+            float coarse = 1-smoothstep(32,64,style.y);
+            float crossing = smoothstep(0,.12-.04*coarse,slope)*(1-smoothstep(8500,12000,t/style.x))
+                           * (1-smoothstep((.5+.25*coarse)*layer.x,layer.x,height));
+            thinCrossing = coarse*crossing*grid;
+            int cap = 6+(int)round(4*coarse);
+            samples = max(samples,min(cap,(int)ceil(crossing*grid*stride/(110*style.x))));
         }
         if (mayLow && cuWeight>0 && slope>0 && t<12000*style.x) {
             cuCrossing = cuWeight*smoothstep(0,.12,slope)*(1-smoothstep(6500,12000,t/style.x))
@@ -4289,6 +4293,7 @@ Result Volume(Raster r) {
             float probes = max(rise*16,stride/(250*style.x));
             samples = max(samples,min(6,(int)ceil(cuCrossing*probes)));
         }
+        cuCrossing = max(cuCrossing,thinCrossing);
 #endif
 #if defined(ASVC_REPLAY) && !defined(ASVC_FULL_HORIZON_SAMPLING)
         // Thin only heavily subdivided grazing intervals.
@@ -4314,7 +4319,7 @@ Result Volume(Raster r) {
         float ds = stride/samples;
         float offset = lerp(.5,phase,smoothstep(35,160,ds/style.x));
         offset = lerp(offset,.5,lerp(grid,smoothstep(.25,.85,grid),inside)*.84);
-        // Restore full jitter on coarse cumulus crossings. Keep the same
+        // Restore full jitter on coarse low-cloud crossings. Keep the same
         // offset for clear intervals and for the cloud entry bracket.
         offset = lerp(offset,phase,cuCrossing*smoothstep(70,150,ds/style.x));
 #ifdef ASVC_REPLAY
